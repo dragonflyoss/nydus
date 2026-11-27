@@ -3,6 +3,7 @@
 
 use crate::error::{Error, Result};
 use std::fmt;
+use std::str::FromStr;
 
 /// The chunk group payload compressor a blob meta declares. `None` stores
 /// payloads raw.
@@ -44,6 +45,22 @@ impl BlobMetadataCompressor {
     }
 }
 
+impl FromStr for BlobMetadataCompressor {
+    type Err = Error;
+
+    /// Parses a chunk group algorithm name, not a native EROFS layout.
+    fn from_str(name: &str) -> Result<Self> {
+        match name {
+            "none" => Ok(Self::None),
+            "zstd" => Ok(Self::Zstd),
+            "lz4" => Ok(Self::Lz4Block),
+            _ => Err(Error::InvalidParameter(format!(
+                "unsupported chunk group compressor {name:?}; expected none, lz4, or zstd"
+            ))),
+        }
+    }
+}
+
 /// Names the compressor in the `build` and `check` summaries.
 impl fmt::Display for BlobMetadataCompressor {
     /// The lowercase algorithm name.
@@ -61,8 +78,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compressor_formats_as_its_name() {
-        let test_cases = vec![
+    fn compressor_names_round_trip() {
+        let test_cases = [
             (BlobMetadataCompressor::None, "none"),
             (BlobMetadataCompressor::Zstd, "zstd"),
             (BlobMetadataCompressor::Lz4Block, "lz4"),
@@ -70,6 +87,13 @@ mod tests {
 
         for (compressor, expected) in test_cases {
             assert_eq!(compressor.to_string(), expected);
+            assert_eq!(
+                expected.parse::<BlobMetadataCompressor>().unwrap(),
+                compressor
+            );
+        }
+        for name in ["", "lz4-block", "erofs-none", "erofs-lz4", "erofs-zstd"] {
+            assert!(name.parse::<BlobMetadataCompressor>().is_err(), "{name}");
         }
     }
 
