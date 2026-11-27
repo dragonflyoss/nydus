@@ -83,7 +83,7 @@ pub(crate) fn check_prefetch(
 }
 
 pub use caches::BlobCaches;
-pub use local::LocalBlobCache;
+pub use local::{write_decoded_group, LocalBlobCache};
 pub use raw::RawDeviceBlobCache;
 pub use remote::RemoteBlobCache;
 

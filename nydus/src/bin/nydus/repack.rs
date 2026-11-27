@@ -24,8 +24,12 @@ pub struct RepackCommand {
     prune: bool,
     #[arg(long, default_value_t = 0)]
     compact_max_layers: usize,
-    #[arg(long, default_value = "zstd", value_parser = ["none", "lz4", "zstd"])]
-    compressor: String,
+    #[arg(
+        long,
+        default_value_t = BlobMetadataCompressor::Zstd,
+        help = "Chunk group compressor (none, lz4, zstd)"
+    )]
+    compressor: BlobMetadataCompressor,
     // nydusify supplies blobs between the plan and result records. Holding
     // the process open avoids serializing/reloading an intermediate image.
     #[arg(long, hide = true)]
@@ -49,7 +53,8 @@ impl RepackCommand {
         } else {
             local_core(&self.bootstrap, &self.blob_dir, &self.output_dir)?
         };
-        let mut options = writer_options(&self.output_dir, &self.compressor)?;
+        let mut options = IncrementalWriterOptions::new(self.output_dir.clone());
+        options.compressor = self.compressor;
         options.prune = self.prune;
         let result = core.repack(options, self.compact_max_layers, |plan| {
             if self.prepare_stdio {
@@ -103,17 +108,34 @@ fn local_core(bootstrap: &Path, blobs: &Path, output: &Path) -> Result<NydusCore
     NydusCore::new(bootstrap, config, None)
 }
 
-fn writer_options(output: &Path, compressor: &str) -> Result<IncrementalWriterOptions> {
-    let mut options = IncrementalWriterOptions::new(output.to_path_buf());
-    options.compressor = match compressor {
-        "none" => BlobMetadataCompressor::None,
-        "lz4" => BlobMetadataCompressor::Lz4Block,
-        "zstd" => BlobMetadataCompressor::Zstd,
-        _ => {
-            return Err(Error::InvalidParameter(
-                "unsupported repack compressor".to_string(),
-            ))
-        }
-    };
-    Ok(options)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repack_uses_zstd_by_default_and_accepts_only_chunk_group_compressors() {
+        let args = [
+            "repack",
+            "--bootstrap",
+            "image.boot",
+            "--blob-dir",
+            "blobs",
+            "--output-dir",
+            "output",
+        ];
+        assert_eq!(
+            RepackCommand::try_parse_from(args).unwrap().compressor,
+            BlobMetadataCompressor::Zstd
+        );
+        assert_eq!(
+            RepackCommand::try_parse_from(args.into_iter().chain(["--compressor", "lz4"]))
+                .unwrap()
+                .compressor,
+            BlobMetadataCompressor::Lz4Block
+        );
+        assert!(RepackCommand::try_parse_from(
+            args.into_iter().chain(["--compressor", "erofs-zstd"])
+        )
+        .is_err());
+    }
 }
