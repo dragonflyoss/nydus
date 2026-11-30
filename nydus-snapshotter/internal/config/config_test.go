@@ -758,10 +758,10 @@ func TestConfig_Paths(t *testing.T) {
 			expect: func(t *testing.T, cfg *Config) {
 				assert := assert.New(t)
 				id := strings.Repeat("a", 64)
-				assert.Equal("/run/nydus-snapshotter/nydusd/"+id+".sock", cfg.APISocket(id))
-				assert.Len(cfg.APISocket(id), 99)
+				assert.Equal("/run/nydus-snapshotter/nydusd/"+id+".sock", cfg.DaemonSocketPath(id))
+				assert.Len(cfg.DaemonSocketPath(id), 99)
 				assert.Equal("/run/nydus-snapshotter/nydusd/"+id, cfg.DaemonRuntimeDir(id))
-				assert.Equal("/var/lib/nydus-snapshotter/nydusd/"+id, cfg.DaemonInstanceDir(id))
+				assert.Equal("/var/lib/nydus-snapshotter/nydusd/"+id, cfg.DaemonRootDir(id))
 				assert.Equal("/var/lib/nydus-snapshotter/cache", cfg.CacheDir())
 			},
 		},

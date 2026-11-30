@@ -81,18 +81,17 @@ func (b *BootstrapLayer) Blobs() ([]string, error) {
 	return blobs, nil
 }
 
-// describeImage fills the image's part of a daemon's record: the reference, its
-// registry host, the blobs the layer names, and now as the creation time.
-func (b *BootstrapLayer) describeImage(instance *store.Instance, ref *registry.Reference) error {
+// describeImage fills the image's part of a daemon's record: the reference,
+// the blobs the layer names, and now as the creation time.
+func (b *BootstrapLayer) describeImage(record *store.Daemon, ref *registry.Reference) error {
 	blobs, err := b.Blobs()
 	if err != nil {
 		return err
 	}
 
-	instance.ImageRef = ref.Name
-	instance.RegistryHost = ref.Host
-	instance.Blobs = blobs
-	instance.CreatedAt = time.Now()
+	record.ImageRef = ref.Name
+	record.Blobs = blobs
+	record.CreatedAt = time.Now()
 
 	return nil
 }

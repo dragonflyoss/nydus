@@ -63,23 +63,21 @@ var (
 		Capabilities: []string{nydusd.CapabilityBackendAuthBasic},
 	}
 
-	mockInstance = &store.Instance{
+	mockRecord = &store.Daemon{
 		ChainID:      mockChainID,
 		ImageRef:     "registry.example.com/team/app",
-		RegistryHost: "registry.example.com",
 		Unit:         mockUnit,
-		APISocket:    "/run/nydus-snapshotter/nydusd/ab.sock",
+		SocketPath:   "/run/nydus-snapshotter/nydusd/ab.sock",
 		CreatedAt:    time.Unix(1700000000, 0).UTC(),
 		Version:      "3.0.0",
 		Capabilities: []string{nydusd.CapabilityBackendAuthBasic},
 	}
 
-	mockOtherInstance = &store.Instance{
+	mockOtherRecord = &store.Daemon{
 		ChainID:      "sha256:" + mockOtherID,
 		ImageRef:     "registry.example.com/team/other",
-		RegistryHost: "registry.example.com",
 		Unit:         mockOtherUnit,
-		APISocket:    "/run/nydus-snapshotter/nydusd/cd.sock",
+		SocketPath:   "/run/nydus-snapshotter/nydusd/cd.sock",
 		CreatedAt:    time.Unix(1700000000, 0).UTC(),
 		Version:      "3.0.0",
 		Capabilities: []string{nydusd.CapabilityBackendAuthBasic},
@@ -128,7 +126,7 @@ func TestNew(t *testing.T) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				assert.False(f.(*fileSystem).limitsDeferred.Load())
-				for _, dir := range []string{cfg.CacheDir(), cfg.DaemonInstancesDir(), cfg.DaemonRuntimesDir()} {
+				for _, dir := range []string{cfg.CacheDir(), cfg.DaemonRootsDir(), cfg.DaemonRuntimesDir()} {
 					info, err := os.Stat(dir)
 					assert.NoError(err)
 					assert.Equal(os.ModeDir|0o700, info.Mode())
@@ -215,7 +213,7 @@ func TestNew(t *testing.T) {
 			cfg.RuntimeDir = filepath.Join(root, "run")
 			tc.prepare(t, cfg)
 
-			s, err := store.New(filepath.Join(root, "nydusd.db"), store.DefaultOpenTimeout)
+			s, err := store.New(filepath.Join(root, "nydusd.db"))
 			assert.NoError(t, err)
 			t.Cleanup(func() { s.Close() })
 
@@ -253,18 +251,23 @@ func TestFileSystem_Mount(t *testing.T) {
 				starts, failures := testutil.ToFloat64(metrics.DaemonStartsTotal), testutil.ToFloat64(metrics.DaemonStartFailuresTotal)
 				mountpoint, err := f.Mount(t.Context(), image)
 				assert.NoError(err)
-				assert.Equal(filepath.Join(cfg.DaemonInstanceDir(id), "mnt"), mountpoint)
+				assert.Equal(filepath.Join(cfg.DaemonRootDir(id), "mnt"), mountpoint)
 				assert.Equal(starts+1, testutil.ToFloat64(metrics.DaemonStartsTotal))
 				assert.Equal(failures, testutil.ToFloat64(metrics.DaemonStartFailuresTotal))
 
-				instance, err := f.store.GetInstance(mockChainID)
+				record, err := f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
-				assert.Equal("registry.example.com", instance.RegistryHost)
-				assert.Equal([]string{mockBlobID}, instance.Blobs)
-				assert.Equal(mockDaemonInfo.Version, instance.Version)
-				assert.Equal(mockDaemonInfo.Capabilities, instance.Capabilities)
-				assert.FileExists(instance.Bootstrap)
+				assert.Equal([]string{mockBlobID}, record.Blobs)
+				assert.Equal(mockDaemonInfo.Version, record.Version)
+				assert.Equal(mockDaemonInfo.Capabilities, record.Capabilities)
+				assert.FileExists(record.BootstrapPath)
 				assert.FileExists(filepath.Join(cfg.CacheDir(), mockBlobID+cache.BlobMetaSuffix))
+				blobs, err := f.store.ListBlobs()
+				assert.NoError(err)
+				assert.Len(blobs, 1)
+				assert.Equal(mockBlobID, blobs[0].ID)
+				assert.Equal(uint64(1), blobs[0].UsageCount)
+				assert.WithinDuration(time.Now(), blobs[0].UpdatedAt, time.Minute)
 
 				rendered, err := os.ReadFile(filepath.Join(cfg.DaemonRuntimeDir(id), "config.yaml"))
 				assert.NoError(err)
@@ -298,10 +301,10 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert := assert.New(t)
 				_, err := f.Mount(t.Context(), image)
 				assert.NoError(err)
-				instance, err := f.store.GetInstance(mockChainID)
+				record, err := f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
-				assert.Equal(mockUnit, instance.Unit)
-				assert.Equal(mockDaemonInfo.Version, instance.Version)
+				assert.Equal(mockUnit, record.Unit)
+				assert.Equal(mockDaemonInfo.Version, record.Version)
 			},
 		},
 		{
@@ -313,12 +316,12 @@ func TestFileSystem_Mount(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				assert.NoError(f.store.PutInstance(&store.Instance{ChainID: mockChainID, Unit: mockUnit, Version: "2.9.0"}))
+				assert.NoError(f.store.PutDaemon(&store.Daemon{ChainID: mockChainID, Unit: mockUnit, Version: "2.9.0"}))
 				_, err := f.Mount(t.Context(), image)
 				assert.NoError(err)
-				instance, err := f.store.GetInstance(mockChainID)
+				record, err := f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
-				assert.Equal("2.9.0", instance.Version)
+				assert.Equal("2.9.0", record.Version)
 			},
 		},
 		{
@@ -331,13 +334,13 @@ func TestFileSystem_Mount(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				assert.NoError(f.store.PutInstance(&store.Instance{ChainID: mockChainID, Unit: mockUnit}))
+				assert.NoError(f.store.PutDaemon(&store.Daemon{ChainID: mockChainID, Unit: mockUnit}))
 				_, err := f.Mount(t.Context(), image)
 				assert.NoError(err)
-				instance, err := f.store.GetInstance(mockChainID)
+				record, err := f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
-				assert.Equal(mockDaemonInfo.Version, instance.Version)
-				assert.Equal(mockDaemonInfo.Capabilities, instance.Capabilities)
+				assert.Equal(mockDaemonInfo.Version, record.Version)
+				assert.Equal(mockDaemonInfo.Capabilities, record.Capabilities)
 			},
 		},
 		{
@@ -361,7 +364,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert.ErrorIs(err, errdefs.ErrFailedPrecondition)
 				assert.NotErrorIs(err, errdefs.ErrNotImplemented)
 				assert.ErrorContains(err, "must be of one release")
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
 		},
@@ -389,7 +392,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				starts := testutil.ToFloat64(metrics.DaemonStartsTotal)
 				_, err := f.Mount(t.Context(), image)
 				assert.ErrorIs(err, errdefs.ErrUnavailable)
-				assert.NoDirExists(f.cfg.Load().DaemonInstanceDir(mockID))
+				assert.NoDirExists(f.cfg.Load().DaemonRootDir(mockID))
 				assert.Equal(starts, testutil.ToFloat64(metrics.DaemonStartsTotal))
 			},
 		},
@@ -404,7 +407,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				image.Ref = mockInvalidRef
 				_, err := f.Mount(t.Context(), image)
 				assert.Error(err)
-				assert.NoDirExists(f.cfg.Load().DaemonInstanceDir(mockID))
+				assert.NoDirExists(f.cfg.Load().DaemonRootDir(mockID))
 			},
 		},
 		{
@@ -424,7 +427,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert.ErrorContains(err, "job failed, see journalctl -u "+mockUnit)
 				assert.Equal(starts+1, testutil.ToFloat64(metrics.DaemonStartsTotal))
 				assert.Equal(failures+1, testutil.ToFloat64(metrics.DaemonStartFailuresTotal))
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
 		},
@@ -442,7 +445,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert := assert.New(t)
 				_, err := f.Mount(t.Context(), image)
 				assert.ErrorContains(err, "is not mounted")
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
 		},
@@ -464,7 +467,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert := assert.New(t)
 				_, err := f.Mount(t.Context(), image)
 				assert.ErrorContains(err, "reported ready but is not: foo")
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
 		},
@@ -577,7 +580,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				image.Ref = mockInvalidRef
 				_, err := f.Mount(t.Context(), image)
 				assert.Error(err)
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
 		},
@@ -593,7 +596,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert.NoError(os.RemoveAll(image.BootstrapDir))
 				_, err := f.Mount(t.Context(), image)
 				assert.ErrorIs(err, os.ErrNotExist)
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
 		},
@@ -609,7 +612,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert := assert.New(t)
 				_, err := f.Mount(t.Context(), image)
 				assert.EqualError(err, "identify daemon "+mockUnit+": foo")
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
 		},
@@ -643,7 +646,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert := assert.New(t)
 				_, err := f.Mount(t.Context(), image)
 				assert.EqualError(err, "foo")
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
 		},
@@ -657,7 +660,7 @@ func TestFileSystem_Mount(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				socket := f.cfg.Load().APISocket(mockID)
+				socket := f.cfg.Load().DaemonSocketPath(mockID)
 				assert.NoError(os.MkdirAll(filepath.Join(socket, "child"), 0o700))
 				_, err := f.Mount(t.Context(), image)
 				assert.ErrorContains(err, "remove stale api socket")
@@ -680,7 +683,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert.NoError(os.WriteFile(dir, nil, 0o644))
 				_, err := f.Mount(t.Context(), image)
 				assert.ErrorContains(err, "create "+dir)
-				assert.NoDirExists(cfg.DaemonInstanceDir(mockID))
+				assert.NoDirExists(cfg.DaemonRootDir(mockID))
 			},
 		},
 		{
@@ -696,7 +699,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert.NoError(os.Remove(filepath.Join(image.BootstrapDir, "image", bootstrapFile)))
 				_, err := f.Mount(t.Context(), image)
 				assert.ErrorIs(err, os.ErrNotExist)
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
 		},
@@ -712,7 +715,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert := assert.New(t)
 				assert.NoError(f.store.Close())
 				_, err := f.Mount(t.Context(), image)
-				assert.ErrorContains(err, "record instance")
+				assert.ErrorContains(err, "record daemon")
 			},
 		},
 		{
@@ -768,7 +771,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert := assert.New(t)
 				_, err := f.Mount(t.Context(), image)
 				assert.EqualError(err, "identify daemon "+mockUnit+": foo")
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
 		},
@@ -787,7 +790,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				_, err := f.Mount(t.Context(), image)
 				assert.ErrorContains(err, "job failed")
 				assert.NotContains(err.Error(), "foo")
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
 		},
@@ -804,7 +807,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert.NoError(os.Remove(f.cfg.Load().CacheDir()))
 				_, err := f.Mount(t.Context(), image)
 				assert.ErrorContains(err, "link ")
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
 		},
@@ -853,7 +856,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert := assert.New(t)
 				_, err := f.Mount(t.Context(), image)
 				assert.NoError(err)
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
 		},
@@ -886,7 +889,7 @@ func TestFileSystem_Mount(t *testing.T) {
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
 
-			s, err := store.New(filepath.Join(root, "nydusd.db"), store.DefaultOpenTimeout)
+			s, err := store.New(filepath.Join(root, "nydusd.db"))
 			assert.NoError(t, err)
 			t.Cleanup(func() { s.Close() })
 
@@ -936,7 +939,7 @@ func TestFileSystem_Release(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, d *Daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
 		},
@@ -950,7 +953,7 @@ func TestFileSystem_Release(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, d *Daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
 		},
@@ -965,10 +968,9 @@ func TestFileSystem_Release(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, d *Daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				_, err = f.store.GetInstance(mockChainID)
+				record, err := f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
-				_, counted := f.exited.Load(d.id)
-				assert.True(counted)
+				assert.WithinDuration(time.Now(), record.FailedAt, time.Minute)
 			},
 		},
 		{
@@ -981,10 +983,9 @@ func TestFileSystem_Release(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, d *Daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				_, err = f.store.GetInstance(mockChainID)
+				record, err := f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
-				_, counted := f.exited.Load(d.id)
-				assert.False(counted)
+				assert.True(record.FailedAt.IsZero())
 			},
 		},
 		{
@@ -1001,7 +1002,7 @@ func TestFileSystem_Release(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, d *Daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
 		},
@@ -1017,8 +1018,13 @@ func TestFileSystem_Release(t *testing.T) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				exits := testutil.ToFloat64(metrics.DaemonUnexpectedExitsTotal)
+				record, err := f.store.GetDaemon(mockChainID)
+				assert.NoError(err)
 				assert.NoError(f.Release(t.Context(), mockUsed))
 				assert.Equal(exits, testutil.ToFloat64(metrics.DaemonUnexpectedExitsTotal))
+				released, err := f.store.GetDaemon(mockChainID)
+				assert.NoError(err)
+				assert.Equal(record.FailedAt, released.FailedAt)
 			},
 		},
 		{
@@ -1034,7 +1040,7 @@ func TestFileSystem_Release(t *testing.T) {
 				_, reported := f.unresponsive.Load(d.id)
 				assert.True(reported)
 				assert.Equal(float64(1), testutil.ToFloat64(metrics.UnresponsiveDaemons))
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
 		},
@@ -1127,7 +1133,7 @@ func TestFileSystem_Release(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, d *Daemon, err error) {
 				assert := assert.New(t)
 				assert.EqualError(err, "foo")
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
 		},
@@ -1155,7 +1161,7 @@ func TestFileSystem_Release(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, d *Daemon, err error) {
 				assert := assert.New(t)
 				assert.EqualError(err, "release "+mockUnit+": foo")
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
 		},
@@ -1169,7 +1175,7 @@ func TestFileSystem_Release(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, d *Daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
 		},
@@ -1184,7 +1190,7 @@ func TestFileSystem_Release(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, d *Daemon, err error) {
 				assert := assert.New(t)
 				assert.EqualError(err, "release "+mockUnit+": foo")
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
 		},
@@ -1198,7 +1204,7 @@ func TestFileSystem_Release(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, d *Daemon, err error) {
 				assert := assert.New(t)
 				assert.ErrorIs(err, context.Canceled)
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
 		},
@@ -1244,7 +1250,7 @@ func TestFileSystem_Release(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, d *Daemon, err error) {
 				assert := assert.New(t)
 				assert.EqualError(err, "release "+mockUnit+": foo")
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
 		},
@@ -1262,7 +1268,7 @@ func TestFileSystem_Release(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, d *Daemon, err error) {
 				assert := assert.New(t)
 				assert.EqualError(err, "release "+mockUnit+": foo")
-				_, err = f.store.GetInstance(mockChainID)
+				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
 		},
@@ -1295,7 +1301,7 @@ func TestFileSystem_Release(t *testing.T) {
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
 
-			s, err := store.New(filepath.Join(root, "nydusd.db"), store.DefaultOpenTimeout)
+			s, err := store.New(filepath.Join(root, "nydusd.db"))
 			assert.NoError(t, err)
 			t.Cleanup(func() { s.Close() })
 
@@ -1319,7 +1325,7 @@ func TestFileSystem_Release(t *testing.T) {
 			}
 
 			d := f.daemon(f.cfg.Load(), id)
-			assert.NoError(t, f.store.PutInstance(d.Instance))
+			assert.NoError(t, f.store.PutDaemon(d.Record))
 			if tc.runtimeDir {
 				assert.NoError(t, os.MkdirAll(d.RuntimeDir, 0o700))
 			}
@@ -1368,7 +1374,7 @@ func TestFileSystem_MountRelease(t *testing.T) {
 				close(proceed)
 				assert.NoError(<-mounted)
 				assert.NoError(<-released)
-				_, err := f.store.GetInstance(mockChainID)
+				_, err := f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
 		},
@@ -1424,7 +1430,7 @@ func TestFileSystem_MountRelease(t *testing.T) {
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
 
-			s, err := store.New(filepath.Join(root, "nydusd.db"), store.DefaultOpenTimeout)
+			s, err := store.New(filepath.Join(root, "nydusd.db"))
 			assert.NoError(t, err)
 			t.Cleanup(func() { s.Close() })
 
@@ -1468,9 +1474,9 @@ func TestFileSystem_ReleaseConcurrent(t *testing.T) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				assert.EqualValues(daemonConcurrency, stopping)
-				instances, err := f.store.ListInstances()
+				records, err := f.store.ListDaemons()
 				assert.NoError(err)
-				assert.Empty(instances)
+				assert.Empty(records)
 			},
 		},
 		{
@@ -1485,10 +1491,10 @@ func TestFileSystem_ReleaseConcurrent(t *testing.T) {
 				assert := assert.New(t)
 				assert.ErrorContains(err, fmt.Sprintf("release %s: foo", ids[0].Unit()))
 				assert.ErrorContains(err, fmt.Sprintf("release %s: bar", ids[1].Unit()))
-				instances, err := f.store.ListInstances()
+				records, err := f.store.ListDaemons()
 				assert.NoError(err)
-				assert.Len(instances, 2)
-				_, err = f.store.GetInstance(ids[2].ChainID())
+				assert.Len(records, 2)
+				_, err = f.store.GetDaemon(ids[2].ChainID())
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
 		},
@@ -1531,7 +1537,7 @@ func TestFileSystem_ReleaseConcurrent(t *testing.T) {
 				assert.NoError(t, os.CopyFS(root, mockRootFS))
 				assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
 
-				s, err := store.New(filepath.Join(root, "nydusd.db"), store.DefaultOpenTimeout)
+				s, err := store.New(filepath.Join(root, "nydusd.db"))
 				assert.NoError(t, err)
 				t.Cleanup(func() { s.Close() })
 
@@ -1549,7 +1555,7 @@ func TestFileSystem_ReleaseConcurrent(t *testing.T) {
 				f.cfg.Store(cfg)
 
 				for _, id := range ids {
-					assert.NoError(t, f.store.PutInstance(f.daemon(f.cfg.Load(), id).Instance))
+					assert.NoError(t, f.store.PutDaemon(f.daemon(f.cfg.Load(), id).Record))
 				}
 
 				released := make(chan error, 1)
@@ -1566,17 +1572,95 @@ func TestFileSystem_ReleaseConcurrent(t *testing.T) {
 	}
 }
 
-func TestFileSystem_RunningBlobs(t *testing.T) {
+func TestFileSystem_recordBlobUsage(t *testing.T) {
 	tests := []struct {
-		name      string
-		instances []*store.Instance
-		closed    bool
-		mock      func(m *systemdmocks.MockSystemdMockRecorder)
-		expect    func(t *testing.T, blobs map[string]struct{}, err error)
+		name   string
+		blobs  []*store.Blob
+		expect func(t *testing.T, f *fileSystem)
 	}{
 		{
-			name:      "blobs of every recorded daemon",
-			instances: []*store.Instance{{ChainID: mockChainID, Unit: mockUnit, Blobs: []string{"aaaa", "bbbb"}}},
+			name: "count the use of a new blob",
+			expect: func(t *testing.T, f *fileSystem) {
+				assert := assert.New(t)
+				assert.NoError(f.recordBlobUsage([]string{mockBlobID}))
+				blob, err := f.store.GetBlob(mockBlobID)
+				assert.NoError(err)
+				assert.Equal(uint64(1), blob.UsageCount)
+				assert.WithinDuration(time.Now(), blob.CreatedAt, time.Minute)
+				assert.WithinDuration(time.Now(), blob.UpdatedAt, time.Minute)
+			},
+		},
+		{
+			name:  "count the use of a recorded blob and keep the rest of it",
+			blobs: []*store.Blob{{ID: mockBlobID, ContentLength: 512, UsageCount: 2, PreheatedAt: time.Unix(1700000000, 0).UTC(), CreatedAt: time.Unix(1600000000, 0).UTC()}},
+			expect: func(t *testing.T, f *fileSystem) {
+				assert := assert.New(t)
+				assert.NoError(f.recordBlobUsage([]string{mockBlobID}))
+				blob, err := f.store.GetBlob(mockBlobID)
+				assert.NoError(err)
+				assert.Equal(uint64(3), blob.UsageCount)
+				assert.Equal(uint64(512), blob.ContentLength)
+				assert.Equal(time.Unix(1700000000, 0).UTC(), blob.PreheatedAt)
+				assert.Equal(time.Unix(1600000000, 0).UTC(), blob.CreatedAt)
+				assert.WithinDuration(time.Now(), blob.UpdatedAt, time.Minute)
+			},
+		},
+		{
+			name: "count every use of daemons that start together",
+			expect: func(t *testing.T, f *fileSystem) {
+				assert := assert.New(t)
+				var wg sync.WaitGroup
+				for range 16 {
+					wg.Go(func() { assert.NoError(f.recordBlobUsage([]string{mockBlobID, mockOtherBlobID})) })
+				}
+				wg.Wait()
+
+				blobs, err := f.store.ListBlobs()
+				assert.NoError(err)
+				assert.Len(blobs, 2)
+				assert.Equal(uint64(16), blobs[0].UsageCount)
+				assert.Equal(uint64(16), blobs[1].UsageCount)
+			},
+		},
+		{
+			name:  "touch a blob without counting a use",
+			blobs: []*store.Blob{{ID: mockBlobID, UsageCount: 2, UpdatedAt: time.Unix(1700000000, 0).UTC()}},
+			expect: func(t *testing.T, f *fileSystem) {
+				assert := assert.New(t)
+				assert.NoError(f.touchBlobs([]string{mockBlobID}))
+				blob, err := f.store.GetBlob(mockBlobID)
+				assert.NoError(err)
+				assert.Equal(uint64(2), blob.UsageCount)
+				assert.WithinDuration(time.Now(), blob.UpdatedAt, time.Minute)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := store.New(filepath.Join(t.TempDir(), "nydusd.db"))
+			if !assert.NoError(t, err) {
+				t.FailNow()
+			}
+			defer s.Close()
+			assert.NoError(t, s.PutBlobs(tc.blobs))
+
+			tc.expect(t, &fileSystem{store: s})
+		})
+	}
+}
+
+func TestFileSystem_RunningBlobs(t *testing.T) {
+	tests := []struct {
+		name    string
+		records []*store.Daemon
+		closed  bool
+		mock    func(m *systemdmocks.MockSystemdMockRecorder)
+		expect  func(t *testing.T, blobs map[string]struct{}, err error)
+	}{
+		{
+			name:    "blobs of every recorded daemon",
+			records: []*store.Daemon{{ChainID: mockChainID, Unit: mockUnit, Blobs: []string{"aaaa", "bbbb"}}},
 			mock: func(m *systemdmocks.MockSystemdMockRecorder) {
 				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
 			},
@@ -1631,10 +1715,10 @@ func TestFileSystem_RunningBlobs(t *testing.T) {
 			},
 		},
 		{
-			name:      "records cannot be read",
-			instances: []*store.Instance{{ChainID: mockChainID, Unit: mockUnit, Blobs: []string{"aaaa"}}},
-			closed:    true,
-			mock:      func(m *systemdmocks.MockSystemdMockRecorder) {},
+			name:    "records cannot be read",
+			records: []*store.Daemon{{ChainID: mockChainID, Unit: mockUnit, Blobs: []string{"aaaa"}}},
+			closed:  true,
+			mock:    func(m *systemdmocks.MockSystemdMockRecorder) {},
 			expect: func(t *testing.T, blobs map[string]struct{}, err error) {
 				assert := assert.New(t)
 				assert.Error(err)
@@ -1642,8 +1726,8 @@ func TestFileSystem_RunningBlobs(t *testing.T) {
 			},
 		},
 		{
-			name:      "unit that is no daemon",
-			instances: []*store.Instance{{ChainID: mockChainID, Unit: mockUnit, Blobs: []string{"aaaa"}}},
+			name:    "unit that is no daemon",
+			records: []*store.Daemon{{ChainID: mockChainID, Unit: mockUnit, Blobs: []string{"aaaa"}}},
 			mock: func(m *systemdmocks.MockSystemdMockRecorder) {
 				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive, "nydusd-helper.service": systemd.ActiveStateActive}, nil).Times(1)
 			},
@@ -1673,7 +1757,7 @@ func TestFileSystem_RunningBlobs(t *testing.T) {
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
 
-			s, err := store.New(filepath.Join(root, "nydusd.db"), store.DefaultOpenTimeout)
+			s, err := store.New(filepath.Join(root, "nydusd.db"))
 			assert.NoError(t, err)
 			t.Cleanup(func() { s.Close() })
 
@@ -1690,8 +1774,8 @@ func TestFileSystem_RunningBlobs(t *testing.T) {
 			}
 			f.cfg.Store(cfg)
 
-			for _, instance := range tc.instances {
-				assert.NoError(t, f.store.PutInstance(instance))
+			for _, record := range tc.records {
+				assert.NoError(t, f.store.PutDaemon(record))
 			}
 
 			if tc.closed {

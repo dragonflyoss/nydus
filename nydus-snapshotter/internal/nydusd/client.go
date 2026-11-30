@@ -100,15 +100,15 @@ type client struct {
 	http *http.Client
 }
 
-// NewClient returns a client of the daemon API listening on socket.
-func NewClient(socket string) Client {
+// NewClient returns a client of the daemon API listening on socketPath.
+func NewClient(socketPath string) Client {
 	dialer := &net.Dialer{}
 	return &client{
 		http: &http.Client{
 			Timeout: requestTimeout,
 			Transport: &http.Transport{
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					return dialer.DialContext(ctx, "unix", socket)
+					return dialer.DialContext(ctx, "unix", socketPath)
 				},
 				DisableKeepAlives: true,
 			},

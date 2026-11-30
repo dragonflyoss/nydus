@@ -17,7 +17,7 @@ import (
 // Driver is how a v3 daemon mounts an image, the seam where further nydus
 // mount modes plug in; fuse is the one implemented.
 type Driver interface {
-	// Name returns the driver name recorded in instances.
+	// Name returns the driver name a daemon's record holds.
 	Name() string
 
 	// Args returns the daemon's arguments after the nydus binary.

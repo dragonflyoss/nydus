@@ -151,7 +151,7 @@ func TestFileSystem_Reload(t *testing.T) {
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
 
-			s, err := store.New(filepath.Join(root, "nydusd.db"), store.DefaultOpenTimeout)
+			s, err := store.New(filepath.Join(root, "nydusd.db"))
 			assert.NoError(t, err)
 			t.Cleanup(func() { s.Close() })
 

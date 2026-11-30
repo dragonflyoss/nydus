@@ -35,7 +35,7 @@ type Config struct {
 	path string
 
 	// RootDir is the directory of persistent data: snapshots, the cache and
-	// instances.
+	// daemon directories.
 	RootDir string `yaml:"root_dir"`
 
 	// RuntimeDir is the directory of transient data on tmpfs: daemon API
@@ -516,7 +516,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("runtime_dir must be an absolute path, got %q", c.RuntimeDir)
 	}
 
-	if socket := c.APISocket(strings.Repeat("0", daemonIDLength)); len(socket) > maxSocketPath {
+	if socket := c.DaemonSocketPath(strings.Repeat("0", daemonIDLength)); len(socket) > maxSocketPath {
 		return fmt.Errorf("runtime_dir %q makes the daemon API socket %d bytes long, over the %d byte limit", c.RuntimeDir, len(socket), maxSocketPath)
 	}
 
@@ -774,14 +774,14 @@ func (c *Config) DaemonRuntimesDir() string {
 	return filepath.Join(c.RuntimeDir, "nydusd")
 }
 
-// DaemonInstancesDir returns the persistent parent of the daemons'
+// DaemonRootsDir returns the persistent parent of the daemons'
 // directories.
-func (c *Config) DaemonInstancesDir() string {
+func (c *Config) DaemonRootsDir() string {
 	return filepath.Join(c.RootDir, "nydusd")
 }
 
-// APISocket returns the API socket of a daemon.
-func (c *Config) APISocket(id string) string {
+// DaemonSocketPath returns the path of the API socket of a daemon.
+func (c *Config) DaemonSocketPath(id string) string {
 	return filepath.Join(c.DaemonRuntimesDir(), id+".sock")
 }
 
@@ -790,9 +790,9 @@ func (c *Config) DaemonRuntimeDir(id string) string {
 	return filepath.Join(c.DaemonRuntimesDir(), id)
 }
 
-// DaemonInstanceDir returns the persistent directory of a daemon.
-func (c *Config) DaemonInstanceDir(id string) string {
-	return filepath.Join(c.DaemonInstancesDir(), id)
+// DaemonRootDir returns the persistent directory of a daemon.
+func (c *Config) DaemonRootDir(id string) string {
+	return filepath.Join(c.DaemonRootsDir(), id)
 }
 
 // PreheatRuntimesDir returns the tmpfs parent of the preheats' directories.

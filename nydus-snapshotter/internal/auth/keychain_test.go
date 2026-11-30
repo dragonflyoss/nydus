@@ -27,13 +27,13 @@ import (
 var (
 	mockDockerHubReference = &registry.Reference{
 		Name:       "docker.io/library/ubuntu:24.04",
-		Host:       "docker.io",
+		Registry:   "docker.io",
 		Repository: "library/ubuntu",
 	}
 
 	mockRegistryReference = &registry.Reference{
 		Name:       "registry.example.com/team/app:v1",
-		Host:       "registry.example.com",
+		Registry:   "registry.example.com",
 		Repository: "team/app",
 	}
 

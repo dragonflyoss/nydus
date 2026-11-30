@@ -127,6 +127,15 @@ func TestFileSystem_Preheat(t *testing.T) {
 				assert.Equal(mockPreheatSucceeded.Blobs, preheat.Blobs)
 				assert.Empty(preheat.Description)
 				assert.NoFileExists(filepath.Join(f.cfg.Load().PreheatRuntimeDir(mockID), preheatConfigFile))
+				blobs, err := f.store.ListBlobs()
+				assert.NoError(err)
+				assert.Len(blobs, 2)
+				for _, blob := range blobs {
+					assert.Equal(uint64(512), blob.ContentLength)
+					assert.True(mockPreheatSucceeded.UpdatedAt.Equal(blob.PreheatedAt))
+					assert.True(mockPreheatSucceeded.UpdatedAt.Equal(blob.UpdatedAt))
+					assert.True(blob.FailedAt.IsZero())
+				}
 			},
 		},
 		{
@@ -235,6 +244,14 @@ func TestFileSystem_Preheat(t *testing.T) {
 				assert.Equal(PreheatStateFailed, preheat.State)
 				assert.Equal(mockPreheatFailed.Description, preheat.Description)
 				assert.Equal(mockPreheatFailed.Blobs, preheat.Blobs)
+				blobs, err := f.store.ListBlobs()
+				assert.NoError(err)
+				assert.Len(blobs, 2)
+				for _, blob := range blobs {
+					assert.Equal(uint64(512), blob.ContentLength)
+					assert.Equal(blob.ID == mockBlobID, mockPreheatFailed.UpdatedAt.Equal(blob.PreheatedAt))
+					assert.Equal(blob.ID == mockOtherBlobID, mockPreheatFailed.UpdatedAt.Equal(blob.FailedAt))
+				}
 			},
 		},
 		{
@@ -363,7 +380,7 @@ func TestFileSystem_Preheat(t *testing.T) {
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
 
-			s, err := store.New(filepath.Join(root, "nydusd.db"), store.DefaultOpenTimeout)
+			s, err := store.New(filepath.Join(root, "nydusd.db"))
 			assert.NoError(t, err)
 			t.Cleanup(func() { s.Close() })
 
@@ -484,7 +501,7 @@ func TestFileSystem_startPreheat(t *testing.T) {
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
 
-			s, err := store.New(filepath.Join(root, "nydusd.db"), store.DefaultOpenTimeout)
+			s, err := store.New(filepath.Join(root, "nydusd.db"))
 			assert.NoError(t, err)
 			t.Cleanup(func() { s.Close() })
 
@@ -616,7 +633,7 @@ func TestFileSystem_StatPreheat(t *testing.T) {
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
 
-			s, err := store.New(filepath.Join(root, "nydusd.db"), store.DefaultOpenTimeout)
+			s, err := store.New(filepath.Join(root, "nydusd.db"))
 			assert.NoError(t, err)
 			t.Cleanup(func() { s.Close() })
 
@@ -748,7 +765,7 @@ func TestFileSystem_recoverPreheats(t *testing.T) {
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
 
-			s, err := store.New(filepath.Join(root, "nydusd.db"), store.DefaultOpenTimeout)
+			s, err := store.New(filepath.Join(root, "nydusd.db"))
 			assert.NoError(t, err)
 			t.Cleanup(func() { s.Close() })
 

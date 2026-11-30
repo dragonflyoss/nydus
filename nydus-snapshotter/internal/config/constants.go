@@ -45,7 +45,7 @@ const (
 	DefaultPath = "/etc/nydus-snapshotter/config.yaml"
 
 	// DefaultRootDir is the default directory of persistent data: snapshots,
-	// the cache and daemon instances.
+	// the cache and daemon directories.
 	DefaultRootDir = "/var/lib/nydus-snapshotter"
 
 	// DefaultRuntimeDir is the default directory of transient data, on tmpfs:

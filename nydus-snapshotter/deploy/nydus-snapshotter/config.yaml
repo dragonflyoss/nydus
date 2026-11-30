@@ -1,4 +1,4 @@
-# Persistent data: snapshots, the blob cache and daemon instances.
+# Persistent data: snapshots, the blob cache and daemon directories.
 root_dir: /var/lib/nydus-snapshotter
 # Transient data on tmpfs: daemon API sockets and rendered configs, which
 # carry credentials.

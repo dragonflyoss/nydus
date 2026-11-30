@@ -24,7 +24,7 @@ func TestParseReference(t *testing.T) {
 			expect: func(t *testing.T, ref *Reference, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				assert.Equal(&Reference{Name: "docker.io/library/ubuntu:24.04", Host: "docker.io", Repository: "library/ubuntu"}, ref)
+				assert.Equal(&Reference{Name: "docker.io/library/ubuntu:24.04", Registry: "docker.io", Repository: "library/ubuntu"}, ref)
 			},
 		},
 		{
@@ -33,7 +33,7 @@ func TestParseReference(t *testing.T) {
 			expect: func(t *testing.T, ref *Reference, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				assert.Equal("registry.example.com:5000", ref.Host)
+				assert.Equal("registry.example.com:5000", ref.Registry)
 				assert.Equal("team/app", ref.Repository)
 			},
 		},

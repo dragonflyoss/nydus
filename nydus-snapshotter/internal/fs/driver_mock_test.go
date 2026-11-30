@@ -27,7 +27,7 @@ type MockDriverMockRecorder struct {
 	mock *MockDriver
 }
 
-// NewMockDriver creates a new mock instance.
+// NewMockDriver creates a new mock record.
 func NewMockDriver(ctrl *gomock.Controller) *MockDriver {
 	mock := &MockDriver{ctrl: ctrl}
 	mock.recorder = &MockDriverMockRecorder{mock}

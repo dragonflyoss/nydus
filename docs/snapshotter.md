@@ -43,12 +43,12 @@ implementation today:
  host systemd
    ├─ nydus-snapshotter-v3.service  Before=containerd.service
    │    snapshot   overlay-style snapshotter on core/snapshots/storage
-   │    fs         v3 file system: per-image instance, lock, render, start, wait,
+   │    fs         v3 file system: per-image daemon, lock, render, start, wait,
    │               credential push
    │      └─ Driver: fuse
    │    systemd    units and slices over D-Bus
    │    nydusd     nydus daemon API client
-   │    store      bbolt: instances, blob access times
+   │    store      bbolt: daemons, blobs
    │    auth       kube_secret informer + docker config keyring
    │    registry   image reference, certs.d hosts.toml
    │    cache      blob cache GC
@@ -239,13 +239,13 @@ lock on the cache GC.
 2. Clean up: detach (`MNT_DETACH`) a stale FUSE mount on `mnt/`. Never remove
    the continuity lock files under `/run/nydus/fuse/`; ownership is an `flock`,
    so leftovers do not block.
-3. Link `image/image.boot` into the instance directory, so a bootstrap removed
+3. Link `image/image.boot` into the daemon's directory, so a bootstrap removed
    from one containerd namespace cannot pull the file from under a daemon serving
    another. Seed the cache with each `image/<hex>.blob.meta`. `EEXIST` is
    success; `EXDEV` falls back to a streamed copy through a temporary file and
    `rename`, like `nydusify/internal/nydusfs/extract.go`. Layer content is
    untrusted: paths resolve within the layer (`continuity/fs.RootPath`) and only
-   regular files are linked. Then write the instance record, so a secret
+   regular files are linked. Then write the daemon record, so a secret
    change from now on reaches the daemon.
 4. Render `config.yaml` (0600) under `/run` (see [Configuration](#configuration)).
 5. `StartTransientUnit` with a buffered job
@@ -257,7 +257,7 @@ lock on the cache GC.
 6. Check once what ready stands for: `mnt/` is a FUSE mount in mountinfo, and
    `GET /metrics` on the API socket answers 200. Then ask the daemon what it
    is with `GET /api/v1/daemon` and keep its version and capabilities in the
-   instance record, as kubelet asks a CRI runtime for its version when it
+   daemon record, as kubelet asks a CRI runtime for its version when it
    connects. The path carries the API version: a daemon answering `404` is of
    another API version, and its start fails with `FailedPrecondition`. Nothing
    compares version numbers, since daemons outlive snapshotter upgrades by
@@ -295,7 +295,7 @@ namespace stands on, skips daemons both marked and running without a lock or a
 D-Bus call, and for every other daemon of `system-nydusd.slice` walks the
 metastore again under the per-chainID lock, as containerd's GC marks before it
 sweeps. A daemon still unused gets `StopUnit` (wait for the job; `NoSuchUnit` is
-success), `Driver.Unmount`, and its record and instance directory
+success), `Driver.Unmount`, and its record and directory
 deleted. Eight daemons are handled at a time, as kubelet kills the containers
 of a pod together; one that fails to stop is logged and tried again by the
 next pass, and does not hold up the others. Mount and teardown hold the same
@@ -328,7 +328,8 @@ container by one GC interval.
 5. Every teardown pass logs and counts, once, a daemon that exited while it
    still had users (`nydus_snapshotter_daemon_unexpected_exits_total`), keeping
    its record so its files are cleaned up once unused; the next `Mounts` starts
-   a fresh one. A daemon gone with a reboot, whose tmpfs runtime dir is gone
+   a fresh one. The pass writes `failed_at` into the record, so a snapshotter
+   restart does not count the exit again. A daemon gone with a reboot, whose tmpfs runtime dir is gone
    too, is not counted. The pass also sets `nydus_snapshotter_running_daemons`.
 6. Every teardown pass probes the daemons in use, eight at a time: the mount
    is in mountinfo and `GET /metrics` answers. A daemon that stops answering
@@ -383,11 +384,11 @@ Behaviour:
   the snapshotter serving. Meanwhile the health status is `NOT_SERVING` and
   nydus images return `ErrUnavailable`; OCI images are unaffected.
 - Once the secrets are synced, and then on every secret change, the chain ID
-  of every recorded instance goes onto a rate-limited workqueue keyed by chain
+  of every recorded daemon goes onto a rate-limited workqueue keyed by chain
   ID, as in sample-controller; the secrets listed at start are reported in one
   pass, not one per secret. Only a daemon listing the `backend_auth_basic` capability
   is pushed to: one that does not serve the call is skipped without it. A
-  worker resolves the credential for that instance again and calls
+  worker resolves the credential for that daemon again and calls
   `PUT /api/v1/backend/auth/basic` only when it differs from the last one pushed, so
   a change to another registry's secret costs a lookup and no call.
   `404` means the daemon lacks the route or has no registry backend; `400`,
@@ -544,10 +545,10 @@ is one blob: `<hex>.blob.data`, `.blob.meta`, `.group.map` and `.prefetch.lock`.
     `content_linux.rs` computes. Without it, usage is `statfs` of the cache
     filesystem, so container upper dirs filling the disk can evict every unused
     blob each round; set `disk_threshold` to bound the cache by its own size.
-- `updated_at` lives in the bbolt bucket `v1/blobs`, touched when a daemon
-  referencing the blob starts or stops. File atime is unreliable under
-  `relatime` and `noatime`.
-- Never evicted: blobs referenced by a running daemon (its instance record,
+- `updated_at` lives in the bbolt bucket `v1/blobs`, set when a daemon
+  referencing the blob starts or stops and when a preheat of it finishes. File
+  atime is unreliable under `relatime` and `noatime`.
+- Never evicted: blobs referenced by a running daemon (its record,
   written before its unit starts and deleted after it stops; while a daemon
   runs without a record, as after `nydusd.db` was lost, a round evicts nothing
   until the daemon's next mount records it again),
@@ -626,7 +627,7 @@ every command ends with the error on a missing or invalid `config.yaml`, at
 the default path too.
 
 ```yaml
-# Persistent data: snapshots, the blob cache and daemon instances.
+# Persistent data: snapshots, the blob cache and daemon directories.
 root_dir: /var/lib/nydus-snapshotter
 # Transient data on tmpfs: daemon API sockets and rendered configs, which
 # carry credentials.
@@ -849,7 +850,7 @@ snapshotter (`/etc/nydus`, `/run/containerd-nydus`, `/var/lib/containerd-nydus`)
 | `/run/nydus-snapshotter/preheat/<chainID>/config.yaml` | Rendered preheat config (holds the credential), removed when the process exits | snapshotter → nydus preheat |
 | `/run/nydus-snapshotter/preheat/<chainID>/{preheat.json,state.json}` | Preheat record; progress and result | snapshotter; nydus preheat → snapshotter |
 | `/var/lib/nydus-snapshotter/metadata.db` | Snapshot metastore (bbolt) | snapshotter |
-| `/var/lib/nydus-snapshotter/nydusd.db` | Instances and blob access times (bbolt) | snapshotter |
+| `/var/lib/nydus-snapshotter/nydusd.db` | Daemons and blobs (bbolt) | snapshotter |
 | `/var/lib/nydus-snapshotter/snapshots/<id>/{fs,work}` | Overlay upper and work dirs; bootstrap `fs/image/` | snapshotter, containerd |
 | `/var/lib/nydus-snapshotter/nydusd/<chainID>/{image.boot,mnt/}` | Linked bootstrap, FUSE mountpoint | snapshotter, nydusd |
 | `/var/lib/nydus-snapshotter/cache/` | Shared blob cache | nydusd |
@@ -866,12 +867,16 @@ The bbolt `nydusd.db` holds:
 - `v1/version`: the count of compatible additions to the `v1` layout, as
   containerd's metadata store keeps one; an incompatible change moves to a
   `v2` bucket.
-- `v1/instances`, keyed by chain ID, as JSON: `{chain_id, driver, image_ref,
-  registry_host, bootstrap, blobs, mountpoint, api_socket, unit, version,
-  capabilities, created_at}`. There is no PID; systemd is the source of truth
+- `v1/daemons`, keyed by chain ID, as JSON: `{chain_id, driver, image_ref,
+  bootstrap_path, blobs, mountpoint, socket_path, unit, version,
+  capabilities, failed_at, created_at, updated_at}`. There is no PID; systemd is the source of truth
   for process state.
-- `v1/blobs`, keyed by blob ID: the time a daemon referencing the blob last
-  started or stopped (`time.MarshalBinary`).
+- `v1/blobs`, keyed by blob ID, as JSON: `{id, content_length, usage_count,
+  preheated_at, failed_at, created_at, updated_at}`. `updated_at` is when the
+  blob was last used: a daemon referencing it started or stopped, or a preheat
+  finished. `usage_count` counts the daemon starts. A finished preheat tells
+  `content_length`, and `preheated_at` or `failed_at`: whether it downloaded
+  the blob completely.
 
 Side effects (D-Bus, mount waits) never run inside a bbolt write transaction.
 
@@ -1160,7 +1165,7 @@ nydus-snapshotter/                  module github.com/dragonflyoss/nydus/nydus-s
 │   ├── preheat/                    NydusSnapshotter gRPC service (service.go), image resolver over containerd (resolver.go)
 │   ├── systemd/                    Systemd (systemd.go), units and slices (unit.go) over systemd's D-Bus API (dbus.go)
 │   ├── nydusd/                     nydus daemon API client
-│   ├── store/                      bbolt instances and blobs
+│   ├── store/                      bbolt daemons and blobs
 │   ├── auth/                       Keychain (keychain.go), keyring, kube_secret and docker config providers
 │   ├── registry/                   image reference, hosts.toml
 │   ├── cache/                      blob cache GC

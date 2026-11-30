@@ -118,7 +118,7 @@ type fileSystem struct {
 	// systemd starts and stops daemon units.
 	systemd systemd.Systemd
 
-	// store persists instances and blob access times.
+	// store persists daemons and blobs.
 	store store.Store
 
 	// keychain resolves registry credentials.
@@ -141,8 +141,9 @@ type fileSystem struct {
 	// daemon is about to use.
 	startLock sync.Locker
 
-	// exited holds the daemons found exited while in use, counted once.
-	exited sync.Map
+	// blobsMu serializes the updates of blobs, which the daemons and the
+	// preheats of several images share: each one gets, changes and puts them.
+	blobsMu sync.Mutex
 
 	// unresponsive holds the daemons that failed their last health check,
 	// reported once.
@@ -169,7 +170,7 @@ func New(ctx context.Context, cfg *config.Config, systemd systemd.Systemd, s sto
 		return nil, err
 	}
 
-	for _, dir := range []string{cfg.CacheDir(), cfg.DaemonInstancesDir(), cfg.DaemonRuntimesDir(), cfg.PreheatRuntimesDir()} {
+	for _, dir := range []string{cfg.CacheDir(), cfg.DaemonRootsDir(), cfg.DaemonRuntimesDir(), cfg.PreheatRuntimesDir()} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("create %s: %w", dir, err)
 		}
@@ -225,9 +226,9 @@ func (f *fileSystem) Mount(ctx context.Context, image *Image) (string, error) {
 
 	cfg := f.cfg.Load()
 	d := f.daemon(cfg, id)
-	state, err := f.settledUnitState(ctx, cfg, d.Instance.Unit)
+	state, err := f.settledUnitState(ctx, cfg, d.Record.Unit)
 	if err != nil {
-		return "", fmt.Errorf("wait for unit %s to settle: %w", d.Instance.Unit, err)
+		return "", fmt.Errorf("wait for unit %s to settle: %w", d.Record.Unit, err)
 	}
 
 	if state == systemd.ActiveStateActive {
@@ -253,16 +254,15 @@ func (f *fileSystem) Mount(ctx context.Context, image *Image) (string, error) {
 		return "", err
 	}
 	metrics.DaemonStartDuration.Observe(time.Since(start).Seconds())
-	f.exited.Delete(id)
 
 	// A reload that listed the units before this one started missed it.
 	if latest := f.cfg.Load(); latest != cfg {
-		if err := f.systemd.SetResources(ctx, d.Instance.Unit, f.daemonResources(latest)); err != nil {
-			log.G(ctx).WithError(err).WithField("unit", d.Instance.Unit).Warn("apply reloaded daemon limits")
+		if err := f.systemd.SetResources(ctx, d.Record.Unit, f.daemonResources(latest)); err != nil {
+			log.G(ctx).WithError(err).WithField("unit", d.Record.Unit).Warn("apply reloaded daemon limits")
 		}
 	}
 
-	return d.Instance.Mountpoint, nil
+	return d.Record.Mountpoint, nil
 }
 
 // Release stops every daemon whose image is no longer used and forgets
@@ -331,19 +331,19 @@ func (f *fileSystem) Release(ctx context.Context, used UsedFunc) error {
 // It fails while a daemon runs without a record, because that daemon's blobs
 // are unknown.
 func (f *fileSystem) RunningBlobs(ctx context.Context) (map[string]struct{}, error) {
-	// A start records its instance before its unit and a release deletes the
+	// A start records its daemon before its unit and a release deletes the
 	// record after the unit, so the records hold the blobs of every daemon
 	// this snapshotter started.
-	instances, err := f.store.ListInstances()
+	records, err := f.store.ListDaemons()
 	if err != nil {
 		return nil, err
 	}
 
-	recorded := make(map[string]struct{}, len(instances))
+	recorded := make(map[string]struct{}, len(records))
 	blobs := map[string]struct{}{}
-	for _, instance := range instances {
-		recorded[instance.ChainID] = struct{}{}
-		for _, blob := range instance.Blobs {
+	for _, record := range records {
+		recorded[record.ChainID] = struct{}{}
+		for _, blob := range record.Blobs {
 			blobs[blob] = struct{}{}
 		}
 	}
@@ -401,7 +401,7 @@ func (f *fileSystem) probeDaemon(ctx context.Context, d *Daemon) {
 		return
 	}
 
-	logger := log.G(ctx).WithField("unit", d.Instance.Unit)
+	logger := log.G(ctx).WithField("unit", d.Record.Unit)
 	if err != nil {
 		if _, reported := f.unresponsive.LoadOrStore(d.id, struct{}{}); !reported {
 			logger.WithError(err).Warn("daemon does not answer, its containers may hang")
@@ -431,7 +431,7 @@ func (f *fileSystem) releaseDaemon(ctx context.Context, cfg *config.Config, id d
 	_, inUse := images[id.ChainID()]
 
 	d := f.daemon(cfg, id)
-	state, err := f.systemd.ActiveState(ctx, d.Instance.Unit)
+	state, err := f.systemd.ActiveState(ctx, d.Record.Unit)
 	if err != nil {
 		return err
 	}
@@ -448,31 +448,49 @@ func (f *fileSystem) releaseDaemon(ctx context.Context, cfg *config.Config, id d
 			return nil
 		}
 
-		if _, counted := f.exited.LoadOrStore(id, struct{}{}); !counted {
-			metrics.DaemonUnexpectedExitsTotal.Inc()
-			log.G(ctx).WithField("unit", d.Instance.Unit).Warn("daemon exited while in use, its containers must be recreated")
-		}
+		return f.recordDaemonFailure(ctx, d)
+	}
 
+	log.G(ctx).WithField("unit", d.Record.Unit).Info("stopping unused daemon")
+	return f.stopDaemon(ctx, d)
+}
+
+// recordDaemonFailure records that a daemon exited while its image was in
+// use, and counts and reports it once: a record that tells the failure was
+// reported, by this snapshotter or the one before its restart. The next start
+// of the daemon writes a new record.
+func (f *fileSystem) recordDaemonFailure(ctx context.Context, d *Daemon) error {
+	record, err := f.store.GetDaemon(d.Record.ChainID)
+	if err != nil {
+		return err
+	}
+
+	if !record.FailedAt.IsZero() {
 		return nil
 	}
 
-	log.G(ctx).WithField("unit", d.Instance.Unit).Info("stopping unused daemon")
-	f.exited.Delete(id)
-	return f.stopDaemon(ctx, d)
+	record.FailedAt = time.Now().UTC()
+	if err := f.store.PutDaemon(record); err != nil {
+		return err
+	}
+
+	metrics.DaemonUnexpectedExitsTotal.Inc()
+	log.G(ctx).WithField("unit", record.Unit).Warn("daemon exited while in use, its containers must be recreated")
+	return nil
 }
 
 // daemonIDs returns the IDs of every daemon something is left of: a unit,
 // the source of truth, or a record, which covers a daemon that already
 // exited.
 func (f *fileSystem) daemonIDs(units map[daemonID]systemd.ActiveState) ([]daemonID, error) {
-	instances, err := f.store.ListInstances()
+	records, err := f.store.ListDaemons()
 	if err != nil {
 		return nil, err
 	}
 
 	ids := slices.Collect(maps.Keys(units))
-	for _, instance := range instances {
-		if id, err := daemonIDFromChainID(instance.ChainID); err == nil {
+	for _, record := range records {
+		if id, err := daemonIDFromChainID(record.ChainID); err == nil {
 			ids = append(ids, id)
 		}
 	}

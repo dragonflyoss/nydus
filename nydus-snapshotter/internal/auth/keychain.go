@@ -146,7 +146,7 @@ func (k *keychain) newKubeClient() (kubernetes.Interface, error) {
 // Resolve returns the base64 username:password credential for ref, "" for
 // anonymous access.
 func (k *keychain) Resolve(ctx context.Context, ref *registry.Reference) (string, error) {
-	target := newRegistryKey(ref.Host, "/"+ref.Repository)
+	target := newRegistryKey(ref.Registry, "/"+ref.Repository)
 	var creds []credential
 	if secrets := k.secrets.Load(); secrets != nil {
 		creds = secrets.lookup(target)

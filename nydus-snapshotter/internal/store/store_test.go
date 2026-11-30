@@ -9,6 +9,7 @@ package store
 import (
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/containerd/errdefs"
@@ -17,65 +18,78 @@ import (
 )
 
 var (
-	mockInstance = &Instance{
-		ChainID:      "sha256:0000000000000000000000000000000000000000000000000000000000000001",
-		Driver:       "fuse",
-		ImageRef:     "registry.example.com/team/app:v1-nydus-v3",
-		RegistryHost: "registry.example.com",
-		Bootstrap:    "/var/lib/nydus-snapshotter/nydusd/1/image.boot",
-		Blobs:        []string{"a", "b"},
-		Mountpoint:   "/var/lib/nydus-snapshotter/nydusd/1/mnt",
-		APISocket:    "/run/nydus-snapshotter/nydusd/1.sock",
-		Unit:         "nydusd-1.service",
-		CreatedAt:    time.Unix(1700000000, 0).UTC(),
+	mockDaemon = &Daemon{
+		ChainID:       "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+		Driver:        "fuse",
+		ImageRef:      "registry.example.com/team/app:v1-nydus-v3",
+		BootstrapPath: "/var/lib/nydus-snapshotter/nydusd/1/image.boot",
+		Blobs:         []string{"a", "b"},
+		Mountpoint:    "/var/lib/nydus-snapshotter/nydusd/1/mnt",
+		SocketPath:    "/run/nydus-snapshotter/nydusd/1.sock",
+		Unit:          "nydusd-1.service",
+		CreatedAt:     time.Unix(1700000000, 0).UTC(),
 	}
 
 	mockTime = time.Unix(1800000000, 0).UTC()
+
+	mockBlob = &Blob{
+		ID:            "a",
+		ContentLength: 4096,
+		UsageCount:    2,
+		PreheatedAt:   mockTime.Add(-time.Hour),
+		FailedAt:      mockTime.Add(-2 * time.Hour),
+		CreatedAt:     mockTime.Add(-3 * time.Hour),
+		UpdatedAt:     mockTime,
+	}
 )
 
-func TestStore_Instances(t *testing.T) {
+func TestStore_Daemons(t *testing.T) {
 	tests := []struct {
 		name   string
 		expect func(t *testing.T, s Store)
 	}{
 		{
-			name: "put and get instance",
+			name: "put and get daemon",
 			expect: func(t *testing.T, s Store) {
 				assert := assert.New(t)
-				assert.NoError(s.PutInstance(mockInstance))
-				instance, err := s.GetInstance(mockInstance.ChainID)
+				daemon := *mockDaemon
+				assert.NoError(s.PutDaemon(&daemon))
+				stored, err := s.GetDaemon(mockDaemon.ChainID)
 				assert.NoError(err)
-				assert.Equal(mockInstance, instance)
+				assert.Equal(&daemon, stored)
+				assert.Equal(mockDaemon.CreatedAt, stored.CreatedAt)
+				assert.WithinDuration(time.Now(), stored.UpdatedAt, time.Minute)
 			},
 		},
 		{
-			name: "instance does not exist",
+			name: "daemon does not exist",
 			expect: func(t *testing.T, s Store) {
 				assert := assert.New(t)
-				_, err := s.GetInstance(mockInstance.ChainID)
+				_, err := s.GetDaemon(mockDaemon.ChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
 		},
 		{
-			name: "list and delete instances",
+			name: "list and delete daemons",
 			expect: func(t *testing.T, s Store) {
 				assert := assert.New(t)
-				assert.NoError(s.PutInstance(mockInstance))
-				instances, err := s.ListInstances()
+				daemon := *mockDaemon
+				assert.NoError(s.PutDaemon(&daemon))
+				daemons, err := s.ListDaemons()
 				assert.NoError(err)
-				assert.Equal([]*Instance{mockInstance}, instances)
-				assert.NoError(s.DeleteInstance(mockInstance.ChainID))
-				assert.NoError(s.DeleteInstance(mockInstance.ChainID))
-				instances, err = s.ListInstances()
+				assert.Equal([]*Daemon{&daemon}, daemons)
+				assert.NoError(s.DeleteDaemon(mockDaemon.ChainID))
+				assert.NoError(s.DeleteDaemon(mockDaemon.ChainID))
+				daemons, err = s.ListDaemons()
 				assert.NoError(err)
-				assert.Empty(instances)
+				assert.Empty(daemons)
 			},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			s, err := New(filepath.Join(t.TempDir(), "nydusd.db"), DefaultOpenTimeout)
+			s, err := New(filepath.Join(t.TempDir(), "nydusd.db"))
 			if !assert.NoError(t, err) {
 				t.FailNow()
 			}
@@ -91,31 +105,53 @@ func TestStore_Blobs(t *testing.T) {
 		expect func(t *testing.T, s Store)
 	}{
 		{
-			name: "touch and list blobs",
+			name: "put and get blob",
 			expect: func(t *testing.T, s Store) {
 				assert := assert.New(t)
-				assert.NoError(s.TouchBlobs([]string{"a", "b"}, mockTime))
-				blobs, err := s.ListBlobs()
+				assert.NoError(s.PutBlobs([]*Blob{mockBlob}))
+				blob, err := s.GetBlob(mockBlob.ID)
 				assert.NoError(err)
-				assert.Equal(map[string]time.Time{"a": mockTime, "b": mockTime}, blobs)
+				assert.Equal(mockBlob, blob)
 			},
 		},
 		{
-			name: "delete blobs",
+			name: "blob does not exist",
 			expect: func(t *testing.T, s Store) {
 				assert := assert.New(t)
-				assert.NoError(s.TouchBlobs([]string{"a", "b"}, mockTime))
-				assert.NoError(s.DeleteBlobs([]string{"a", "c"}))
+				_, err := s.GetBlob(mockBlob.ID)
+				assert.ErrorIs(err, errdefs.ErrNotFound)
+			},
+		},
+		{
+			name: "replace a blob",
+			expect: func(t *testing.T, s Store) {
+				assert := assert.New(t)
+				assert.NoError(s.PutBlobs([]*Blob{mockBlob}))
+				assert.NoError(s.PutBlobs([]*Blob{{ID: mockBlob.ID, UsageCount: 3, UpdatedAt: mockTime.Add(time.Hour)}}))
+				blob, err := s.GetBlob(mockBlob.ID)
+				assert.NoError(err)
+				assert.Equal(&Blob{ID: mockBlob.ID, UsageCount: 3, UpdatedAt: mockTime.Add(time.Hour)}, blob)
+			},
+		},
+		{
+			name: "list and delete blobs",
+			expect: func(t *testing.T, s Store) {
+				assert := assert.New(t)
+				assert.NoError(s.PutBlobs([]*Blob{mockBlob, {ID: "b", UpdatedAt: mockTime}}))
 				blobs, err := s.ListBlobs()
 				assert.NoError(err)
-				assert.Equal(map[string]time.Time{"b": mockTime}, blobs)
+				assert.Equal([]*Blob{mockBlob, {ID: "b", UpdatedAt: mockTime}}, blobs)
+				assert.NoError(s.DeleteBlobs([]string{mockBlob.ID, "c"}))
+				blobs, err = s.ListBlobs()
+				assert.NoError(err)
+				assert.Equal([]*Blob{{ID: "b", UpdatedAt: mockTime}}, blobs)
 			},
 		},
 		{
 			name: "blob without an ID",
 			expect: func(t *testing.T, s Store) {
 				assert := assert.New(t)
-				assert.ErrorContains(s.TouchBlobs([]string{""}, mockTime), "put blob ")
+				assert.ErrorContains(s.PutBlobs([]*Blob{{UpdatedAt: mockTime}}), "put blob ")
 				blobs, err := s.ListBlobs()
 				assert.NoError(err)
 				assert.Empty(blobs)
@@ -136,7 +172,7 @@ func TestStore_Blobs(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			s, err := New(filepath.Join(t.TempDir(), "nydusd.db"), DefaultOpenTimeout)
+			s, err := New(filepath.Join(t.TempDir(), "nydusd.db"))
 			if !assert.NoError(t, err) {
 				t.FailNow()
 			}
@@ -155,12 +191,13 @@ func TestNew(t *testing.T) {
 		{
 			name: "reopen store",
 			prepare: func(t *testing.T, path string) {
-				s, err := New(path, DefaultOpenTimeout)
+				s, err := New(path)
 				if !assert.NoError(t, err) {
 					t.FailNow()
 				}
 
-				assert.NoError(t, s.PutInstance(mockInstance))
+				daemon := *mockDaemon
+				assert.NoError(t, s.PutDaemon(&daemon))
 				assert.NoError(t, s.Close())
 			},
 			expect: func(t *testing.T, s Store, err error) {
@@ -169,16 +206,18 @@ func TestNew(t *testing.T) {
 					return
 				}
 
-				instance, err := s.GetInstance(mockInstance.ChainID)
+				stored, err := s.GetDaemon(mockDaemon.ChainID)
 				assert.NoError(err)
-				assert.Equal(mockInstance, instance)
+				daemon := *mockDaemon
+				daemon.UpdatedAt = stored.UpdatedAt
+				assert.Equal(&daemon, stored)
 				assert.NoError(s.Close())
 			},
 		},
 		{
 			name: "store held by another process",
 			prepare: func(t *testing.T, path string) {
-				s, err := New(path, DefaultOpenTimeout)
+				s, err := New(path)
 				assert.NoError(t, err)
 				t.Cleanup(func() { s.Close() })
 			},
@@ -260,13 +299,13 @@ func TestNew(t *testing.T) {
 						return err
 					}
 
-					return root.Put(bucketKeyInstances, []byte("value"))
+					return root.Put(bucketKeyDaemons, []byte("value"))
 				}))
 				assert.NoError(t, db.Close())
 			},
 			expect: func(t *testing.T, s Store, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "create bucket "+string(bucketKeyInstances))
+				assert.ErrorContains(err, "create bucket "+string(bucketKeyDaemons))
 				assert.Nil(s)
 			},
 		},
@@ -276,8 +315,10 @@ func TestNew(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "nydusd.db")
 			tc.prepare(t, path)
-			s, err := New(path, 100*time.Millisecond)
-			tc.expect(t, s, err)
+			synctest.Test(t, func(t *testing.T) {
+				s, err := New(path)
+				tc.expect(t, s, err)
+			})
 		})
 	}
 }
@@ -289,36 +330,38 @@ func TestStore_decode(t *testing.T) {
 		expect func(t *testing.T, s Store)
 	}{
 		{
-			name:   "instance that does not decode",
-			bucket: bucketKeyInstances,
+			name:   "daemon that does not decode",
+			bucket: bucketKeyDaemons,
 			expect: func(t *testing.T, s Store) {
 				assert := assert.New(t)
-				_, err := s.GetInstance(mockInstance.ChainID)
-				assert.ErrorContains(err, "decode instance "+mockInstance.ChainID)
-				_, err = s.ListInstances()
-				assert.ErrorContains(err, "decode instance "+mockInstance.ChainID)
+				_, err := s.GetDaemon(mockDaemon.ChainID)
+				assert.ErrorContains(err, "decode daemon "+mockDaemon.ChainID)
+				_, err = s.ListDaemons()
+				assert.ErrorContains(err, "decode daemon "+mockDaemon.ChainID)
 			},
 		},
 		{
-			name:   "blob time that does not decode",
+			name:   "blob that does not decode",
 			bucket: bucketKeyBlobs,
 			expect: func(t *testing.T, s Store) {
 				assert := assert.New(t)
 				_, err := s.ListBlobs()
-				assert.ErrorContains(err, "decode blob "+mockInstance.ChainID+" time")
+				assert.ErrorContains(err, "decode blob "+mockDaemon.ChainID)
+				_, err = s.GetBlob(mockDaemon.ChainID)
+				assert.ErrorContains(err, "decode blob "+mockDaemon.ChainID)
 			},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			s, err := New(filepath.Join(t.TempDir(), "nydusd.db"), DefaultOpenTimeout)
+			s, err := New(filepath.Join(t.TempDir(), "nydusd.db"))
 			if !assert.NoError(t, err) {
 				t.FailNow()
 			}
 			defer s.Close()
 			assert.NoError(t, s.(*store).db.Update(func(tx *bolt.Tx) error {
-				return tx.Bucket(bucketKeyV1).Bucket(tc.bucket).Put([]byte(mockInstance.ChainID), []byte("{"))
+				return tx.Bucket(bucketKeyV1).Bucket(tc.bucket).Put([]byte(mockDaemon.ChainID), []byte("{"))
 			}))
 
 			tc.expect(t, s)

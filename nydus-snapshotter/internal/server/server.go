@@ -59,7 +59,7 @@ type Server struct {
 	// the file system only.
 	cfg *config.Config
 
-	// store persists daemon instances.
+	// store persists daemons.
 	store store.Store
 
 	// systemd manages daemon units.
@@ -117,7 +117,7 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 
 	// Initialize the store.
 	var err error
-	s.store, err = store.New(filepath.Join(cfg.RootDir, "nydusd.db"), store.DefaultOpenTimeout)
+	s.store, err = store.New(filepath.Join(cfg.RootDir, "nydusd.db"))
 	if err != nil {
 		return nil, err
 	}

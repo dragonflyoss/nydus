@@ -50,7 +50,7 @@ func TestNew(t *testing.T) {
 				assert.NoError(err)
 				assert.Equal(grpc_health_v1.HealthCheckResponse_NOT_SERVING, resp.GetStatus())
 				s.Stop()
-				reopened, err := store.New(filepath.Join(cfg.RootDir, "nydusd.db"), time.Second)
+				reopened, err := store.New(filepath.Join(cfg.RootDir, "nydusd.db"))
 				assert.NoError(err)
 				assert.NoError(reopened.Close())
 			},
@@ -173,7 +173,7 @@ func TestServer_Serve(t *testing.T) {
 				assert.Equal(grpc_health_v1.HealthCheckResponse_NOT_SERVING, resp.GetStatus())
 				_, err = os.Stat(cfg.GRPC.Addr)
 				assert.ErrorIs(err, os.ErrNotExist)
-				reopened, err := store.New(filepath.Join(cfg.RootDir, "nydusd.db"), time.Second)
+				reopened, err := store.New(filepath.Join(cfg.RootDir, "nydusd.db"))
 				assert.NoError(err)
 				assert.NoError(reopened.Close())
 			},
@@ -189,7 +189,7 @@ func TestServer_Serve(t *testing.T) {
 				assert.ErrorContains(s.Serve(), "is served by another process")
 				s.Stop()
 				assert.FileExists(cfg.GRPC.Addr)
-				reopened, err := store.New(filepath.Join(cfg.RootDir, "nydusd.db"), time.Second)
+				reopened, err := store.New(filepath.Join(cfg.RootDir, "nydusd.db"))
 				assert.NoError(err)
 				assert.NoError(reopened.Close())
 			},

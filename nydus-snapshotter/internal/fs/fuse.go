@@ -22,20 +22,20 @@ import (
 // docs/nydus.md.
 type fuseDriver struct{}
 
-// Name returns the driver name recorded in instances.
+// Name returns the driver name a daemon's record holds.
 func (*fuseDriver) Name() string {
 	return config.DriverFUSE
 }
 
 // Args returns the daemon's arguments after the nydus binary.
 func (*fuseDriver) Args(d *Daemon) []string {
-	instance := d.Instance
+	record := d.Record
 	return []string{
 		"fuse",
-		"--bootstrap", instance.Bootstrap,
+		"--bootstrap", record.BootstrapPath,
 		"--config", d.ConfigPath,
-		"--mountpoint", instance.Mountpoint,
-		"--apiserver", "unix://" + instance.APISocket,
+		"--mountpoint", record.Mountpoint,
+		"--apiserver", "unix://" + record.SocketPath,
 		"--log-level", d.LogLevel,
 		"--log-journald",
 		"--fsname", "nydus-" + d.id.Short(),
@@ -46,12 +46,12 @@ func (*fuseDriver) Args(d *Daemon) []string {
 // resolved paths, so the mountpoint's parent is resolved first; never the
 // mountpoint itself, whose lstat fails or hangs on a dead FUSE server.
 func (*fuseDriver) Mounted(d *Daemon) (bool, error) {
-	parent, err := filepath.EvalSymlinks(filepath.Dir(d.Instance.Mountpoint))
+	parent, err := filepath.EvalSymlinks(filepath.Dir(d.Record.Mountpoint))
 	if err != nil {
 		return false, fmt.Errorf("resolve mountpoint: %w", err)
 	}
 
-	mountpoint := filepath.Join(parent, filepath.Base(d.Instance.Mountpoint))
+	mountpoint := filepath.Join(parent, filepath.Base(d.Record.Mountpoint))
 	mounts, err := mountinfo.GetMounts(mountinfo.SingleEntryFilter(mountpoint))
 	if err != nil {
 		return false, fmt.Errorf("read mountinfo: %w", err)
@@ -72,13 +72,13 @@ func (*fuseDriver) Mounted(d *Daemon) (bool, error) {
 func (*fuseDriver) Unmount(d *Daemon) error {
 	// Detach every stacked mount, until none is left.
 	for {
-		err := unix.Unmount(d.Instance.Mountpoint, unix.MNT_DETACH)
+		err := unix.Unmount(d.Record.Mountpoint, unix.MNT_DETACH)
 		if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOENT) {
 			return nil
 		}
 
 		if err != nil {
-			return fmt.Errorf("unmount %s: %w", d.Instance.Mountpoint, err)
+			return fmt.Errorf("unmount %s: %w", d.Record.Mountpoint, err)
 		}
 	}
 }

@@ -43,15 +43,15 @@ func mockCounterFamilies(value float64) map[string]*dto.MetricFamily {
 
 func TestFileSystem_Gather(t *testing.T) {
 	tests := []struct {
-		name      string
-		instances []*store.Instance
-		closed    bool
-		mock      func(m, other *nydusdmocks.MockClientMockRecorder)
-		expect    func(t *testing.T, families []*dto.MetricFamily, values map[string]float64, err error)
+		name    string
+		records []*store.Daemon
+		closed  bool
+		mock    func(m, other *nydusdmocks.MockClientMockRecorder)
+		expect  func(t *testing.T, families []*dto.MetricFamily, values map[string]float64, err error)
 	}{
 		{
-			name:      "label the metrics of every daemon",
-			instances: []*store.Instance{mockInstance, mockOtherInstance},
+			name:    "label the metrics of every daemon",
+			records: []*store.Daemon{mockRecord, mockOtherRecord},
 			mock: func(m, other *nydusdmocks.MockClientMockRecorder) {
 				m.Metrics(gomock.Any()).Return(mockCounterFamilies(3), nil).Times(1)
 				other.Metrics(gomock.Any()).Return(mockCounterFamilies(5), nil).Times(1)
@@ -63,14 +63,14 @@ func TestFileSystem_Gather(t *testing.T) {
 				assert.Equal("nydus_backend_read_total", families[0].GetName())
 				assert.Equal(dto.MetricType_COUNTER, families[0].GetType())
 				assert.Equal(map[string]float64{
-					mockInstance.ChainID + " " + mockInstance.ImageRef:           3,
-					mockOtherInstance.ChainID + " " + mockOtherInstance.ImageRef: 5,
+					mockRecord.ChainID + " " + mockRecord.ImageRef:           3,
+					mockOtherRecord.ChainID + " " + mockOtherRecord.ImageRef: 5,
 				}, values)
 			},
 		},
 		{
-			name:      "leave out a daemon that does not answer",
-			instances: []*store.Instance{mockInstance, mockOtherInstance},
+			name:    "leave out a daemon that does not answer",
+			records: []*store.Daemon{mockRecord, mockOtherRecord},
 			mock: func(m, other *nydusdmocks.MockClientMockRecorder) {
 				m.Metrics(gomock.Any()).Return(mockCounterFamilies(3), nil).Times(1)
 				other.Metrics(gomock.Any()).Return(nil, errors.New("foo")).Times(1)
@@ -79,12 +79,12 @@ func TestFileSystem_Gather(t *testing.T) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				assert.Len(families, 1)
-				assert.Equal(map[string]float64{mockInstance.ChainID + " " + mockInstance.ImageRef: 3}, values)
+				assert.Equal(map[string]float64{mockRecord.ChainID + " " + mockRecord.ImageRef: 3}, values)
 			},
 		},
 		{
-			name:      "keep the family of the first daemon when two disagree on its type",
-			instances: []*store.Instance{mockInstance, mockOtherInstance},
+			name:    "keep the family of the first daemon when two disagree on its type",
+			records: []*store.Daemon{mockRecord, mockOtherRecord},
 			mock: func(m, other *nydusdmocks.MockClientMockRecorder) {
 				m.Metrics(gomock.Any()).Return(mockCounterFamilies(3), nil).Times(1)
 				other.Metrics(gomock.Any()).Return(map[string]*dto.MetricFamily{
@@ -99,12 +99,12 @@ func TestFileSystem_Gather(t *testing.T) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				assert.Len(families, 1)
-				assert.Equal(map[string]float64{mockInstance.ChainID + " " + mockInstance.ImageRef: 3}, values)
+				assert.Equal(map[string]float64{mockRecord.ChainID + " " + mockRecord.ImageRef: 3}, values)
 			},
 		},
 		{
-			name:      "return the families sorted by name",
-			instances: []*store.Instance{mockInstance},
+			name:    "return the families sorted by name",
+			records: []*store.Daemon{mockRecord},
 			mock: func(m, other *nydusdmocks.MockClientMockRecorder) {
 				families := map[string]*dto.MetricFamily{}
 				for _, name := range []string{"nydus_e", "nydus_c", "nydus_a", "nydus_d", "nydus_b", "nydus_f"} {
@@ -134,10 +134,10 @@ func TestFileSystem_Gather(t *testing.T) {
 			},
 		},
 		{
-			name:      "records that cannot be read",
-			instances: []*store.Instance{mockInstance},
-			closed:    true,
-			mock:      func(m, other *nydusdmocks.MockClientMockRecorder) {},
+			name:    "records that cannot be read",
+			records: []*store.Daemon{mockRecord},
+			closed:  true,
+			mock:    func(m, other *nydusdmocks.MockClientMockRecorder) {},
 			expect: func(t *testing.T, families []*dto.MetricFamily, values map[string]float64, err error) {
 				assert := assert.New(t)
 				assert.Error(err)
@@ -165,7 +165,7 @@ func TestFileSystem_Gather(t *testing.T) {
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
 
-			s, err := store.New(filepath.Join(root, "nydusd.db"), store.DefaultOpenTimeout)
+			s, err := store.New(filepath.Join(root, "nydusd.db"))
 			assert.NoError(t, err)
 			t.Cleanup(func() { s.Close() })
 
@@ -176,7 +176,7 @@ func TestFileSystem_Gather(t *testing.T) {
 				hosts:    registry.NewHosts(""),
 				driver:   NewMockDriver(ctl),
 				newClient: func(socket string) nydusd.Client {
-					if socket == mockOtherInstance.APISocket {
+					if socket == mockOtherRecord.SocketPath {
 						return other
 					}
 
@@ -188,8 +188,8 @@ func TestFileSystem_Gather(t *testing.T) {
 			}
 			f.cfg.Store(cfg)
 
-			for _, instance := range tc.instances {
-				assert.NoError(t, f.store.PutInstance(instance))
+			for _, record := range tc.records {
+				assert.NoError(t, f.store.PutDaemon(record))
 			}
 
 			if tc.closed {

@@ -88,7 +88,7 @@ type gc struct {
 	// dir is the cache directory.
 	dir string
 
-	// store holds blob access times.
+	// store holds the blobs, which tell when each was last used.
 	store store.Store
 
 	// running returns the blobs running daemons reference.
@@ -359,9 +359,14 @@ func (g *gc) scan(ctx context.Context) ([]*blob, error) {
 		return nil, fmt.Errorf("read cache dir %s: %w", g.dir, err)
 	}
 
-	times, err := g.store.ListBlobs()
+	records, err := g.store.ListBlobs()
 	if err != nil {
 		return nil, err
+	}
+
+	updatedAt := make(map[string]time.Time, len(records))
+	for _, record := range records {
+		updatedAt[record.ID] = record.UpdatedAt
 	}
 
 	now := g.now()
@@ -393,9 +398,9 @@ func (g *gc) scan(ctx context.Context) ([]*blob, error) {
 
 	result := make([]*blob, 0, len(blobs))
 	for _, b := range blobs {
-		// A blob without a recorded access predates the store; its files tell.
+		// A blob without a record predates the store; its files tell.
 		b.accessTime = b.modTime
-		if t, ok := times[b.id]; ok {
+		if t, ok := updatedAt[b.id]; ok {
 			b.accessTime = t
 		}
 

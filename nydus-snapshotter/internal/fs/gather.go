@@ -39,7 +39,7 @@ const (
 // sockets, so the snapshotter serves their metrics beside its own. A daemon
 // that does not answer is left out.
 func (f *fileSystem) Gather() ([]*dto.MetricFamily, error) {
-	instances, err := f.store.ListInstances()
+	records, err := f.store.ListDaemons()
 	if err != nil {
 		return nil, err
 	}
@@ -48,11 +48,11 @@ func (f *fileSystem) Gather() ([]*dto.MetricFamily, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), gatherTimeout)
 	defer cancel()
 
-	scraped := make([]map[string]*dto.MetricFamily, len(instances))
-	workqueue.ParallelizeUntil(ctx, daemonConcurrency, len(instances), func(i int) {
-		families, err := f.newClient(instances[i].APISocket).Metrics(ctx)
+	scraped := make([]map[string]*dto.MetricFamily, len(records))
+	workqueue.ParallelizeUntil(ctx, daemonConcurrency, len(records), func(i int) {
+		families, err := f.newClient(records[i].SocketPath).Metrics(ctx)
 		if err != nil {
-			log.G(ctx).WithError(err).WithField("unit", instances[i].Unit).Debug("skip the metrics of a daemon")
+			log.G(ctx).WithError(err).WithField("unit", records[i].Unit).Debug("skip the metrics of a daemon")
 			return
 		}
 
@@ -61,7 +61,7 @@ func (f *fileSystem) Gather() ([]*dto.MetricFamily, error) {
 
 	merged := map[string]*dto.MetricFamily{}
 	for i, families := range scraped {
-		f.mergeMetricFamilies(merged, families, instances[i])
+		f.mergeMetricFamilies(merged, families, records[i])
 	}
 
 	// A Gatherer returns its families sorted by name.
@@ -72,7 +72,7 @@ func (f *fileSystem) Gather() ([]*dto.MetricFamily, error) {
 
 // mergeMetricFamilies adds the metric families of one daemon to merged, every
 // metric labelled with the chain ID and the image of the daemon.
-func (f *fileSystem) mergeMetricFamilies(merged, families map[string]*dto.MetricFamily, instance *store.Instance) {
+func (f *fileSystem) mergeMetricFamilies(merged, families map[string]*dto.MetricFamily, record *store.Daemon) {
 	for name, family := range families {
 		into, ok := merged[name]
 		if !ok {
@@ -88,8 +88,8 @@ func (f *fileSystem) mergeMetricFamilies(merged, families map[string]*dto.Metric
 
 		for _, metric := range family.GetMetric() {
 			metric.Label = append(metric.Label,
-				&dto.LabelPair{Name: proto.String(labelChainID), Value: proto.String(instance.ChainID)},
-				&dto.LabelPair{Name: proto.String(labelImage), Value: proto.String(instance.ImageRef)},
+				&dto.LabelPair{Name: proto.String(labelChainID), Value: proto.String(record.ChainID)},
+				&dto.LabelPair{Name: proto.String(labelImage), Value: proto.String(record.ImageRef)},
 			)
 			slices.SortFunc(metric.Label, func(a, b *dto.LabelPair) int {
 				return cmp.Compare(a.GetName(), b.GetName())

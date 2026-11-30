@@ -34,10 +34,10 @@ func TestFuseDriver_Args(t *testing.T) {
 		{
 			name: "nydus fuse arguments",
 			daemon: &Daemon{
-				Instance: &store.Instance{
-					Bootstrap:  "/var/lib/nydus-snapshotter/nydusd/ab/image.boot",
-					Mountpoint: "/var/lib/nydus-snapshotter/nydusd/ab/mnt",
-					APISocket:  "/run/nydus-snapshotter/nydusd/ab.sock",
+				Record: &store.Daemon{
+					BootstrapPath: "/var/lib/nydus-snapshotter/nydusd/ab/image.boot",
+					Mountpoint:    "/var/lib/nydus-snapshotter/nydusd/ab/mnt",
+					SocketPath:    "/run/nydus-snapshotter/nydusd/ab.sock",
 				},
 				ConfigPath: "/run/nydus-snapshotter/nydusd/ab/config.yaml",
 				LogLevel:   "debug",
@@ -163,15 +163,15 @@ func TestFuseDriver_Mounted(t *testing.T) {
 				}
 			})
 
-			d := &Daemon{Instance: &store.Instance{Mountpoint: mountpoint}}
+			d := &Daemon{Record: &store.Daemon{Mountpoint: mountpoint}}
 			if tc.symlink {
 				link := filepath.Join(t.TempDir(), "root")
-				assert.NoError(t, os.Symlink(filepath.Dir(d.Instance.Mountpoint), link))
-				d.Instance.Mountpoint = filepath.Join(link, filepath.Base(d.Instance.Mountpoint))
+				assert.NoError(t, os.Symlink(filepath.Dir(d.Record.Mountpoint), link))
+				d.Record.Mountpoint = filepath.Join(link, filepath.Base(d.Record.Mountpoint))
 			}
 
 			if tc.missing {
-				d.Instance.Mountpoint = filepath.Join(d.Instance.Mountpoint, "missing", "mnt")
+				d.Record.Mountpoint = filepath.Join(d.Record.Mountpoint, "missing", "mnt")
 			}
 
 			mounted, err := (&fuseDriver{}).Mounted(d)
@@ -223,7 +223,7 @@ func TestFuseDriver_Unmount(t *testing.T) {
 			expect: func(t *testing.T, d *Daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				mounted, err := mountinfo.Mounted(d.Instance.Mountpoint)
+				mounted, err := mountinfo.Mounted(d.Record.Mountpoint)
 				assert.NoError(err)
 				assert.False(mounted)
 			},
@@ -276,13 +276,13 @@ func TestFuseDriver_Unmount(t *testing.T) {
 				}
 			})
 
-			d := &Daemon{Instance: &store.Instance{Mountpoint: mountpoint}}
+			d := &Daemon{Record: &store.Daemon{Mountpoint: mountpoint}}
 			if tc.missing {
-				assert.NoError(t, os.Remove(d.Instance.Mountpoint))
+				assert.NoError(t, os.Remove(d.Record.Mountpoint))
 			}
 
 			if tc.tooLong {
-				d.Instance.Mountpoint = filepath.Join(d.Instance.Mountpoint, strings.Repeat("a", unix.PathMax))
+				d.Record.Mountpoint = filepath.Join(d.Record.Mountpoint, strings.Repeat("a", unix.PathMax))
 			}
 
 			tc.expect(t, d, (&fuseDriver{}).Unmount(d))

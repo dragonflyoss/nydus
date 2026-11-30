@@ -21,6 +21,7 @@ import (
 	"github.com/containerd/continuity"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
+	"github.com/opencontainers/go-digest"
 	"golang.org/x/sync/semaphore"
 	"k8s.io/apimachinery/pkg/util/wait"
 
@@ -549,7 +550,7 @@ func (f *fileSystem) startPreheat(ctx context.Context, cfg *config.Config, job *
 		return err
 	}
 
-	endpoint, err := f.hosts.Resolve(ref.Host)
+	endpoint, err := f.hosts.Resolve(ref.Registry)
 	if err != nil {
 		return err
 	}
@@ -633,6 +634,7 @@ func (f *fileSystem) finishPreheat(ctx context.Context, cfg *config.Config, id d
 		}
 	}
 
+	f.recordPreheatBlobs(ctx, &progress)
 	if progress.State == PreheatStateSucceeded {
 		metrics.PreheatsTotal.WithLabelValues(metrics.ResultSuccess).Inc()
 		logger.Info("preheat succeeded")
@@ -641,6 +643,52 @@ func (f *fileSystem) finishPreheat(ctx context.Context, cfg *config.Config, id d
 
 	metrics.PreheatsTotal.WithLabelValues(metrics.ResultFailure).Inc()
 	logger.WithField("description", progress.Description).Warn("preheat failed")
+}
+
+// recordPreheatBlobs records what a finished preheat tells of its blobs:
+// their size, and when each was downloaded completely or left unfinished by
+// the failure.
+func (f *fileSystem) recordPreheatBlobs(ctx context.Context, progress *preheatProgress) {
+	preheated := make(map[string]PreheatBlob, len(progress.Blobs))
+	ids := make([]string, 0, len(progress.Blobs))
+	for _, blob := range progress.Blobs {
+		// Blob IDs name cache files, so only sha256 digests count.
+		d, err := digest.Parse(blob.Digest)
+		if err != nil || d.Algorithm() != digest.SHA256 {
+			continue
+		}
+
+		preheated[d.Encoded()] = blob
+		ids = append(ids, d.Encoded())
+	}
+
+	f.blobsMu.Lock()
+	defer f.blobsMu.Unlock()
+
+	blobs, err := f.loadBlobs(ids)
+	if err != nil {
+		log.G(ctx).WithError(err).Warn("record preheat blobs")
+		return
+	}
+
+	finishedAt := progress.UpdatedAt.UTC()
+	for _, blob := range blobs {
+		blob.ContentLength = preheated[blob.ID].ContentLength
+		if preheated[blob.ID].IsFinished {
+			blob.PreheatedAt = finishedAt
+		} else {
+			blob.FailedAt = finishedAt
+		}
+
+		// A daemon may have used the blob since the preheat finished.
+		if finishedAt.After(blob.UpdatedAt) {
+			blob.UpdatedAt = finishedAt
+		}
+	}
+
+	if err := f.store.PutBlobs(blobs); err != nil {
+		log.G(ctx).WithError(err).Warn("record preheat blobs")
+	}
 }
 
 // removePreheatConfig removes the rendered config of a preheat, which holds

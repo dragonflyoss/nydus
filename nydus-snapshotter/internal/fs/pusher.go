@@ -54,7 +54,7 @@ func (f *fileSystem) Run(ctx context.Context) {
 
 // pushRecord is a credential one daemon accepted or rejected.
 type pushRecord struct {
-	// createdAt is the instance's creation time, telling a restarted daemon
+	// createdAt is the record's creation time, telling a restarted daemon
 	// apart.
 	createdAt time.Time
 
@@ -106,21 +106,21 @@ func newPusher(keychain auth.Keychain, s store.Store, newClient func(socket stri
 // what changed: a daemon whose credential is unchanged costs one lookup and
 // no API call.
 func (p *pusher) enqueue() {
-	instances, err := p.store.ListInstances()
+	records, err := p.store.ListDaemons()
 	if err != nil {
-		log.L.WithError(err).Warn("list instances to push credentials")
+		log.L.WithError(err).Warn("list daemons to push credentials")
 		return
 	}
 
 	// Forget what was pushed to daemons torn down since.
 	p.mu.Lock()
 	maps.DeleteFunc(p.pushed, func(chainID string, _ pushRecord) bool {
-		return !slices.ContainsFunc(instances, func(instance *store.Instance) bool { return instance.ChainID == chainID })
+		return !slices.ContainsFunc(records, func(record *store.Daemon) bool { return record.ChainID == chainID })
 	})
 	p.mu.Unlock()
 
-	for _, instance := range instances {
-		p.queue.Add(instance.ChainID)
+	for _, record := range records {
+		p.queue.Add(record.ChainID)
 	}
 }
 
@@ -159,11 +159,11 @@ func (p *pusher) processNextWorkItem(ctx context.Context) bool {
 	return true
 }
 
-// pushCredential resolves the credential of an instance again and pushes it
+// pushCredential resolves the credential of a daemon again and pushes it
 // to the daemon, unless the daemon already accepted or rejected it. Only
 // failures worth a retry are returned.
 func (p *pusher) pushCredential(ctx context.Context, chainID string) error {
-	instance, err := p.store.GetInstance(chainID)
+	record, err := p.store.GetDaemon(chainID)
 	if errdefs.IsNotFound(err) {
 		p.forgetPush(chainID)
 		return nil
@@ -176,12 +176,12 @@ func (p *pusher) pushCredential(ctx context.Context, chainID string) error {
 	// A daemon recorded without its version while its start may still run
 	// resolved its credential before this change, so retry until it is
 	// identified.
-	if instance.Version == "" && p.daemonStarting(instance) {
-		return fmt.Errorf("daemon %s is not identified yet", instance.Unit)
+	if record.Version == "" && p.daemonStarting(record) {
+		return fmt.Errorf("daemon %s is not identified yet", record.Unit)
 	}
 
-	logger := log.G(ctx).WithField("unit", instance.Unit)
-	ref, err := registry.ParseReference(instance.ImageRef)
+	logger := log.G(ctx).WithField("unit", record.Unit)
+	ref, err := registry.ParseReference(record.ImageRef)
 	if err != nil {
 		logger.WithError(err).Error("skip pushing credential")
 		return nil
@@ -199,7 +199,7 @@ func (p *pusher) pushCredential(ctx context.Context, chainID string) error {
 		return nil
 	}
 
-	current := pushRecord{createdAt: instance.CreatedAt, sum: sha256.Sum256([]byte(credential))}
+	current := pushRecord{createdAt: record.CreatedAt, sum: sha256.Sum256([]byte(credential))}
 	p.mu.Lock()
 	last, ok := p.pushed[chainID]
 	p.mu.Unlock()
@@ -210,7 +210,7 @@ func (p *pusher) pushCredential(ctx context.Context, chainID string) error {
 	// Push only to a daemon that serves the call, which it lists as a
 	// capability. A record older than its version tells nothing, so its
 	// daemon is asked.
-	if instance.Version != "" && !slices.Contains(instance.Capabilities, nydusd.CapabilityBackendAuthBasic) {
+	if record.Version != "" && !slices.Contains(record.Capabilities, nydusd.CapabilityBackendAuthBasic) {
 		metrics.AuthUpdatesTotal.WithLabelValues(metrics.ResultUnsupported).Inc()
 		logger.Debug("skip pushing credential to a daemon without the capability")
 		p.recordPush(chainID, current)
@@ -219,7 +219,7 @@ func (p *pusher) pushCredential(ctx context.Context, chainID string) error {
 
 	// Without an answer the daemon may hold either credential, so the next
 	// push is sent whatever was pushed before.
-	answered, err := p.updateCredential(ctx, instance, credential)
+	answered, err := p.updateCredential(ctx, record, credential)
 	if !answered {
 		p.forgetPush(chainID)
 		return err
@@ -233,9 +233,9 @@ func (p *pusher) pushCredential(ctx context.Context, chainID string) error {
 // daemon answered, accepting or rejecting it for good. Without an answer, the
 // error is worth a retry; it is nil for a stopped daemon, which gets the
 // credential when it starts.
-func (p *pusher) updateCredential(ctx context.Context, instance *store.Instance, credential string) (bool, error) {
-	logger := log.G(ctx).WithField("unit", instance.Unit)
-	err := p.newClient(instance.APISocket).UpdateAuth(ctx, credential)
+func (p *pusher) updateCredential(ctx context.Context, record *store.Daemon, credential string) (bool, error) {
+	logger := log.G(ctx).WithField("unit", record.Unit)
+	err := p.newClient(record.SocketPath).UpdateAuth(ctx, credential)
 	switch {
 	case err == nil:
 		metrics.AuthUpdatesTotal.WithLabelValues(metrics.ResultSuccess).Inc()
@@ -252,7 +252,7 @@ func (p *pusher) updateCredential(ctx context.Context, instance *store.Instance,
 	case errors.Is(err, syscall.ENOENT), errors.Is(err, syscall.ECONNREFUSED):
 		// A starting daemon resolved its credential before this change, so
 		// retry until it listens.
-		if p.daemonStarting(instance) {
+		if p.daemonStarting(record) {
 			return false, err
 		}
 
@@ -266,8 +266,8 @@ func (p *pusher) updateCredential(ctx context.Context, instance *store.Instance,
 
 // daemonStarting reports whether the start of a daemon may still run, during
 // which the daemon may not be identified or listening yet.
-func (p *pusher) daemonStarting(instance *store.Instance) bool {
-	return time.Since(instance.CreatedAt) < p.startTimeout
+func (p *pusher) daemonStarting(record *store.Daemon) bool {
+	return time.Since(record.CreatedAt) < p.startTimeout
 }
 
 // recordPush keeps the credential a daemon accepted or rejected.

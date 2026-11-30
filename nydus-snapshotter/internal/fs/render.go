@@ -115,7 +115,7 @@ func (r *renderOptions) render() ([]byte, error) {
 // renderDaemonConfig renders the daemon's config, with the keychain's
 // credential, and writes it into the daemon's runtime dir.
 func (f *fileSystem) renderDaemonConfig(ctx context.Context, cfg *config.Config, d *Daemon, ref *registry.Reference, prefetchScope string) error {
-	endpoint, err := f.hosts.Resolve(ref.Host)
+	endpoint, err := f.hosts.Resolve(ref.Registry)
 	if err != nil {
 		return err
 	}

@@ -11,7 +11,6 @@ package mocks
 
 import (
 	reflect "reflect"
-	time "time"
 
 	store "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store"
 	gomock "go.uber.org/mock/gomock"
@@ -56,53 +55,68 @@ func (mr *MockStoreMockRecorder) Close() *gomock.Call {
 }
 
 // DeleteBlobs mocks base method.
-func (m *MockStore) DeleteBlobs(blobs []string) error {
+func (m *MockStore) DeleteBlobs(ids []string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "DeleteBlobs", blobs)
+	ret := m.ctrl.Call(m, "DeleteBlobs", ids)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // DeleteBlobs indicates an expected call of DeleteBlobs.
-func (mr *MockStoreMockRecorder) DeleteBlobs(blobs any) *gomock.Call {
+func (mr *MockStoreMockRecorder) DeleteBlobs(ids any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteBlobs", reflect.TypeOf((*MockStore)(nil).DeleteBlobs), blobs)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteBlobs", reflect.TypeOf((*MockStore)(nil).DeleteBlobs), ids)
 }
 
-// DeleteInstance mocks base method.
-func (m *MockStore) DeleteInstance(chainID string) error {
+// DeleteDaemon mocks base method.
+func (m *MockStore) DeleteDaemon(chainID string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "DeleteInstance", chainID)
+	ret := m.ctrl.Call(m, "DeleteDaemon", chainID)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// DeleteInstance indicates an expected call of DeleteInstance.
-func (mr *MockStoreMockRecorder) DeleteInstance(chainID any) *gomock.Call {
+// DeleteDaemon indicates an expected call of DeleteDaemon.
+func (mr *MockStoreMockRecorder) DeleteDaemon(chainID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteInstance", reflect.TypeOf((*MockStore)(nil).DeleteInstance), chainID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteDaemon", reflect.TypeOf((*MockStore)(nil).DeleteDaemon), chainID)
 }
 
-// GetInstance mocks base method.
-func (m *MockStore) GetInstance(chainID string) (*store.Instance, error) {
+// GetBlob mocks base method.
+func (m *MockStore) GetBlob(id string) (*store.Blob, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetInstance", chainID)
-	ret0, _ := ret[0].(*store.Instance)
+	ret := m.ctrl.Call(m, "GetBlob", id)
+	ret0, _ := ret[0].(*store.Blob)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
-// GetInstance indicates an expected call of GetInstance.
-func (mr *MockStoreMockRecorder) GetInstance(chainID any) *gomock.Call {
+// GetBlob indicates an expected call of GetBlob.
+func (mr *MockStoreMockRecorder) GetBlob(id any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetInstance", reflect.TypeOf((*MockStore)(nil).GetInstance), chainID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetBlob", reflect.TypeOf((*MockStore)(nil).GetBlob), id)
+}
+
+// GetDaemon mocks base method.
+func (m *MockStore) GetDaemon(chainID string) (*store.Daemon, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetDaemon", chainID)
+	ret0, _ := ret[0].(*store.Daemon)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetDaemon indicates an expected call of GetDaemon.
+func (mr *MockStoreMockRecorder) GetDaemon(chainID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetDaemon", reflect.TypeOf((*MockStore)(nil).GetDaemon), chainID)
 }
 
 // ListBlobs mocks base method.
-func (m *MockStore) ListBlobs() (map[string]time.Time, error) {
+func (m *MockStore) ListBlobs() ([]*store.Blob, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ListBlobs")
-	ret0, _ := ret[0].(map[string]time.Time)
+	ret0, _ := ret[0].([]*store.Blob)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -113,45 +127,45 @@ func (mr *MockStoreMockRecorder) ListBlobs() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListBlobs", reflect.TypeOf((*MockStore)(nil).ListBlobs))
 }
 
-// ListInstances mocks base method.
-func (m *MockStore) ListInstances() ([]*store.Instance, error) {
+// ListDaemons mocks base method.
+func (m *MockStore) ListDaemons() ([]*store.Daemon, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ListInstances")
-	ret0, _ := ret[0].([]*store.Instance)
+	ret := m.ctrl.Call(m, "ListDaemons")
+	ret0, _ := ret[0].([]*store.Daemon)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
-// ListInstances indicates an expected call of ListInstances.
-func (mr *MockStoreMockRecorder) ListInstances() *gomock.Call {
+// ListDaemons indicates an expected call of ListDaemons.
+func (mr *MockStoreMockRecorder) ListDaemons() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListInstances", reflect.TypeOf((*MockStore)(nil).ListInstances))
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListDaemons", reflect.TypeOf((*MockStore)(nil).ListDaemons))
 }
 
-// PutInstance mocks base method.
-func (m *MockStore) PutInstance(instance *store.Instance) error {
+// PutBlobs mocks base method.
+func (m *MockStore) PutBlobs(blobs []*store.Blob) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "PutInstance", instance)
+	ret := m.ctrl.Call(m, "PutBlobs", blobs)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// PutInstance indicates an expected call of PutInstance.
-func (mr *MockStoreMockRecorder) PutInstance(instance any) *gomock.Call {
+// PutBlobs indicates an expected call of PutBlobs.
+func (mr *MockStoreMockRecorder) PutBlobs(blobs any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PutInstance", reflect.TypeOf((*MockStore)(nil).PutInstance), instance)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PutBlobs", reflect.TypeOf((*MockStore)(nil).PutBlobs), blobs)
 }
 
-// TouchBlobs mocks base method.
-func (m *MockStore) TouchBlobs(blobs []string, t time.Time) error {
+// PutDaemon mocks base method.
+func (m *MockStore) PutDaemon(daemon *store.Daemon) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "TouchBlobs", blobs, t)
+	ret := m.ctrl.Call(m, "PutDaemon", daemon)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// TouchBlobs indicates an expected call of TouchBlobs.
-func (mr *MockStoreMockRecorder) TouchBlobs(blobs, t any) *gomock.Call {
+// PutDaemon indicates an expected call of PutDaemon.
+func (mr *MockStoreMockRecorder) PutDaemon(daemon any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TouchBlobs", reflect.TypeOf((*MockStore)(nil).TouchBlobs), blobs, t)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PutDaemon", reflect.TypeOf((*MockStore)(nil).PutDaemon), daemon)
 }

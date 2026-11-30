@@ -6,8 +6,8 @@
 
 //go:generate mockgen -destination mocks/store_mock.go -source store.go -package mocks
 
-// Package store persists daemon instances and blob access times in bbolt,
-// with a versioned bucket layout.
+// Package store persists daemons and blobs in bbolt, with a versioned bucket
+// layout.
 package store
 
 import (
@@ -26,26 +26,27 @@ const (
 	// a newer dbVersion as is.
 	dbVersion = 1
 
-	// DefaultOpenTimeout bounds waiting for another process's file lock.
-	DefaultOpenTimeout = 10 * time.Second
+	// defaultOpenTimeout bounds waiting for another process's file lock.
+	defaultOpenTimeout = 10 * time.Second
 )
 
 var (
 	// bucketKeyV1 is the root bucket of schema version 1.
 	bucketKeyV1 = []byte("v1")
 
-	// bucketKeyInstances holds instances keyed by chain ID.
-	bucketKeyInstances = []byte("instances")
+	// bucketKeyDaemons holds daemons keyed by chain ID.
+	bucketKeyDaemons = []byte("daemons")
 
-	// bucketKeyBlobs holds blob access times keyed by blob ID.
+	// bucketKeyBlobs holds blobs keyed by blob ID.
 	bucketKeyBlobs = []byte("blobs")
 
 	// bucketKeyDBVersion holds dbVersion in the root bucket.
 	bucketKeyDBVersion = []byte("version")
 )
 
-// Instance is a daemon serving one image, keyed by its bootstrap chain ID.
-type Instance struct {
+// Daemon is the record of a daemon serving one image, keyed by its
+// bootstrap chain ID.
+type Daemon struct {
 	// ChainID is the chain ID of the image's bootstrap layer.
 	ChainID string `json:"chain_id"`
 
@@ -55,11 +56,8 @@ type Instance struct {
 	// ImageRef is the image reference the daemon reads blobs from.
 	ImageRef string `json:"image_ref"`
 
-	// RegistryHost is the registry host credentials are matched against.
-	RegistryHost string `json:"registry_host"`
-
-	// Bootstrap is the bootstrap file the daemon serves.
-	Bootstrap string `json:"bootstrap"`
+	// BootstrapPath is the path of the bootstrap file the daemon serves.
+	BootstrapPath string `json:"bootstrap_path"`
 
 	// Blobs are the IDs of the blobs the bootstrap references.
 	Blobs []string `json:"blobs"`
@@ -67,8 +65,8 @@ type Instance struct {
 	// Mountpoint is the daemon's mountpoint.
 	Mountpoint string `json:"mountpoint"`
 
-	// APISocket is the daemon's API socket.
-	APISocket string `json:"api_socket"`
+	// SocketPath is the path of the daemon's API socket.
+	SocketPath string `json:"socket_path"`
 
 	// Unit is the daemon's systemd unit.
 	Unit string `json:"unit"`
@@ -80,34 +78,70 @@ type Instance struct {
 	// Capabilities are the optional API calls the daemon serves.
 	Capabilities []string `json:"capabilities"`
 
-	// CreatedAt is when the instance was created.
+	// FailedAt is when the daemon was found exited while its image was in
+	// use, zero for a daemon that was not.
+	FailedAt time.Time `json:"failed_at"`
+
+	// CreatedAt is when the daemon was created.
 	CreatedAt time.Time `json:"created_at"`
+
+	// UpdatedAt is when the daemon was last put.
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
-// Store persists daemon instances and blob access times.
+// Blob is the record of a blob in the cache, keyed by its ID.
+type Blob struct {
+	// ID is the blob ID, the hex SHA256 digest of the blob.
+	ID string `json:"id"`
+
+	// ContentLength is the uncompressed size of the blob in bytes, 0 until
+	// a preheat told it.
+	ContentLength uint64 `json:"content_length"`
+
+	// UsageCount is how many times a daemon referencing the blob started.
+	UsageCount uint64 `json:"usage_count"`
+
+	// PreheatedAt is when a preheat last downloaded the blob completely.
+	PreheatedAt time.Time `json:"preheated_at"`
+
+	// FailedAt is when a preheat last failed before it finished the blob.
+	FailedAt time.Time `json:"failed_at"`
+
+	// CreatedAt is when the blob was first recorded.
+	CreatedAt time.Time `json:"created_at"`
+
+	// UpdatedAt is when the blob was last used: a daemon referencing it
+	// started or stopped, or a preheat finished.
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// Store persists daemons and blobs.
 type Store interface {
-	// PutInstance creates or replaces an instance.
-	PutInstance(instance *Instance) error
+	// PutDaemon creates or replaces a daemon and sets its UpdatedAt.
+	PutDaemon(daemon *Daemon) error
 
-	// GetInstance returns the instance of a chain ID, errdefs.ErrNotFound when
+	// GetDaemon returns the daemon of a chain ID, errdefs.ErrNotFound when
 	// missing.
-	GetInstance(chainID string) (*Instance, error)
+	GetDaemon(chainID string) (*Daemon, error)
 
-	// DeleteInstance deletes the instance of a chain ID; a missing one is not
+	// DeleteDaemon deletes the daemon of a chain ID; a missing one is not
 	// an error.
-	DeleteInstance(chainID string) error
+	DeleteDaemon(chainID string) error
 
-	// ListInstances returns all instances.
-	ListInstances() ([]*Instance, error)
+	// ListDaemons returns all daemons.
+	ListDaemons() ([]*Daemon, error)
 
-	// TouchBlobs records t as the access time of the blobs.
-	TouchBlobs(blobs []string, t time.Time) error
+	// PutBlobs creates or replaces blobs, all in one transaction.
+	PutBlobs(blobs []*Blob) error
 
-	// ListBlobs returns the access time of every recorded blob.
-	ListBlobs() (map[string]time.Time, error)
+	// GetBlob returns the blob of an ID, errdefs.ErrNotFound when missing.
+	GetBlob(id string) (*Blob, error)
 
-	// DeleteBlobs forgets the blobs.
-	DeleteBlobs(blobs []string) error
+	// ListBlobs returns all blobs.
+	ListBlobs() ([]*Blob, error)
+
+	// DeleteBlobs deletes the blobs of the IDs.
+	DeleteBlobs(ids []string) error
 
 	// Close closes the store.
 	Close() error
@@ -120,46 +154,73 @@ type store struct {
 }
 
 // New returns a store. It opens or creates the bbolt file at path, waiting at
-// most timeout for the file lock another process may hold.
-func New(path string, timeout time.Duration) (Store, error) {
-	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: timeout})
+// most defaultOpenTimeout for the file lock another process may hold, then
+// creates the buckets and checks the version of the database.
+func New(path string) (Store, error) {
+	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: defaultOpenTimeout})
 	if err != nil {
 		return nil, fmt.Errorf("open store %s: %w", path, err)
 	}
 
-	s := &store{db: db}
-	if err := db.Update(s.init); err != nil {
+	if err := db.Update(func(tx *bolt.Tx) error {
+		root, err := tx.CreateBucketIfNotExists(bucketKeyV1)
+		if err != nil {
+			return fmt.Errorf("create bucket %s: %w", bucketKeyV1, err)
+		}
+
+		if v := root.Get(bucketKeyDBVersion); v != nil {
+			version, err := strconv.Atoi(string(v))
+			if err != nil {
+				return fmt.Errorf("decode schema version: %w", err)
+			}
+
+			if version < dbVersion {
+				return fmt.Errorf("unsupported store schema version %d, want at least %d", version, dbVersion)
+			}
+		} else if err := root.Put(bucketKeyDBVersion, strconv.AppendInt(nil, dbVersion, 10)); err != nil {
+			return fmt.Errorf("put schema version: %w", err)
+		}
+
+		for _, key := range [][]byte{bucketKeyDaemons, bucketKeyBlobs} {
+			if _, err := root.CreateBucketIfNotExists(key); err != nil {
+				return fmt.Errorf("create bucket %s: %w", key, err)
+			}
+		}
+
+		return nil
+	}); err != nil {
 		db.Close()
 		return nil, err
 	}
 
-	return s, nil
+	return &store{db: db}, nil
 }
 
-// PutInstance creates or replaces an instance.
-func (s *store) PutInstance(instance *Instance) error {
-	value, err := json.Marshal(instance)
+// PutDaemon creates or replaces a daemon and sets its UpdatedAt.
+func (s *store) PutDaemon(daemon *Daemon) error {
+	daemon.UpdatedAt = time.Now().UTC()
+	value, err := json.Marshal(daemon)
 	if err != nil {
-		return fmt.Errorf("encode instance %s: %w", instance.ChainID, err)
+		return fmt.Errorf("encode daemon %s: %w", daemon.ChainID, err)
 	}
 
 	return s.db.Update(func(tx *bolt.Tx) error {
-		return s.bucket(tx, bucketKeyInstances).Put([]byte(instance.ChainID), value)
+		return s.bucket(tx, bucketKeyDaemons).Put([]byte(daemon.ChainID), value)
 	})
 }
 
-// GetInstance returns the instance of a chain ID, errdefs.ErrNotFound when
+// GetDaemon returns the daemon of a chain ID, errdefs.ErrNotFound when
 // missing.
-func (s *store) GetInstance(chainID string) (*Instance, error) {
-	var instance Instance
+func (s *store) GetDaemon(chainID string) (*Daemon, error) {
+	var daemon Daemon
 	if err := s.db.View(func(tx *bolt.Tx) error {
-		value := s.bucket(tx, bucketKeyInstances).Get([]byte(chainID))
+		value := s.bucket(tx, bucketKeyDaemons).Get([]byte(chainID))
 		if value == nil {
-			return fmt.Errorf("instance %s: %w", chainID, errdefs.ErrNotFound)
+			return fmt.Errorf("daemon %s: %w", chainID, errdefs.ErrNotFound)
 		}
 
-		if err := json.Unmarshal(value, &instance); err != nil {
-			return fmt.Errorf("decode instance %s: %w", chainID, err)
+		if err := json.Unmarshal(value, &daemon); err != nil {
+			return fmt.Errorf("decode daemon %s: %w", chainID, err)
 		}
 
 		return nil
@@ -167,49 +228,49 @@ func (s *store) GetInstance(chainID string) (*Instance, error) {
 		return nil, err
 	}
 
-	return &instance, nil
+	return &daemon, nil
 }
 
-// DeleteInstance deletes the instance of a chain ID; a missing one is not an
+// DeleteDaemon deletes the daemon of a chain ID; a missing one is not an
 // error.
-func (s *store) DeleteInstance(chainID string) error {
+func (s *store) DeleteDaemon(chainID string) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
-		return s.bucket(tx, bucketKeyInstances).Delete([]byte(chainID))
+		return s.bucket(tx, bucketKeyDaemons).Delete([]byte(chainID))
 	})
 }
 
-// ListInstances returns all instances.
-func (s *store) ListInstances() ([]*Instance, error) {
-	var instances []*Instance
+// ListDaemons returns all daemons.
+func (s *store) ListDaemons() ([]*Daemon, error) {
+	var daemons []*Daemon
 	if err := s.db.View(func(tx *bolt.Tx) error {
-		return s.bucket(tx, bucketKeyInstances).ForEach(func(key, value []byte) error {
-			var instance Instance
-			if err := json.Unmarshal(value, &instance); err != nil {
-				return fmt.Errorf("decode instance %s: %w", key, err)
+		return s.bucket(tx, bucketKeyDaemons).ForEach(func(key, value []byte) error {
+			var daemon Daemon
+			if err := json.Unmarshal(value, &daemon); err != nil {
+				return fmt.Errorf("decode daemon %s: %w", key, err)
 			}
 
-			instances = append(instances, &instance)
+			daemons = append(daemons, &daemon)
 			return nil
 		})
 	}); err != nil {
 		return nil, err
 	}
 
-	return instances, nil
+	return daemons, nil
 }
 
-// TouchBlobs records t as the access time of the blobs.
-func (s *store) TouchBlobs(blobs []string, t time.Time) error {
-	value, err := t.UTC().MarshalBinary()
-	if err != nil {
-		return fmt.Errorf("encode time: %w", err)
-	}
-
+// PutBlobs creates or replaces blobs, all in one transaction.
+func (s *store) PutBlobs(blobs []*Blob) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
 		b := s.bucket(tx, bucketKeyBlobs)
 		for _, blob := range blobs {
-			if err := b.Put([]byte(blob), value); err != nil {
-				return fmt.Errorf("put blob %s: %w", blob, err)
+			value, err := json.Marshal(blob)
+			if err != nil {
+				return fmt.Errorf("encode blob %s: %w", blob.ID, err)
+			}
+
+			if err := b.Put([]byte(blob.ID), value); err != nil {
+				return fmt.Errorf("put blob %s: %w", blob.ID, err)
 			}
 		}
 
@@ -217,17 +278,38 @@ func (s *store) TouchBlobs(blobs []string, t time.Time) error {
 	})
 }
 
-// ListBlobs returns the access time of every recorded blob.
-func (s *store) ListBlobs() (map[string]time.Time, error) {
-	blobs := make(map[string]time.Time)
+// GetBlob returns the blob of an ID, errdefs.ErrNotFound when missing.
+func (s *store) GetBlob(id string) (*Blob, error) {
+	var blob Blob
+	if err := s.db.View(func(tx *bolt.Tx) error {
+		value := s.bucket(tx, bucketKeyBlobs).Get([]byte(id))
+		if value == nil {
+			return fmt.Errorf("blob %s: %w", id, errdefs.ErrNotFound)
+		}
+
+		if err := json.Unmarshal(value, &blob); err != nil {
+			return fmt.Errorf("decode blob %s: %w", id, err)
+		}
+
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	return &blob, nil
+}
+
+// ListBlobs returns all blobs.
+func (s *store) ListBlobs() ([]*Blob, error) {
+	var blobs []*Blob
 	if err := s.db.View(func(tx *bolt.Tx) error {
 		return s.bucket(tx, bucketKeyBlobs).ForEach(func(key, value []byte) error {
-			var t time.Time
-			if err := t.UnmarshalBinary(value); err != nil {
-				return fmt.Errorf("decode blob %s time: %w", key, err)
+			var blob Blob
+			if err := json.Unmarshal(value, &blob); err != nil {
+				return fmt.Errorf("decode blob %s: %w", key, err)
 			}
 
-			blobs[string(key)] = t
+			blobs = append(blobs, &blob)
 			return nil
 		})
 	}); err != nil {
@@ -237,13 +319,13 @@ func (s *store) ListBlobs() (map[string]time.Time, error) {
 	return blobs, nil
 }
 
-// DeleteBlobs forgets the blobs.
-func (s *store) DeleteBlobs(blobs []string) error {
+// DeleteBlobs deletes the blobs of the IDs.
+func (s *store) DeleteBlobs(ids []string) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
 		b := s.bucket(tx, bucketKeyBlobs)
-		for _, blob := range blobs {
-			if err := b.Delete([]byte(blob)); err != nil {
-				return fmt.Errorf("delete blob %s: %w", blob, err)
+		for _, id := range ids {
+			if err := b.Delete([]byte(id)); err != nil {
+				return fmt.Errorf("delete blob %s: %w", id, err)
 			}
 		}
 
@@ -254,35 +336,6 @@ func (s *store) DeleteBlobs(blobs []string) error {
 // Close closes the store.
 func (s *store) Close() error {
 	return s.db.Close()
-}
-
-// init creates the buckets and checks the version of the database.
-func (s *store) init(tx *bolt.Tx) error {
-	root, err := tx.CreateBucketIfNotExists(bucketKeyV1)
-	if err != nil {
-		return fmt.Errorf("create bucket %s: %w", bucketKeyV1, err)
-	}
-
-	if v := root.Get(bucketKeyDBVersion); v != nil {
-		version, err := strconv.Atoi(string(v))
-		if err != nil {
-			return fmt.Errorf("decode schema version: %w", err)
-		}
-
-		if version < dbVersion {
-			return fmt.Errorf("unsupported store schema version %d, want at least %d", version, dbVersion)
-		}
-	} else if err := root.Put(bucketKeyDBVersion, strconv.AppendInt(nil, dbVersion, 10)); err != nil {
-		return fmt.Errorf("put schema version: %w", err)
-	}
-
-	for _, key := range [][]byte{bucketKeyInstances, bucketKeyBlobs} {
-		if _, err := root.CreateBucketIfNotExists(key); err != nil {
-			return fmt.Errorf("create bucket %s: %w", key, err)
-		}
-	}
-
-	return nil
 }
 
 // bucket returns a bucket under the root bucket.

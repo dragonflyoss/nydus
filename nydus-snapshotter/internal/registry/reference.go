@@ -19,8 +19,8 @@ type Reference struct {
 	// Name is the normalized reference, e.g. docker.io/library/ubuntu:24.04.
 	Name string
 
-	// Host is the registry host as named by the reference, e.g. docker.io.
-	Host string
+	// Registry is the registry host as named by the reference, e.g. docker.io.
+	Registry string
 
 	// Repository is the repository path, e.g. library/ubuntu.
 	Repository string
@@ -36,7 +36,7 @@ func ParseReference(ref string) (*Reference, error) {
 
 	return &Reference{
 		Name:       named.String(),
-		Host:       reference.Domain(named),
+		Registry:   reference.Domain(named),
 		Repository: reference.Path(named),
 	}, nil
 }

@@ -168,7 +168,7 @@ func TestGC_collect(t *testing.T) {
 			},
 		},
 		{
-			name:      "keep blob with a future access time",
+			name:      "keep blob with a future update time",
 			files:     map[string]time.Time{"a.blob.data": mockOld},
 			touched:   map[string]time.Time{"a": mockNow.Add(24 * 365 * time.Hour)},
 			committed: map[string]struct{}{"a": {}},
@@ -279,7 +279,7 @@ func TestGC_collect(t *testing.T) {
 			},
 		},
 		{
-			name:  "blob access times cannot be read",
+			name:  "blobs cannot be read",
 			files: map[string]time.Time{"a.blob.data": mockOld},
 			prepare: func(t *testing.T, g *gc) {
 				m := storemocks.NewMockStore(gomock.NewController(t))
@@ -305,12 +305,12 @@ func TestGC_collect(t *testing.T) {
 			},
 		},
 		{
-			name:  "evict a blob whose access time cannot be forgotten",
+			name:  "evict a blob whose record cannot be deleted",
 			files: map[string]time.Time{"a.blob.data": mockOld},
 			prepare: func(t *testing.T, g *gc) {
 				m := storemocks.NewMockStore(gomock.NewController(t))
 				gomock.InOrder(
-					m.EXPECT().ListBlobs().Return(map[string]time.Time{}, nil).Times(1),
+					m.EXPECT().ListBlobs().Return(nil, nil).Times(1),
 					m.EXPECT().DeleteBlobs([]string{"a"}).Return(errors.New("foo")).Times(1),
 				)
 				g.store = m
@@ -334,7 +334,8 @@ func TestGC_collect(t *testing.T) {
 				assert.DirExists(filepath.Join(dir, "a.blob.data"))
 				blobs, err := s.ListBlobs()
 				assert.NoError(err)
-				assert.Contains(blobs, "a")
+				assert.Len(blobs, 1)
+				assert.Equal("a", blobs[0].ID)
 			},
 		},
 		{
@@ -361,13 +362,13 @@ func TestGC_collect(t *testing.T) {
 					assert.NoError(t, os.Chtimes(path, mtime, mtime))
 				}
 
-				s, err := store.New(filepath.Join(t.TempDir(), "nydusd.db"), store.DefaultOpenTimeout)
+				s, err := store.New(filepath.Join(t.TempDir(), "nydusd.db"))
 				if !assert.NoError(t, err) {
 					t.FailNow()
 				}
 				defer s.Close()
 				for id, at := range tc.touched {
-					assert.NoError(t, s.TouchBlobs([]string{id}, at))
+					assert.NoError(t, s.PutBlobs([]*store.Blob{{ID: id, UpdatedAt: at}}))
 				}
 
 				g := &gc{
@@ -685,7 +686,7 @@ func TestGC_Run(t *testing.T) {
 					return map[string]struct{}{}, nil
 				}
 
-				s, err := store.New(filepath.Join(t.TempDir(), "nydusd.db"), store.DefaultOpenTimeout)
+				s, err := store.New(filepath.Join(t.TempDir(), "nydusd.db"))
 				if !assert.NoError(t, err) {
 					t.FailNow()
 				}
