@@ -1405,8 +1405,7 @@ fn reads_large_xattrs_and_chunk_indexes_after_large_ibody() {
         },
     ];
 
-    let bootstrap =
-        render_bootstrap(&mut inodes, 1_700_000_000, &[], &[0u8; 16]).expect("render bootstrap");
+    let bootstrap = render_bootstrap(&mut inodes, 1_700_000_000, &[]).expect("render bootstrap");
     let mut image = NamedTempFile::new().expect("create temp image");
     image.write_all(&bootstrap).expect("write bootstrap");
 
@@ -1459,13 +1458,8 @@ fn reads_chunk_data_from_footer_based_full_blob() {
     let data_blob_id = sha256_reader(fs::File::open(&data_path).unwrap()).expect("hash data blob");
     let embedded_device_slots =
         [ErofsDeviceSlot::with_blob_id(blob_writer.total_block_count(), &data_blob_id).unwrap()];
-    let embedded_bootstrap = render_bootstrap(
-        &mut inodes,
-        1_700_000_000,
-        &embedded_device_slots,
-        &[0u8; 16],
-    )
-    .expect("render embedded bootstrap");
+    let embedded_bootstrap = render_bootstrap(&mut inodes, 1_700_000_000, &embedded_device_slots)
+        .expect("render embedded bootstrap");
     let blob_metadata = blob_writer.blob_metadata().expect("blob meta");
 
     let data = fs::read(&data_path).expect("read data blob");
@@ -1479,13 +1473,8 @@ fn reads_chunk_data_from_footer_based_full_blob() {
             ErofsDeviceSlot::with_blob_id(blob_writer.total_block_count(), &full_blob_digest)
                 .unwrap(),
         ];
-    let bootstrap = render_bootstrap(
-        &mut inodes,
-        1_700_000_000,
-        &standalone_device_slots,
-        &[0u8; 16],
-    )
-    .expect("render standalone bootstrap");
+    let bootstrap = render_bootstrap(&mut inodes, 1_700_000_000, &standalone_device_slots)
+        .expect("render standalone bootstrap");
 
     let bootstrap_path = dir.path().join("bootstrap");
     fs::write(&bootstrap_path, &bootstrap).expect("write bootstrap file");

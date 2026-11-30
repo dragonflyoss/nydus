@@ -15,6 +15,7 @@ use nydus_format::erofs::{
     Z_EROFS_MAP_HEADER_SIZE,
 };
 use nydus_format::utils::align_up_usize;
+use sha2::{Digest, Sha256};
 use std::io::Write;
 
 pub const FLATTENED_BLOB_ALIGNMENT: u64 = 0x8_0000;
@@ -23,19 +24,17 @@ pub fn render_bootstrap(
     inodes: &mut [InodeInfo],
     epoch: u64,
     device_slots: &[ErofsDeviceSlot],
-    uuid: &[u8; 16],
 ) -> Result<Vec<u8>> {
-    render_bootstrap_remapped(inodes, epoch, device_slots, uuid, None)
+    render_bootstrap_remapped(inodes, epoch, device_slots, None)
 }
 
 pub(crate) fn render_bootstrap_remapped(
     inodes: &mut [InodeInfo],
     epoch: u64,
     device_slots: &[ErofsDeviceSlot],
-    uuid: &[u8; 16],
     device_ids: Option<&[u16]>,
 ) -> Result<Vec<u8>> {
-    let bootstrap = render_bootstrap_inner(inodes, epoch, device_slots, uuid, device_ids)?;
+    let bootstrap = render_bootstrap_inner(inodes, epoch, device_slots, device_ids)?;
     debug_assert_eq!(bootstrap.len() % EROFS_BLOCK_SIZE as usize, 0);
     Ok(bootstrap)
 }
@@ -44,10 +43,9 @@ pub fn render_flattened_bootstrap(
     inodes: &mut [InodeInfo],
     epoch: u64,
     device_slots: &[ErofsDeviceSlot],
-    uuid: &[u8; 16],
 ) -> Result<Vec<u8>> {
     let mut bootstrap = Vec::new();
-    render_flattened_bootstrap_to(&mut bootstrap, inodes, epoch, device_slots, uuid)?;
+    render_flattened_bootstrap_to(&mut bootstrap, inodes, epoch, device_slots)?;
     Ok(bootstrap)
 }
 
@@ -62,14 +60,12 @@ pub fn render_flattened_bootstrap_to(
     inodes: &mut [InodeInfo],
     epoch: u64,
     device_slots: &[ErofsDeviceSlot],
-    uuid: &[u8; 16],
 ) -> Result<u64> {
     render_flattened_bootstrap_to_inner(
         writer,
         inodes,
         epoch,
         device_slots,
-        uuid,
         ZErofsComprCfgs::default(),
         None,
     )
@@ -85,7 +81,6 @@ pub fn render_flattened_bootstrap_to(
 pub fn render_z_device_bootstrap(
     inodes: &mut [InodeInfo],
     epoch: u64,
-    uuid: &[u8; 16],
     z_cfgs: ZErofsComprCfgs,
     device_slots: &[ErofsDeviceSlot],
     packed_index: Option<usize>,
@@ -96,7 +91,6 @@ pub fn render_z_device_bootstrap(
         inodes,
         epoch,
         device_slots,
-        uuid,
         z_cfgs,
         packed_index,
     )?;
@@ -315,7 +309,6 @@ fn render_flattened_bootstrap_to_inner(
     inodes: &mut [InodeInfo],
     epoch: u64,
     device_slots: &[ErofsDeviceSlot],
-    uuid: &[u8; 16],
     z_cfgs: ZErofsComprCfgs,
     packed_index: Option<usize>,
 ) -> Result<u64> {
@@ -345,23 +338,56 @@ fn render_flattened_bootstrap_to_inner(
         return Err(Error::Overflow("root nid exceeds 16-bit range".to_string()));
     }
     let packed_nid = packed_index.map(|index| inodes[index].nid);
-    let mut head = vec![0u8; head_size];
-    fill_image_head(
-        &mut head,
-        metadata_len,
-        root_nid as u16,
-        inodes.len() as u64,
-        epoch,
-        &flattened_slots,
-        uuid,
-        z_cfgs,
-        packed_nid,
-    )?;
-    writer
-        .write_all(&head)
-        .context("failed to write bootstrap head")?;
+    let total_inodes = inodes.len() as u64;
+    let fill_head = |uuid: &[u8; 16]| -> Result<Vec<u8>> {
+        let mut head = vec![0u8; head_size];
+        fill_image_head(
+            &mut head,
+            metadata_len,
+            root_nid as u16,
+            total_inodes,
+            epoch,
+            &flattened_slots,
+            uuid,
+            z_cfgs,
+            packed_nid,
+        )?;
+        Ok(head)
+    };
 
-    // --- Write pass: inode region, then data region, in offset order ---
+    // The uuid covers the whole image and sits in the head, which is written
+    // first: the image goes through a hasher, then to the writer.
+    let mut hasher = Sha256::new();
+    hasher.update(fill_head(&[0; 16])?);
+    write_metadata(&mut hasher, inodes, epoch, &data_entries, metadata_len)?;
+    writer
+        .write_all(&fill_head(&image_uuid(hasher))?)
+        .context("failed to write bootstrap head")?;
+    write_metadata(writer, inodes, epoch, &data_entries, metadata_len)?;
+    Ok(bootstrap_size)
+}
+
+/// The uuid of an image, from the hash of the image rendered with a zero
+/// uuid. overlayfs matches the file handle it stores in a copied-up file
+/// (`trusted.overlay.origin`) to a lower filesystem by this uuid, and an EROFS
+/// file handle is a nid: under one uuid for every image, an upper directory
+/// reused over another image resolves a copied-up file to whatever inode the
+/// nid names there, and both then share one overlay inode.
+fn image_uuid(image: Sha256) -> [u8; 16] {
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(&image.finalize()[..16]);
+    uuid
+}
+
+/// Writes the metadata region, the inodes then the directory and symlink
+/// data, in offset order.
+fn write_metadata(
+    writer: &mut impl Write,
+    inodes: &[InodeInfo],
+    epoch: u64,
+    data_entries: &[(usize, usize)],
+    metadata_len: usize,
+) -> Result<()> {
     let mut cursor = 0usize;
     let mut inode_order: Vec<usize> = (0..inodes.len()).collect();
     inode_order.sort_unstable_by_key(|&index| inodes[index].meta_offset);
@@ -376,7 +402,7 @@ fn render_flattened_bootstrap_to_inner(
         cursor = inode.meta_offset + bytes.len();
     }
 
-    for (index, data_offset) in data_entries {
+    for &(index, data_offset) in data_entries {
         debug_assert!(data_offset >= cursor);
         write_zeros(writer, data_offset - cursor)?;
         match &inodes[index].data {
@@ -399,8 +425,7 @@ fn render_flattened_bootstrap_to_inner(
     }
 
     debug_assert!(metadata_len >= cursor);
-    write_zeros(writer, metadata_len - cursor)?;
-    Ok(bootstrap_size)
+    write_zeros(writer, metadata_len - cursor)
 }
 
 /// Serialize the directory data of `inodes[index]` from its child refs,
@@ -563,7 +588,6 @@ fn render_bootstrap_inner(
     inodes: &mut [InodeInfo],
     epoch: u64,
     device_slots: &[ErofsDeviceSlot],
-    uuid: &[u8; 16],
     device_ids: Option<&[u16]>,
 ) -> Result<Vec<u8>> {
     if inodes.is_empty() {
@@ -652,17 +676,23 @@ fn render_bootstrap_inner(
         device_table_meta_blkaddr(device_slots.len())? as usize * EROFS_BLOCK_SIZE as usize;
     let mut bootstrap = layout.into_image_buf();
     let metadata_len = bootstrap.len() - head_size;
-    fill_image_head(
-        &mut bootstrap,
-        metadata_len,
-        root_nid as u16,
-        inodes.len() as u64,
-        epoch,
-        device_slots,
-        uuid,
-        ZErofsComprCfgs::default(),
-        None,
-    )?;
+    let mut uuid = [0u8; 16];
+    for derived in [false, true] {
+        if derived {
+            uuid = image_uuid(Sha256::new_with_prefix(&bootstrap));
+        }
+        fill_image_head(
+            &mut bootstrap,
+            metadata_len,
+            root_nid as u16,
+            inodes.len() as u64,
+            epoch,
+            device_slots,
+            &uuid,
+            ZErofsComprCfgs::default(),
+            None,
+        )?;
+    }
 
     Ok(bootstrap)
 }
@@ -841,10 +871,9 @@ mod tests {
     ) {
         let mut inodes = make_inodes();
         let mut streamed_inodes = make_inodes();
-        let image = render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap();
+        let image = render_bootstrap(&mut inodes, 0, &[]).unwrap();
         let mut streamed = Vec::new();
-        render_flattened_bootstrap_to(&mut streamed, &mut streamed_inodes, 0, &[], &[0; 16])
-            .unwrap();
+        render_flattened_bootstrap_to(&mut streamed, &mut streamed_inodes, 0, &[]).unwrap();
         assert_eq!(image, streamed);
         for (buffered_inode, streamed_inode) in inodes.iter().zip(&streamed_inodes) {
             assert_eq!(buffered_inode.nid, streamed_inode.nid);
@@ -893,6 +922,33 @@ mod tests {
         );
     }
 
+    /// overlayfs tells lower filesystems apart by the uuid and an EROFS file
+    /// handle is a nid: images in which a nid names another file must not
+    /// share a uuid, and the same image has the same one from either renderer.
+    #[test]
+    fn uuid_identifies_the_image() {
+        let uuid = |name: &[u8], flattened: bool| {
+            let mut inodes = symlink_tree(8, false, 0, Vec::new());
+            let InodeData::Directory { children, .. } = &mut inodes[0].data else {
+                unreachable!()
+            };
+            children[0].name = name.to_vec();
+            let image = if flattened {
+                render_flattened_bootstrap(&mut inodes, 0, &[])
+            } else {
+                render_bootstrap(&mut inodes, 0, &[])
+            }
+            .unwrap();
+            ErofsSuperblock::from_bytes(&image[EROFS_SUPER_OFFSET as usize..])
+                .unwrap()
+                .uuid
+        };
+
+        assert_ne!(uuid(b"link", false), [0; 16]);
+        assert_eq!(uuid(b"link", false), uuid(b"link", true));
+        assert_ne!(uuid(b"link", false), uuid(b"knil", false));
+    }
+
     #[test]
     fn common_epoch_reduces_bootstrap_size_without_changing_timestamps() {
         use crate::build::inode::choose_epoch;
@@ -938,11 +994,11 @@ mod tests {
             inodes
         };
         let mut before = make_tree();
-        let old = render_bootstrap(&mut before, 0, &[], &[0; 16]).unwrap();
+        let old = render_bootstrap(&mut before, 0, &[]).unwrap();
         let mut after = make_tree();
         let epoch = choose_epoch(&after);
         assert_eq!(epoch, 1_700_000_000);
-        let new = render_bootstrap(&mut after, epoch, &[], &[0; 16]).unwrap();
+        let new = render_bootstrap(&mut after, epoch, &[]).unwrap();
         let old_compact = before.iter().filter(|inode| !inode.is_extended).count();
         let new_compact = after.iter().filter(|inode| !inode.is_extended).count();
         assert_eq!((old_compact, new_compact), (1, 1023));
@@ -978,16 +1034,10 @@ mod tests {
                 };
                 let mut inodes = make_inodes();
                 let mut streamed_inodes = make_inodes();
-                let image = render_bootstrap(&mut inodes, epoch, &[], &[0; 16]).unwrap();
+                let image = render_bootstrap(&mut inodes, epoch, &[]).unwrap();
                 let mut streamed = Vec::new();
-                render_flattened_bootstrap_to(
-                    &mut streamed,
-                    &mut streamed_inodes,
-                    epoch,
-                    &[],
-                    &[0; 16],
-                )
-                .unwrap();
+                render_flattened_bootstrap_to(&mut streamed, &mut streamed_inodes, epoch, &[])
+                    .unwrap();
                 assert_eq!(image, streamed);
                 let mut file = tempfile::NamedTempFile::new().unwrap();
                 file.write_all(&image).unwrap();
@@ -1151,8 +1201,7 @@ mod tests {
                 );
             }
             let epoch = choose_epoch(&inodes);
-            let bootstrap =
-                render_flattened_bootstrap(&mut inodes, epoch, &[], &[0u8; 16]).unwrap();
+            let bootstrap = render_flattened_bootstrap(&mut inodes, epoch, &[]).unwrap();
             let path = dir.path().join("bootstrap");
             fs::write(&path, &bootstrap).unwrap();
             let reader = ErofsReader::open_metadata_only(&path).unwrap();
@@ -1183,7 +1232,7 @@ mod tests {
             build_tree(&source, &mut blob_writer, EROFS_BLOCK_SIZE, &HashSet::new()).unwrap();
         blob_writer.finish().unwrap();
         let epoch = choose_epoch(&inodes);
-        let bootstrap = render_flattened_bootstrap(&mut inodes, epoch, &[], &[0u8; 16]).unwrap();
+        let bootstrap = render_flattened_bootstrap(&mut inodes, epoch, &[]).unwrap();
         let path = dir.path().join("bootstrap");
         fs::write(&path, &bootstrap).unwrap();
         let reader = ErofsReader::open_metadata_only(&path).unwrap();
@@ -1248,7 +1297,7 @@ mod tests {
             );
         }
         let epoch = choose_epoch(&inodes);
-        let bootstrap = render_flattened_bootstrap(&mut inodes, epoch, &[], &[0u8; 16]).unwrap();
+        let bootstrap = render_flattened_bootstrap(&mut inodes, epoch, &[]).unwrap();
         let path = dir.path().join("bootstrap");
         fs::write(&path, &bootstrap).unwrap();
         let reader = ErofsReader::open_metadata_only(&path).unwrap();

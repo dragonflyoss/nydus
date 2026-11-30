@@ -814,7 +814,7 @@ mod tests {
             h.set_cksum();
             builder.append(&h, &b""[..]).unwrap();
             let mut inodes = build(&builder.into_inner().unwrap()).unwrap();
-            let rendered = render_bootstrap(&mut inodes, 0, &[], &[0; 16]);
+            let rendered = render_bootstrap(&mut inodes, 0, &[]);
             assert_eq!(rendered.is_ok(), ok, "len {len}");
         }
     }

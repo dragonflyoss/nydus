@@ -379,13 +379,12 @@ pub fn merge_sources_to_bootstrap_writer(
     release_freed_heap();
 
     let epoch = choose_epoch(&inodes);
-    let uuid = [0u8; 16];
     let blob_count = u16::try_from(device_slots.len())
         .map_err(|err| Error::Overflow(format!("device slot count exceeds u16: {err}")))?;
     let prefetch_blob_indexes = (1..=blob_count).collect::<Vec<_>>();
     set_root_prefetch_blobs_xattr(&mut inodes[0], &prefetch_blob_indexes)?;
 
-    render_flattened_bootstrap_to(writer, &mut inodes, epoch, &device_slots, &uuid)?;
+    render_flattened_bootstrap_to(writer, &mut inodes, epoch, &device_slots)?;
     Ok(())
 }
 
@@ -539,16 +538,9 @@ fn merge_z_sources_to_bootstrap_writer(
         None
     };
 
-    let uuid = [0u8; 16];
     fit_z_devices_past_bootstrap(&mut inodes, epoch, &mut device_slots)?;
-    let bootstrap = render_z_device_bootstrap(
-        &mut inodes,
-        epoch,
-        &uuid,
-        z_cfgs,
-        &device_slots,
-        packed_index,
-    )?;
+    let bootstrap =
+        render_z_device_bootstrap(&mut inodes, epoch, z_cfgs, &device_slots, packed_index)?;
     writer
         .write_all(&bootstrap)
         .context("failed to write merged bootstrap")?;
@@ -654,7 +646,6 @@ pub(crate) fn rewrite_bootstrap_with_ondemand_blob(
     set_root_prefetch_blobs_xattr(&mut inodes[0], &prefetch_indexes)?;
 
     let epoch = choose_epoch(&inodes);
-    let uuid = [0u8; 16];
     if let Some(cfgs) = z_cfgs {
         let packed_index = if let Some(nid) = reader.superblock().packed_nid() {
             let packed = reader.inode(nid)?;
@@ -680,16 +671,9 @@ pub(crate) fn rewrite_bootstrap_with_ondemand_blob(
             .ok_or_else(|| Error::Overflow("z device byte range overflow".to_string()))?;
         place_z_device_slots(&mut device_slots[blob_infos.len()..], end)?;
         fit_z_devices_past_bootstrap(&mut inodes, epoch, &mut device_slots)?;
-        return render_z_device_bootstrap(
-            &mut inodes,
-            epoch,
-            &uuid,
-            cfgs,
-            &device_slots,
-            packed_index,
-        );
+        return render_z_device_bootstrap(&mut inodes, epoch, cfgs, &device_slots, packed_index);
     }
-    render_flattened_bootstrap(&mut inodes, epoch, &device_slots, &uuid)
+    render_flattened_bootstrap(&mut inodes, epoch, &device_slots)
 }
 
 fn register_blobs(
@@ -1322,7 +1306,7 @@ mod tests {
             }
             let slots = [ErofsDeviceSlot::with_blob_id(0, &[0x11; 32]).unwrap()];
             let parent = directory.path().join("parent");
-            let parent_bytes = render_bootstrap(&mut inodes, 100, &slots, &[0; 16]).unwrap();
+            let parent_bytes = render_bootstrap(&mut inodes, 100, &slots).unwrap();
             fs::write(&parent, &parent_bytes).unwrap();
             let blob_writer = crate::build::plain_blob_writer(Vec::new(), EROFS_BLOCK_SIZE);
             let full_blob_id = FullBlob::new(&[])
@@ -1974,8 +1958,7 @@ mod tests {
         }
         assert_eq!(directories, 3);
 
-        let merged_bytes =
-            render_flattened_bootstrap(&mut merged, 0, &device_slots, &[0; 16]).unwrap();
+        let merged_bytes = render_flattened_bootstrap(&mut merged, 0, &device_slots).unwrap();
         let merged_path = dir.path().join("merged.bootstrap");
         fs::write(&merged_path, merged_bytes).unwrap();
         let reader = ErofsReader::open_metadata_only(&merged_path).unwrap();

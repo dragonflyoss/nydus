@@ -199,7 +199,7 @@ fn build_test_image_full(
     set_root_prefetch_blobs_xattr(&mut inodes[0], &[1]).unwrap();
     let embedded_device_slots = [ErofsDeviceSlot::with_blob_id(blocks, &data_blob_id).unwrap()];
     let embedded_bootstrap_bytes =
-        render_bootstrap(&mut inodes, 0, &embedded_device_slots, &[0u8; 16]).unwrap();
+        render_bootstrap(&mut inodes, 0, &embedded_device_slots).unwrap();
     assert_eq!(
         embedded_bootstrap_bytes.len() % EROFS_BLOCK_SIZE as usize,
         0
@@ -214,9 +214,9 @@ fn build_test_image_full(
 
     let device_slots = [ErofsDeviceSlot::with_blob_id(blocks, &full_blob_digest).unwrap()];
     let bootstrap_bytes = if flattened {
-        render_flattened_bootstrap(&mut inodes, 0, &device_slots, &[0u8; 16]).unwrap()
+        render_flattened_bootstrap(&mut inodes, 0, &device_slots).unwrap()
     } else {
-        render_bootstrap(&mut inodes, 0, &device_slots, &[0u8; 16]).unwrap()
+        render_bootstrap(&mut inodes, 0, &device_slots).unwrap()
     };
     let bootstrap = root.join("bootstrap");
     fs::write(&bootstrap, &bootstrap_bytes).unwrap();
@@ -634,7 +634,7 @@ fn flattened_bootstrap_records_mapped_device_slots() {
         ErofsDeviceSlot::with_blob_id(writer.total_block_count(), &second_blob_id).unwrap(),
     ];
     set_root_prefetch_blobs_xattr(&mut inodes[0], &[1, 2]).unwrap();
-    let flattened = render_flattened_bootstrap(&mut inodes, 0, &device_slots, &[0u8; 16]).unwrap();
+    let flattened = render_flattened_bootstrap(&mut inodes, 0, &device_slots).unwrap();
     assert_eq!(flattened.len() % EROFS_BLOCK_SIZE as usize, 0);
 
     let sb_offset = nydus_format::erofs::EROFS_SUPER_OFFSET as usize;

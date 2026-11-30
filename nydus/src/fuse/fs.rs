@@ -807,7 +807,7 @@ mod tests {
                 suffix: NYDUS_XATTR_SUFFIX_NO_XATTR.to_vec(),
                 value: b"1".to_vec(),
             }];
-            let bytes = render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap();
+            let bytes = render_bootstrap(&mut inodes, 0, &[]).unwrap();
             fs::write(&bootstrap, bytes).unwrap();
             let reader = ErofsReader::open_metadata_only(&bootstrap).unwrap();
             let filesystem = ErofsFs::new(Arc::new(reader)).unwrap();
@@ -832,11 +832,7 @@ mod tests {
         writer.finish().unwrap();
         resolve_chunk_addrs(&mut inodes, &writer).unwrap();
         let bootstrap = directory.path().join("bootstrap");
-        fs::write(
-            &bootstrap,
-            render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap(),
-        )
-        .unwrap();
+        fs::write(&bootstrap, render_bootstrap(&mut inodes, 0, &[]).unwrap()).unwrap();
         let filesystem = ErofsFs::new(Arc::new(
             ErofsReader::open_metadata_only(&bootstrap).unwrap(),
         ))
@@ -895,11 +891,7 @@ mod tests {
             inodes[index].data = InodeData::Device { rdev: 0x103 };
         }
         let bootstrap = directory.path().join("bootstrap");
-        fs::write(
-            &bootstrap,
-            render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap(),
-        )
-        .unwrap();
+        fs::write(&bootstrap, render_bootstrap(&mut inodes, 0, &[]).unwrap()).unwrap();
         let filesystem = ErofsFs::new(Arc::new(
             ErofsReader::open_metadata_only(&bootstrap).unwrap(),
         ))
@@ -997,7 +989,7 @@ mod tests {
             (0, b"file".to_vec())
         );
         assert_ne!(kernel.request(Opcode::Readlink, u64::MAX / 2, &[]).0, 0);
-        assert_ne!(kernel.request(Opcode::Getattr, u64::MAX / 2, &[0; 16]).0, 0);
+        assert_ne!(kernel.request(Opcode::Getattr, u64::MAX / 2).0, 0);
     }
 
     #[test]
@@ -1017,11 +1009,7 @@ mod tests {
         writer.finish().unwrap();
         resolve_chunk_addrs(&mut inodes, &writer).unwrap();
         let bootstrap = directory.path().join("bootstrap");
-        fs::write(
-            &bootstrap,
-            render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap(),
-        )
-        .unwrap();
+        fs::write(&bootstrap, render_bootstrap(&mut inodes, 0, &[]).unwrap()).unwrap();
         let filesystem = ErofsFs::new(Arc::new(
             ErofsReader::open_metadata_only(&bootstrap).unwrap(),
         ))
@@ -1074,11 +1062,7 @@ mod tests {
             writer.finish().unwrap();
             resolve_chunk_addrs(&mut inodes, &writer).unwrap();
             let bootstrap = directory.path().join("bootstrap");
-            fs::write(
-                &bootstrap,
-                render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap(),
-            )
-            .unwrap();
+            fs::write(&bootstrap, render_bootstrap(&mut inodes, 0, &[]).unwrap()).unwrap();
             let filesystem = ErofsFs::new(Arc::new(
                 ErofsReader::open_metadata_only(&bootstrap).unwrap(),
             ))

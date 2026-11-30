@@ -1451,9 +1451,9 @@ mod tests {
                     set_root_prefetch_blobs_xattr(&mut inodes[0], &[1]).unwrap();
                 }
                 let bytes = if flattened {
-                    render_flattened_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap()
+                    render_flattened_bootstrap(&mut inodes, 0, &[]).unwrap()
                 } else {
-                    render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap()
+                    render_bootstrap(&mut inodes, 0, &[]).unwrap()
                 };
                 fs::write(&path, bytes).unwrap();
                 let reader = ErofsReader::open_metadata_only(&path).unwrap();

@@ -252,7 +252,6 @@ pub struct IncrementalWriter {
     digester: Option<BlobMetadataDigester>,
     prune: bool,
     epoch: u64,
-    uuid: [u8; 16],
 }
 
 /// A resolved regular file in an [`IncrementalWriter`].
@@ -366,7 +365,6 @@ impl IncrementalWriter {
             digester: options.digester,
             prune: options.prune,
             epoch: 0,
-            uuid: [0; 16],
         })
     }
 
@@ -404,7 +402,6 @@ impl IncrementalWriter {
     ) -> Result<Self> {
         let sb = reader.superblock();
         let epoch = sb.epoch();
-        let uuid = sb.uuid;
         let parent_blob_infos = reader
             .blob_infos()
             .context("failed to read parent blob table")?;
@@ -452,7 +449,6 @@ impl IncrementalWriter {
             digester: options.digester,
             prune: options.prune,
             epoch,
-            uuid,
         })
     }
 
@@ -1031,7 +1027,6 @@ impl IncrementalWriter {
             &mut self.inodes,
             self.epoch,
             &self.device_slots,
-            &self.uuid,
             device_ids.as_deref(),
         )
     }
@@ -2134,7 +2129,6 @@ mod prune_tests {
             &mut writer.inodes,
             writer.epoch,
             &writer.device_slots,
-            &writer.uuid,
             Some(&ids),
         )
         .unwrap();

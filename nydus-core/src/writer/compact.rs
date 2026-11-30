@@ -225,7 +225,6 @@ impl IncrementalWriter {
                 &mut writer.inodes,
                 writer.epoch,
                 &writer.device_slots,
-                &writer.uuid,
                 device_ids.as_deref(),
             )?;
             fs::create_dir_all(&writer.output_dir)?;
@@ -535,13 +534,8 @@ impl IncrementalWriter {
             self.device_slots
                 .push(ErofsDeviceSlot::with_blob_id(u64::from(blocks), &digest)?);
             drop(sources);
-            let bootstrap = render_bootstrap_remapped(
-                &mut self.inodes,
-                self.epoch,
-                &self.device_slots,
-                &self.uuid,
-                None,
-            )?;
+            let bootstrap =
+                render_bootstrap_remapped(&mut self.inodes, self.epoch, &self.device_slots, None)?;
             self.save_bootstrap(&bootstrap)?;
             Ok(())
         })();

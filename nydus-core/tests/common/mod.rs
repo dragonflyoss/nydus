@@ -73,8 +73,7 @@ impl Image {
             .with_blob_metadata_file()
             .save_in(&blob_dir);
         let slots = [ErofsDeviceSlot::with_blob_id(blocks, &blob_id).unwrap()];
-        let bootstrap_bytes =
-            render_flattened_bootstrap(&mut inodes, 0, &slots, &[0u8; 16]).unwrap();
+        let bootstrap_bytes = render_flattened_bootstrap(&mut inodes, 0, &slots).unwrap();
         let bootstrap = dir.path().join("bootstrap");
         fs::write(&bootstrap, bootstrap_bytes).unwrap();
 
