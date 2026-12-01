@@ -124,37 +124,6 @@ func testZeroCopy(t *testing.T, m *mounted) {
 		assert.True(t, bytes.Equal(want, got))
 	})
 
-	if m.directIO(m.Path(rel)) {
-		t.Run("DirectIO", func(t *testing.T) {
-			t.Parallel()
-			want := m.wantBytes(t, rel)
-			fd := openDirect(t, m.Path(rel))
-			buf := alignedBuffer(t, len(want)+4096)
-
-			for _, off := range []int{0, 4096, 8192 * 2} {
-				n, err := unix.Pread(fd, buf[:8192], int64(off))
-				if !assert.NoError(t, err) {
-					t.FailNow()
-				}
-				if !assert.Equal(t, 8192, n) {
-					t.FailNow()
-				}
-
-				assert.True(t, bytes.Equal(want[off:off+8192], buf[:n]))
-			}
-
-			n, err := unix.Pread(fd, buf[:3*4096], int64(len(want)-4096))
-			if !assert.NoError(t, err) {
-				t.FailNow()
-			}
-			if !assert.Equal(t, 4096, n) {
-				t.FailNow()
-			}
-
-			assert.True(t, bytes.Equal(want[len(want)-4096:], buf[:n]))
-		})
-	}
-
 	t.Run("OpenFlags", func(t *testing.T) {
 		t.Parallel()
 		if !assert.ErrorIs(t, openErr(m.Path("files/tiny_2b"), unix.O_RDONLY|unix.O_DIRECTORY, 0), unix.ENOTDIR) {
@@ -221,16 +190,4 @@ func testZeroCopy(t *testing.T, m *mounted) {
 
 		assert.EqualValues(t, 2, stx.Size)
 	})
-}
-
-func alignedBuffer(t *testing.T, size int) []byte {
-	t.Helper()
-	buf, err := unix.Mmap(-1, 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
-	if !assert.NoError(t, err) {
-		t.FailNow()
-	}
-
-	t.Cleanup(func() { _ = unix.Munmap(buf) })
-
-	return buf
 }

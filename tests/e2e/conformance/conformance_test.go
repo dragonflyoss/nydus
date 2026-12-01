@@ -65,6 +65,7 @@ var semanticCases = []testCase{
 	{name: "WriteRejection", test: testWriteRejection},
 	{name: "Mmap", test: testMmap},
 	{name: "ZeroCopy", test: testZeroCopy},
+	{name: "DirectIO", test: testDirectIO},
 	{name: "Concurrency", test: testConcurrency},
 	{name: "Attributes", test: testAttributes},
 }
