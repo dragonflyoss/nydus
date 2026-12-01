@@ -70,8 +70,8 @@ func TestConfig_Load(t *testing.T) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				assert.Equal("debug", cfg.Log.Level)
-				assert.True(cfg.Auth.KubeSecret.Enable)
-				assert.Equal("app=cr-credential", cfg.Auth.KubeSecret.LabelSelector)
+				assert.True(cfg.Keychain.KubeSecret.Enable)
+				assert.Equal("app=cr-credential", cfg.Keychain.KubeSecret.LabelSelector)
 				assert.Equal(Duration(20*time.Second), cfg.Nydusd.MountTimeout)
 				assert.Equal("/run/nydus-other", cfg.Nydusd.Config.RuntimeDir)
 				assert.Equal(NydusdStorageConfig{Dir: "/data/nydus-cache", SkipVerifyChecksums: true, FetchSize: 4 << 20}, cfg.Nydusd.Config.Storage)
@@ -374,10 +374,10 @@ func TestConfig_Validate(t *testing.T) {
 		},
 		{
 			name:   "relative docker config path",
-			mutate: func(cfg *Config) { cfg.Auth.DockerConfig.Path = "config.json" },
+			mutate: func(cfg *Config) { cfg.Keychain.DockerConfig.Path = "config.json" },
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "auth.docker_config.path must be an absolute path")
+				assert.ErrorContains(err, "keychain.docker_config.path must be an absolute path")
 			},
 		},
 		{
@@ -438,10 +438,10 @@ func TestConfig_Validate(t *testing.T) {
 		},
 		{
 			name:   "invalid label selector",
-			mutate: func(cfg *Config) { cfg.Auth.KubeSecret.LabelSelector = "a in (" },
+			mutate: func(cfg *Config) { cfg.Keychain.KubeSecret.LabelSelector = "a in (" },
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "invalid auth.kube_secret.label_selector")
+				assert.ErrorContains(err, "invalid keychain.kube_secret.label_selector")
 			},
 		},
 		{

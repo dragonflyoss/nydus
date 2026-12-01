@@ -21,7 +21,7 @@ import (
 	"github.com/containerd/log"
 	"k8s.io/client-go/util/workqueue"
 
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/auth"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/registry"
@@ -44,7 +44,7 @@ func (f *fileSystem) Run(ctx context.Context) {
 	defer wg.Wait()
 
 	// Only the credentials of kube_secret change behind the snapshotter.
-	if cfg.Auth.KubeSecret.Enable {
+	if cfg.Keychain.KubeSecret.Enable {
 		wg.Go(func() { f.keychain.Run(ctx, p.enqueue) })
 	}
 
@@ -67,7 +67,7 @@ type pushRecord struct {
 // the ones that differ from what the daemon was last given.
 type pusher struct {
 	// keychain resolves credentials.
-	keychain auth.Keychain
+	keychain keychain.Keychain
 
 	// store lists the recorded daemons.
 	store store.Store
@@ -91,7 +91,7 @@ type pusher struct {
 
 // newPusher returns a pusher that sends the credentials keychain resolves to
 // the daemons recorded in s. A daemon start takes at most startTimeout.
-func newPusher(keychain auth.Keychain, s store.Store, newClient func(socket string) nydusd.Client, startTimeout time.Duration) *pusher {
+func newPusher(keychain keychain.Keychain, s store.Store, newClient func(socket string) nydusd.Client, startTimeout time.Duration) *pusher {
 	return &pusher{
 		keychain:     keychain,
 		store:        s,

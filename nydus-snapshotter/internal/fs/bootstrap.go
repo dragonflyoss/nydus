@@ -20,7 +20,7 @@ import (
 	"github.com/containerd/errdefs"
 	"github.com/opencontainers/go-digest"
 
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/cache"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/gc"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/registry"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store"
 )
@@ -66,7 +66,7 @@ func (b *BootstrapLayer) Blobs() ([]string, error) {
 	// containerd's content store validates a digest before building a path.
 	var blobs []string
 	for _, entry := range entries {
-		blob, ok := strings.CutSuffix(entry.Name(), cache.BlobMetaSuffix)
+		blob, ok := strings.CutSuffix(entry.Name(), gc.BlobMetaSuffix)
 		if !ok || !entry.Type().IsRegular() || digest.NewDigestFromEncoded(digest.SHA256, blob).Validate() != nil {
 			continue
 		}
@@ -131,7 +131,7 @@ func (b *BootstrapLayer) bootstrapPath() (string, error) {
 // daemon need not fetch them. An existing meta is kept.
 func (b *BootstrapLayer) seedCache(cacheDir string, blobs []string) error {
 	for _, blob := range blobs {
-		name := blob + cache.BlobMetaSuffix
+		name := blob + gc.BlobMetaSuffix
 		if err := b.linkFile(name, filepath.Join(cacheDir, name)); err != nil {
 			return err
 		}
@@ -192,7 +192,7 @@ func (b *BootstrapLayer) copyFile(src, dst string) error {
 
 	// A temporary file is named as nydus names a blob meta it downloads, so
 	// cache GC sweeps one a crash left in the cache.
-	tmp, err := os.CreateTemp(filepath.Dir(dst), cache.TempMetaPrefix+"*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(dst), gc.TempMetaPrefix+"*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temporary file for %s: %w", dst, err)
 	}

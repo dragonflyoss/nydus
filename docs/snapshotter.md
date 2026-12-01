@@ -49,9 +49,9 @@ implementation today:
    │    systemd    units and slices over D-Bus
    │    nydusd     nydus daemon API client
    │    store      bbolt: daemons, blobs
-   │    auth       kube_secret informer + docker config keyring
+   │    keychain   kube_secret informer + docker config keyring
    │    registry   image reference, certs.d hosts.toml
-   │    cache      blob cache GC
+   │    gc         blob cache GC
    │    metrics    /metrics
    └─ system-nydusd.slice/nydusd-<chainID>.service
         nydus fuse --bootstrap … --mountpoint …   (StartTransientUnit)
@@ -654,7 +654,7 @@ registry:
   # containerd certs.d directory of <host>/hosts.toml and docker-style certificates.
   config_path: /etc/nydus-snapshotter/certs.d
 
-auth:
+keychain:
   docker_config:
     # Docker config.json with registry credentials, empty for kubelet's search order.
     path: ''
@@ -914,7 +914,7 @@ Side effects (D-Bus, mount waits) never run inside a bbolt write transaction.
     `/etc/systemd/system`, `/etc/nydus-snapshotter`); only `nydus` goes from
     `/usr/local/bin` to its version directory. What the snapshotter finds by
     its config, the installer puts where the config says: `nydus` behind
-    `nydusd.binary`, the kubeconfig at `auth.kube_secret.kubeconfig`, and it
+    `nydusd.binary`, the kubeconfig at `keychain.kube_secret.kubeconfig`, and it
     checks the snapshotter at `grpc.addr`, and certs.d goes to
     `registry.config_path`.
     Its own settings are the `installer` section of that file. A file that
@@ -1166,9 +1166,9 @@ nydus-snapshotter/                  module github.com/dragonflyoss/nydus/nydus-s
 │   ├── systemd/                    Systemd (systemd.go), units and slices (unit.go) over systemd's D-Bus API (dbus.go)
 │   ├── nydusd/                     nydus daemon API client
 │   ├── store/                      bbolt daemons and blobs
-│   ├── auth/                       Keychain (keychain.go), keyring, kube_secret and docker config providers
+│   ├── keychain/                   Keychain (keychain.go), keyring, kube_secret and docker config providers
 │   ├── registry/                   image reference, hosts.toml
-│   ├── cache/                      blob cache GC
+│   ├── gc/                         blob cache GC
 │   ├── installer/                  host install: installer.go, file.go, kubeconfig.go, version.go, label.go
 │   ├── uninstaller/                the post-delete hook: removes the node label from every node
 │   ├── server/                     wiring, gRPC serving, workers

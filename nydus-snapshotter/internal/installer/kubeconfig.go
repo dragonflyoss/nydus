@@ -22,7 +22,7 @@ import (
 // and writes a kubeconfig reading them, for the snapshotter's secret
 // informer. client-go re-reads a rotated token file.
 func (i *Installer) syncKubeconfig(ctx context.Context) error {
-	hostDir := filepath.Dir(i.cfg.Auth.KubeSecret.Kubeconfig)
+	hostDir := filepath.Dir(i.cfg.Keychain.KubeSecret.Kubeconfig)
 	tokenPath, caPath := filepath.Join(hostDir, "token"), filepath.Join(hostDir, "ca.crt")
 	kubeconfig, err := i.kubeconfig(tokenPath, caPath)
 	if err != nil {
@@ -53,7 +53,7 @@ func (i *Installer) syncKubeconfig(ctx context.Context) error {
 	return i.installFiles(ctx, []file{
 		{hostPath: tokenPath, perm: 0o600, data: token},
 		{hostPath: caPath, perm: 0o644, data: ca},
-		{hostPath: i.cfg.Auth.KubeSecret.Kubeconfig, perm: 0o600, data: kubeconfig},
+		{hostPath: i.cfg.Keychain.KubeSecret.Kubeconfig, perm: 0o600, data: kubeconfig},
 	})
 }
 

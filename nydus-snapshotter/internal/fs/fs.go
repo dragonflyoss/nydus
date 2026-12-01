@@ -27,8 +27,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/client-go/util/workqueue"
 
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/auth"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kmutex"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd"
@@ -122,7 +122,7 @@ type fileSystem struct {
 	store store.Store
 
 	// keychain resolves registry credentials.
-	keychain auth.Keychain
+	keychain keychain.Keychain
 
 	// hosts resolves registry endpoints from certs.d.
 	hosts *registry.Hosts
@@ -164,7 +164,7 @@ type fileSystem struct {
 // New returns the Nydus v3 file system. It starts the daemon slice with its
 // limits, applies the daemon limits to the daemons already running and
 // recovers the preheats a previous run left.
-func New(ctx context.Context, cfg *config.Config, systemd systemd.Systemd, s store.Store, keychain auth.Keychain, startLock sync.Locker) (FileSystem, error) {
+func New(ctx context.Context, cfg *config.Config, systemd systemd.Systemd, s store.Store, keychain keychain.Keychain, startLock sync.Locker) (FileSystem, error) {
 	driver, err := newDriver(cfg.Nydusd.Driver)
 	if err != nil {
 		return nil, err

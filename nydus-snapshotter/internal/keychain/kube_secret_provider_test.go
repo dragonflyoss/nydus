@@ -4,13 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-package auth
+package keychain
 
 import (
 	"context"
 	"fmt"
-	"maps"
-	"slices"
 	"testing"
 	"time"
 
@@ -44,7 +42,9 @@ func mockSecret(namespace, name, resourceVersion, registry, username string) *co
 
 func mockUpdatedSecret(namespace, name, resourceVersion, registry, username string) *corev1.Secret {
 	s := mockSecret(namespace, name, resourceVersion, registry, username)
-	s.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "kubectl", Time: &mockUpdatedAt}}
+	s.ManagedFields = []metav1.ManagedFieldsEntry{
+		{Manager: "kubectl", Time: &mockUpdatedAt, FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:data":{}}`)}},
+	}
 	return s
 }
 
@@ -57,8 +57,8 @@ func TestKubeSecretProvider_lookup(t *testing.T) {
 		{
 			name: "ties in namespace/name order",
 			events: func(k *kubeSecretProvider) {
-				k.add(mockSecret("b", "x", "1", "registry.example.com", "b"))
-				k.add(mockSecret("a", "y", "1", "registry.example.com", "a"))
+				k.onAdd(mockSecret("b", "x", "1", "registry.example.com", "b"))
+				k.onAdd(mockSecret("a", "y", "1", "registry.example.com", "a"))
 			},
 			expect: func(t *testing.T, k *kubeSecretProvider, changed int) {
 				assert := assert.New(t)
@@ -72,8 +72,8 @@ func TestKubeSecretProvider_lookup(t *testing.T) {
 		{
 			name: "secret updated last wins",
 			events: func(k *kubeSecretProvider) {
-				k.add(mockSecret("a", "y", "1", "registry.example.com", "a"))
-				k.add(mockUpdatedSecret("b", "x", "1", "registry.example.com", "b"))
+				k.onAdd(mockSecret("a", "y", "1", "registry.example.com", "a"))
+				k.onAdd(mockUpdatedSecret("b", "x", "1", "registry.example.com", "b"))
 			},
 			expect: func(t *testing.T, k *kubeSecretProvider, changed int) {
 				assert := assert.New(t)
@@ -83,9 +83,9 @@ func TestKubeSecretProvider_lookup(t *testing.T) {
 		{
 			name: "updated secret wins",
 			events: func(k *kubeSecretProvider) {
-				k.add(mockSecret("a", "y", "1", "registry.example.com", "a"))
-				k.add(mockSecret("b", "x", "1", "registry.example.com", "b"))
-				k.update(mockSecret("b", "x", "1", "registry.example.com", "b"), mockUpdatedSecret("b", "x", "2", "registry.example.com", "b2"))
+				k.onAdd(mockSecret("a", "y", "1", "registry.example.com", "a"))
+				k.onAdd(mockSecret("b", "x", "1", "registry.example.com", "b"))
+				k.onUpdate(mockSecret("b", "x", "1", "registry.example.com", "b"), mockUpdatedSecret("b", "x", "2", "registry.example.com", "b2"))
 			},
 			expect: func(t *testing.T, k *kubeSecretProvider, changed int) {
 				assert := assert.New(t)
@@ -96,8 +96,8 @@ func TestKubeSecretProvider_lookup(t *testing.T) {
 		{
 			name: "skip update of the same resource version",
 			events: func(k *kubeSecretProvider) {
-				k.add(mockSecret("a", "y", "1", "registry.example.com", "a"))
-				k.update(mockSecret("a", "y", "1", "registry.example.com", "a"), mockSecret("a", "y", "1", "registry.example.com", "a"))
+				k.onAdd(mockSecret("a", "y", "1", "registry.example.com", "a"))
+				k.onUpdate(mockSecret("a", "y", "1", "registry.example.com", "a"), mockSecret("a", "y", "1", "registry.example.com", "a"))
 			},
 			expect: func(t *testing.T, k *kubeSecretProvider, changed int) {
 				assert := assert.New(t)
@@ -107,8 +107,8 @@ func TestKubeSecretProvider_lookup(t *testing.T) {
 		{
 			name: "forget deleted secret",
 			events: func(k *kubeSecretProvider) {
-				k.add(mockSecret("a", "y", "1", "registry.example.com", "a"))
-				k.delete(mockSecret("a", "y", "1", "registry.example.com", "a"))
+				k.onAdd(mockSecret("a", "y", "1", "registry.example.com", "a"))
+				k.onDelete(mockSecret("a", "y", "1", "registry.example.com", "a"))
 			},
 			expect: func(t *testing.T, k *kubeSecretProvider, changed int) {
 				assert := assert.New(t)
@@ -119,8 +119,8 @@ func TestKubeSecretProvider_lookup(t *testing.T) {
 		{
 			name: "forget secret deleted while unwatched",
 			events: func(k *kubeSecretProvider) {
-				k.add(mockSecret("a", "y", "1", "registry.example.com", "a"))
-				k.delete(cache.DeletedFinalStateUnknown{Key: "a/y", Obj: mockSecret("a", "y", "1", "registry.example.com", "a")})
+				k.onAdd(mockSecret("a", "y", "1", "registry.example.com", "a"))
+				k.onDelete(cache.DeletedFinalStateUnknown{Key: "a/y", Obj: mockSecret("a", "y", "1", "registry.example.com", "a")})
 			},
 			expect: func(t *testing.T, k *kubeSecretProvider, changed int) {
 				assert := assert.New(t)
@@ -132,8 +132,8 @@ func TestKubeSecretProvider_lookup(t *testing.T) {
 			events: func(k *kubeSecretProvider) {
 				malformed := mockSecret("a", "y", "1", "registry.example.com", "a")
 				malformed.Data[corev1.DockerConfigJsonKey] = []byte(`{"auths":`)
-				k.add(malformed)
-				k.add(mockSecret("b", "x", "1", "registry.example.com", "b"))
+				k.onAdd(malformed)
+				k.onAdd(mockSecret("b", "x", "1", "registry.example.com", "b"))
 			},
 			expect: func(t *testing.T, k *kubeSecretProvider, changed int) {
 				assert := assert.New(t)
@@ -145,10 +145,10 @@ func TestKubeSecretProvider_lookup(t *testing.T) {
 		{
 			name: "forget secret updated to malformed",
 			events: func(k *kubeSecretProvider) {
-				k.add(mockSecret("a", "y", "1", "registry.example.com", "a"))
+				k.onAdd(mockSecret("a", "y", "1", "registry.example.com", "a"))
 				malformed := mockSecret("a", "y", "2", "registry.example.com", "a")
 				malformed.Data[corev1.DockerConfigJsonKey] = []byte(`{"auths":`)
-				k.update(mockSecret("a", "y", "1", "registry.example.com", "a"), malformed)
+				k.onUpdate(mockSecret("a", "y", "1", "registry.example.com", "a"), malformed)
 			},
 			expect: func(t *testing.T, k *kubeSecretProvider, changed int) {
 				assert := assert.New(t)
@@ -158,10 +158,10 @@ func TestKubeSecretProvider_lookup(t *testing.T) {
 		{
 			name: "skip an object that is no secret",
 			events: func(k *kubeSecretProvider) {
-				k.add("no secret")
-				k.update("no secret", mockSecret("a", "y", "2", "registry.example.com", "a"))
-				k.update(mockSecret("a", "y", "1", "registry.example.com", "a"), "no secret")
-				k.delete("no secret")
+				k.onAdd("no secret")
+				k.onUpdate("no secret", mockSecret("a", "y", "2", "registry.example.com", "a"))
+				k.onUpdate(mockSecret("a", "y", "1", "registry.example.com", "a"), "no secret")
+				k.onDelete("no secret")
 			},
 			expect: func(t *testing.T, k *kubeSecretProvider, changed int) {
 				assert := assert.New(t)
@@ -174,7 +174,7 @@ func TestKubeSecretProvider_lookup(t *testing.T) {
 			events: func(k *kubeSecretProvider) {
 				opaque := mockSecret("a", "y", "1", "registry.example.com", "a")
 				opaque.Type = corev1.SecretTypeOpaque
-				k.add(opaque)
+				k.onAdd(opaque)
 			},
 			expect: func(t *testing.T, k *kubeSecretProvider, changed int) {
 				assert := assert.New(t)
@@ -184,9 +184,9 @@ func TestKubeSecretProvider_lookup(t *testing.T) {
 		{
 			name: "secrets of other registries do not multiply",
 			events: func(k *kubeSecretProvider) {
-				k.add(mockSecret("a", "x", "1", "one.example.com", "a"))
-				k.add(mockSecret("a", "y", "1", "two.example.com", "b"))
-				k.add(mockSecret("a", "z", "1", "registry.example.com", "c"))
+				k.onAdd(mockSecret("a", "x", "1", "one.example.com", "a"))
+				k.onAdd(mockSecret("a", "y", "1", "two.example.com", "b"))
+				k.onAdd(mockSecret("a", "z", "1", "registry.example.com", "c"))
 			},
 			expect: func(t *testing.T, k *kubeSecretProvider, changed int) {
 				assert := assert.New(t)
@@ -201,9 +201,9 @@ func TestKubeSecretProvider_lookup(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var changed int
 			k := &kubeSecretProvider{
-				secrets:  make(map[string]*secret),
-				synced:   func() bool { return true },
-				onChange: func() { changed++ },
+				secrets:            make(map[string]*secret),
+				synced:             func() bool { return true },
+				onCredentialChange: func() { changed++ },
 			}
 
 			tc.events(k)
@@ -242,165 +242,116 @@ func TestKubeSecretProvider_setSecret(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var changed int
 			k := &kubeSecretProvider{
-				secrets:  make(map[string]*secret),
-				synced:   func() bool { return tc.synced },
-				onChange: func() { changed++ },
+				secrets:            make(map[string]*secret),
+				synced:             func() bool { return tc.synced },
+				onCredentialChange: func() { changed++ },
 			}
 
-			k.setSecret("a/y", &secret{name: "a/y", auths: map[string]authConfig{"registry.example.com": mockAuthConfig}})
+			k.setSecret("a/y", &secret{key: "a/y", auths: map[string]authConfig{"registry.example.com": mockAuthConfig}})
 			tc.expect(t, k, changed)
 		})
 	}
 }
 
-func TestKubeSecretProvider_transform(t *testing.T) {
+func TestKubeSecretProvider_updatedAt(t *testing.T) {
+	createdAt := metav1.NewTime(time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC))
+	laterAt := metav1.NewTime(time.Date(2026, 11, 4, 12, 0, 0, 0, time.UTC))
+
 	tests := []struct {
 		name   string
-		passes int
 		secret func() *corev1.Secret
-		expect func(t *testing.T, s *corev1.Secret)
+		expect func(t *testing.T, updatedAt time.Time)
 	}{
 		{
-			name:   "keep the times of data owners only",
-			passes: 1,
+			name: "ignore non-data managers",
 			secret: func() *corev1.Secret {
 				s := mockSecret("a", "y", "1", "registry.example.com", "a")
-				s.Data["extra"] = []byte("unread")
-				s.Annotations = map[string]string{"kubectl.kubernetes.io/last-applied-configuration": "{}"}
+				s.CreationTimestamp = createdAt
 				s.ManagedFields = []metav1.ManagedFieldsEntry{
 					{Manager: "creator", Time: &mockUpdatedAt, FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:data":{".":{}},"f:type":{}}`)}},
-					{Manager: "labeler", Time: &mockUpdatedAt, FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:labels":{}}}`)}},
-					{Manager: "writer", Time: &mockUpdatedAt, FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:stringData":{}}`)}},
+					{Manager: "labeler", Time: &laterAt, FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:labels":{"f:data":{}}}}`)}},
 				}
 				return s
 			},
-			expect: func(t *testing.T, s *corev1.Secret) {
+			expect: func(t *testing.T, updatedAt time.Time) {
 				assert := assert.New(t)
-				assert.Empty(s.Annotations)
-				assert.Equal([]string{corev1.DockerConfigJsonKey}, slices.Collect(maps.Keys(s.Data)))
-				assert.Len(s.ManagedFields, 2)
-				for _, f := range s.ManagedFields {
-					assert.NotEqual("labeler", f.Manager)
-					assert.Same(dataOwnerFields, f.FieldsV1)
-					assert.Equal(&mockUpdatedAt, f.Time)
-				}
+				assert.Equal(mockUpdatedAt.Time, updatedAt)
 			},
 		},
 		{
-			name:   "a manager of a label named data owns no data",
-			passes: 1,
+			name: "fall back to creation timestamp",
 			secret: func() *corev1.Secret {
 				s := mockSecret("a", "y", "1", "registry.example.com", "a")
+				s.CreationTimestamp = createdAt
 				s.ManagedFields = []metav1.ManagedFieldsEntry{
-					{Manager: "creator", Time: &mockUpdatedAt, FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:data":{".":{}},"f:type":{}}`)}},
-					{Manager: "labeler", Time: &mockUpdatedAt, FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:labels":{"f:data":{}},"f:annotations":{"f:stringData":{}}}}`)}},
-					{Manager: "broken", Time: &mockUpdatedAt, FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:data"`)}},
+					{Manager: "labeler", Time: &laterAt, FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:labels":{}}}`)}},
 				}
 				return s
 			},
-			expect: func(t *testing.T, s *corev1.Secret) {
+			expect: func(t *testing.T, updatedAt time.Time) {
 				assert := assert.New(t)
-				assert.Len(s.ManagedFields, 1)
-				assert.Equal("creator", s.ManagedFields[0].Manager)
-			},
-		},
-		{
-			name:   "a second pass keeps the data owners",
-			passes: 2,
-			secret: func() *corev1.Secret {
-				s := mockSecret("a", "y", "1", "registry.example.com", "a")
-				s.ManagedFields = []metav1.ManagedFieldsEntry{
-					{Manager: "creator", Time: &mockUpdatedAt, FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:data":{".":{}},"f:type":{}}`)}},
-					{Manager: "labeler", Time: &mockUpdatedAt, FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:labels":{}}}`)}},
-				}
-				return s
-			},
-			expect: func(t *testing.T, s *corev1.Secret) {
-				assert := assert.New(t)
-				assert.Len(s.ManagedFields, 1)
-				assert.Equal(mockUpdatedAt.Time, (&kubeSecretProvider{}).updatedAt(s))
-			},
-		},
-		{
-			name:   "drop the data of a secret without a docker config",
-			passes: 1,
-			secret: func() *corev1.Secret {
-				s := mockSecret("a", "y", "1", "registry.example.com", "a")
-				s.Data = map[string][]byte{"extra": []byte("unread")}
-				return s
-			},
-			expect: func(t *testing.T, s *corev1.Secret) {
-				assert := assert.New(t)
-				assert.Empty(s.Data)
+				assert.Equal(createdAt.Time, updatedAt)
 			},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var obj any = tc.secret()
-			for range tc.passes {
-				var err error
-				obj, err = (&kubeSecretProvider{}).transform(obj)
-				assert.NoError(t, err)
-			}
-
-			tc.expect(t, obj.(*corev1.Secret))
+			tc.expect(t, (&kubeSecretProvider{}).updatedAt(tc.secret()))
 		})
 	}
 }
 
-func TestKubeSecretProvider_ownsData(t *testing.T) {
+func TestKubeSecretProvider_hasDataFields(t *testing.T) {
 	tests := []struct {
 		name   string
-		entry  metav1.ManagedFieldsEntry
-		expect func(t *testing.T, owns bool)
+		fields *metav1.FieldsV1
+		expect func(t *testing.T, has bool)
 	}{
 		{
-			name:  "owner of data",
-			entry: metav1.ManagedFieldsEntry{FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:data":{}}`)}},
-			expect: func(t *testing.T, owns bool) {
+			name:   "owner of data",
+			fields: &metav1.FieldsV1{Raw: []byte(`{"f:data":{}}`)},
+			expect: func(t *testing.T, has bool) {
 				assert := assert.New(t)
-				assert.True(owns)
+				assert.True(has)
 			},
 		},
 		{
-			name:  "owner of string data",
-			entry: metav1.ManagedFieldsEntry{FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:stringData":{}}`)}},
-			expect: func(t *testing.T, owns bool) {
+			name:   "owner of string data",
+			fields: &metav1.FieldsV1{Raw: []byte(`{"f:stringData":{}}`)},
+			expect: func(t *testing.T, has bool) {
 				assert := assert.New(t)
-				assert.True(owns)
+				assert.True(has)
 			},
 		},
 		{
-			name:  "owner of a label named data",
-			entry: metav1.ManagedFieldsEntry{FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:labels":{"f:data":{}}}}`)}},
-			expect: func(t *testing.T, owns bool) {
+			name:   "owner of a label named data",
+			fields: &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:labels":{"f:data":{}}}}`)},
+			expect: func(t *testing.T, has bool) {
 				assert := assert.New(t)
-				assert.False(owns)
+				assert.False(has)
 			},
 		},
 		{
-			name:  "entry without a field set",
-			entry: metav1.ManagedFieldsEntry{},
-			expect: func(t *testing.T, owns bool) {
+			name: "nil field set",
+			expect: func(t *testing.T, has bool) {
 				assert := assert.New(t)
-				assert.False(owns)
+				assert.False(has)
 			},
 		},
 		{
-			name:  "field set that does not decode",
-			entry: metav1.ManagedFieldsEntry{FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:data":`)}},
-			expect: func(t *testing.T, owns bool) {
+			name:   "field set that does not decode",
+			fields: &metav1.FieldsV1{Raw: []byte(`{"f:data":`)},
+			expect: func(t *testing.T, has bool) {
 				assert := assert.New(t)
-				assert.False(owns)
+				assert.False(has)
 			},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			tc.expect(t, (&kubeSecretProvider{}).ownsData(tc.entry))
+			tc.expect(t, (&kubeSecretProvider{}).hasDataFields(tc.fields))
 		})
 	}
 }
@@ -429,14 +380,6 @@ func TestNewKubeSecretProvider(t *testing.T) {
 				creds := k.lookup(mockRegistryTarget)
 				assert.Len(creds, 1)
 				assert.Equal("a", creds[0].Username)
-
-				cached := k.informer.GetStore().List()
-				assert.Len(cached, 1)
-				assert.Empty(cached[0].(*corev1.Secret).Annotations)
-				managedFields := cached[0].(*corev1.Secret).ManagedFields
-				assert.NotEmpty(managedFields)
-				assert.Same(dataOwnerFields, managedFields[0].FieldsV1)
-				assert.NotNil(managedFields[0].Time)
 			},
 		},
 		{

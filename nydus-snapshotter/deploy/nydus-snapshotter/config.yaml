@@ -25,7 +25,7 @@ registry:
   # containerd certs.d directory of <host>/hosts.toml and docker-style certificates.
   config_path: /etc/nydus-snapshotter/certs.d
 
-auth:
+keychain:
   docker_config:
     # Docker config.json with registry credentials, empty for kubelet's search order.
     path: ''

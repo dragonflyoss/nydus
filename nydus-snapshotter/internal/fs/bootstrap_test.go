@@ -18,7 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/unix"
 
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/cache"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/gc"
 )
 
 var (
@@ -46,7 +46,7 @@ func TestBootstrapLayer_Blobs(t *testing.T) {
 		},
 		{
 			name:  "list blob metas",
-			files: []string{bootstrapFile, mockBlobID + cache.BlobMetaSuffix, mockOtherBlobID + cache.BlobMetaSuffix},
+			files: []string{bootstrapFile, mockBlobID + gc.BlobMetaSuffix, mockOtherBlobID + gc.BlobMetaSuffix},
 			expect: func(t *testing.T, blobs []string, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
@@ -55,7 +55,7 @@ func TestBootstrapLayer_Blobs(t *testing.T) {
 		},
 		{
 			name:  "skip names that are no blob id",
-			files: []string{"aaaa" + cache.BlobMetaSuffix, "..%2f" + mockBlobID + cache.BlobMetaSuffix, strings.ToUpper(mockBlobID) + cache.BlobMetaSuffix},
+			files: []string{"aaaa" + gc.BlobMetaSuffix, "..%2f" + mockBlobID + gc.BlobMetaSuffix, strings.ToUpper(mockBlobID) + gc.BlobMetaSuffix},
 			expect: func(t *testing.T, blobs []string, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
@@ -84,7 +84,7 @@ func TestBootstrapLayer_Blobs(t *testing.T) {
 		{
 			name: "skip a directory named as a blob meta",
 			prepare: func(t *testing.T, fsDir string) {
-				assert.NoError(t, os.MkdirAll(filepath.Join(fsDir, "image", mockBlobID+cache.BlobMetaSuffix), 0o755))
+				assert.NoError(t, os.MkdirAll(filepath.Join(fsDir, "image", mockBlobID+gc.BlobMetaSuffix), 0o755))
 			},
 			expect: func(t *testing.T, blobs []string, err error) {
 				assert := assert.New(t)
@@ -97,7 +97,7 @@ func TestBootstrapLayer_Blobs(t *testing.T) {
 			prepare: func(t *testing.T, fsDir string) {
 				assert.NoError(t, os.Mkdir(filepath.Join(fsDir, "image"), 0o755))
 				for i := range maxBlobs + 1 {
-					f, err := os.Create(filepath.Join(fsDir, "image", fmt.Sprintf("%064x", i)+cache.BlobMetaSuffix))
+					f, err := os.Create(filepath.Join(fsDir, "image", fmt.Sprintf("%064x", i)+gc.BlobMetaSuffix))
 					if !assert.NoError(t, err) {
 						return
 					}

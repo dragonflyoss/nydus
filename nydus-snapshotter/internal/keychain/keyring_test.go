@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-package auth
+package keychain
 
 import (
 	"encoding/base64"
@@ -141,7 +141,7 @@ func TestKeyring_lookup(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			k := &keyring{}
+			k := newKeyring()
 			k.add("test", tc.auths)
 			tc.expect(t, k.lookup(tc.target))
 		})

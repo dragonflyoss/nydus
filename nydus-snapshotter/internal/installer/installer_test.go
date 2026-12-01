@@ -38,7 +38,7 @@ var (
 	mockToken            = "token"
 	mockHostTokenPath    = "/run/nydus-snapshotter/kubernetes/token"
 	mockCA               = "ca"
-	mockKubeSecretConfig = "auth:\n  kube_secret:\n    enable: true\n"
+	mockKubeSecretConfig = "keychain:\n  kube_secret:\n    enable: true\n"
 	mockInvalidConfig    = "log:\n  level: loud\n"
 	mockUnitPath         = filepath.Join(unitDir, nydusSnapshotterServiceUnit)
 	mockResetPaths       = []string{hostRootMount, nydusBinary, nydusSnapshotterBinary, mockUnitPath, filepath.Dir(config.DefaultPath)}
@@ -385,7 +385,7 @@ func TestInstaller_Run(t *testing.T) {
 			cfg.Installer.ServiceAccountPath = t.TempDir()
 			cfg.Installer.SyncInterval = config.Duration(10 * time.Millisecond)
 			cfg.Installer.Registries.Enable = true
-			cfg.Auth.KubeSecret.Enable = tc.kubeSecret
+			cfg.Keychain.KubeSecret.Enable = tc.kubeSecret
 			assert.NoError(t, os.CopyFS(cfg.Installer.ServiceAccountPath, mockServiceAccount))
 
 			ctx, cancel := context.WithCancel(t.Context())

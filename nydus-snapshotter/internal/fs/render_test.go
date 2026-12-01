@@ -18,8 +18,8 @@ import (
 	gomock "go.uber.org/mock/gomock"
 	"gopkg.in/yaml.v3"
 
-	authmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/auth/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
+	keychainmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kmutex"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd"
 	nydusdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd/mocks"
@@ -195,7 +195,7 @@ func TestFileSystem_renderDaemonConfig(t *testing.T) {
 		name          string
 		cas           []string
 		prefetchScope string
-		mock          func(m *authmocks.MockKeychainMockRecorder)
+		mock          func(m *keychainmocks.MockKeychainMockRecorder)
 		prepare       func(t *testing.T, cfg *config.Config, hostDir string, d *Daemon)
 		expect        func(t *testing.T, d *Daemon, rendered map[string]any, err error)
 	}{
@@ -227,7 +227,7 @@ func TestFileSystem_renderDaemonConfig(t *testing.T) {
 		},
 		{
 			name: "registry host config that is invalid",
-			mock: func(m *authmocks.MockKeychainMockRecorder) {},
+			mock: func(m *keychainmocks.MockKeychainMockRecorder) {},
 			prepare: func(t *testing.T, cfg *config.Config, hostDir string, d *Daemon) {
 				assert.NoError(t, os.WriteFile(filepath.Join(hostDir, "hosts.toml"), []byte("server = ["), 0o644))
 			},
@@ -239,7 +239,7 @@ func TestFileSystem_renderDaemonConfig(t *testing.T) {
 		},
 		{
 			name: "credential that cannot be resolved",
-			mock: func(m *authmocks.MockKeychainMockRecorder) {
+			mock: func(m *keychainmocks.MockKeychainMockRecorder) {
 				m.Resolve(gomock.Any(), gomock.Any()).Return("", errors.New("foo")).Times(1)
 			},
 			expect: func(t *testing.T, d *Daemon, rendered map[string]any, err error) {
@@ -288,7 +288,7 @@ func TestFileSystem_renderDaemonConfig(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctl := gomock.NewController(t)
 			defer ctl.Finish()
-			keychain := authmocks.NewMockKeychain(ctl)
+			keychain := keychainmocks.NewMockKeychain(ctl)
 			if tc.mock == nil {
 				keychain.EXPECT().Resolve(gomock.Any(), gomock.Any()).Return(mockCredential, nil).Times(1)
 			} else {

@@ -67,7 +67,7 @@ func TestInstaller_syncKubeconfig(t *testing.T) {
 			name: "write kubeconfig where the config says",
 			host: "10.96.0.1",
 			prepare: func(t *testing.T, cfg *config.Config) {
-				cfg.Auth.KubeSecret.Kubeconfig = "/var/lib/kubernetes/nydus/kubeconfig"
+				cfg.Keychain.KubeSecret.Kubeconfig = "/var/lib/kubernetes/nydus/kubeconfig"
 			},
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)

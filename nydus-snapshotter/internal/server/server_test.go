@@ -26,8 +26,8 @@ import (
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 
-	authmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/auth/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
+	keychainmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store"
 )
 
@@ -322,12 +322,12 @@ func TestServer_newGRPCListener(t *testing.T) {
 func TestServer_waitForCredentialSync(t *testing.T) {
 	tests := []struct {
 		name   string
-		mock   func(m *authmocks.MockKeychainMockRecorder, cancel context.CancelFunc)
+		mock   func(m *keychainmocks.MockKeychainMockRecorder, cancel context.CancelFunc)
 		expect func(t *testing.T, synced bool)
 	}{
 		{
 			name: "credentials that sync",
-			mock: func(m *authmocks.MockKeychainMockRecorder, cancel context.CancelFunc) {
+			mock: func(m *keychainmocks.MockKeychainMockRecorder, cancel context.CancelFunc) {
 				gomock.InOrder(
 					m.Synced().Return(false).Times(1),
 					m.Synced().Return(true).Times(1),
@@ -340,7 +340,7 @@ func TestServer_waitForCredentialSync(t *testing.T) {
 		},
 		{
 			name: "stopped before the credentials are synced",
-			mock: func(m *authmocks.MockKeychainMockRecorder, cancel context.CancelFunc) {
+			mock: func(m *keychainmocks.MockKeychainMockRecorder, cancel context.CancelFunc) {
 				m.Synced().DoAndReturn(func() bool {
 					cancel()
 					return false
@@ -357,7 +357,7 @@ func TestServer_waitForCredentialSync(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctl := gomock.NewController(t)
 			defer ctl.Finish()
-			keychain := authmocks.NewMockKeychain(ctl)
+			keychain := keychainmocks.NewMockKeychain(ctl)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			tc.mock(keychain.EXPECT(), cancel)

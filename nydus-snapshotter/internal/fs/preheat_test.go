@@ -21,8 +21,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/cache"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/gc"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kmutex"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/registry"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store"
@@ -438,7 +438,7 @@ func TestFileSystem_startPreheat(t *testing.T) {
 				assert.NoError(f.startPreheat(t.Context(), cfg, job))
 				assert.True(job.running.Load())
 				assert.Nil(job.credential)
-				assert.FileExists(filepath.Join(cfg.CacheDir(), mockBlobID+cache.BlobMetaSuffix))
+				assert.FileExists(filepath.Join(cfg.CacheDir(), mockBlobID+gc.BlobMetaSuffix))
 
 				rendered, err := os.ReadFile(filepath.Join(dir, preheatConfigFile))
 				assert.NoError(err)

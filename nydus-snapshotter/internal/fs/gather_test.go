@@ -20,8 +20,8 @@ import (
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
 
-	authmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/auth/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
+	keychainmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kmutex"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd"
 	nydusdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd/mocks"
@@ -172,7 +172,7 @@ func TestFileSystem_Gather(t *testing.T) {
 			f := &fileSystem{
 				systemd:  systemdmocks.NewMockSystemd(ctl),
 				store:    s,
-				keychain: authmocks.NewMockKeychain(ctl),
+				keychain: keychainmocks.NewMockKeychain(ctl),
 				hosts:    registry.NewHosts(""),
 				driver:   NewMockDriver(ctl),
 				newClient: func(socket string) nydusd.Client {

@@ -28,10 +28,10 @@ import (
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
 
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/auth"
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/cache"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/gc"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/preheat"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/snapshot"
@@ -66,7 +66,7 @@ type Server struct {
 	systemd systemd.Systemd
 
 	// keychain resolves registry credentials.
-	keychain auth.Keychain
+	keychain keychain.Keychain
 
 	// fileSystem is the Nydus v3 file system.
 	fileSystem fs.FileSystem
@@ -75,7 +75,7 @@ type Server struct {
 	snapshotter snapshot.Snapshotter
 
 	// gc evicts unused blobs from the cache.
-	gc cache.GC
+	gc gc.GC
 
 	// grpcServer serves the snapshotter to containerd.
 	grpcServer *grpc.Server
@@ -123,12 +123,12 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	}
 
 	// Initialize the keychain.
-	s.keychain = auth.New(cfg)
+	s.keychain = keychain.New(cfg)
 
 	// Initialize the GC and the file system, which need each other: the GC
 	// asks for the blobs of running daemons, a starting daemon holds the
 	// GC's start lock.
-	s.gc = cache.New(cfg, s.store,
+	s.gc = gc.New(cfg, s.store,
 		func(ctx context.Context) (map[string]struct{}, error) { return s.fileSystem.RunningBlobs(ctx) },
 		func(ctx context.Context) (map[string]struct{}, error) { return s.snapshotter.CommittedBlobs(ctx) },
 	)

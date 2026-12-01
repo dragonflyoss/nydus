@@ -4,9 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// Package cache garbage collects the blob cache shared by nydus daemons, by
+// Package gc garbage collects the blob cache shared by nydus daemons, by
 // TTL and disk watermarks.
-package cache
+package gc
 
 import (
 	"cmp"

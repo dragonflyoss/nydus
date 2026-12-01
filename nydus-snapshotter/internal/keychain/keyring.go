@@ -4,17 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// The keyring is adapted from go-containerregistry's pkg/authn/kubernetes,
-// which copies kubelet's credentialprovider keyring:
-//
-//	Copyright 2022 Google LLC All Rights Reserved.
-//	Copyright 2014 The Kubernetes Authors.
-//	Licensed under the Apache License, Version 2.0.
-//
-// refer to https://github.com/google/go-containerregistry/blob/bc0638f2d1730249dfef1f0230f3143150dc433a/pkg/authn/kubernetes/keychain.go
-// and https://github.com/kubernetes/kubernetes/blob/6575724b63e50cd5dd454e774bc293c6de1e4e12/pkg/credentialprovider/keyring.go.
-
-package auth
+package keychain
 
 import (
 	"encoding/base64"
@@ -29,6 +19,62 @@ import (
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/registry"
 )
+
+// keyring indexes credentials by registry key.
+type keyring struct {
+	// credentials holds the credentials of each key in insertion order.
+	credentials map[registryKey][]credential
+}
+
+// newKeyring returns an empty keyring.
+func newKeyring() *keyring {
+	return &keyring{
+		credentials: make(map[registryKey][]credential),
+	}
+}
+
+// add indexes the auths of a source after the credentials already added.
+func (k *keyring) add(source string, auths map[string]authConfig) {
+	// Sort the registries, so aliases of one key keep a stable order.
+	for _, addr := range slices.Sorted(maps.Keys(auths)) {
+		// An empty entry, as docker login with a credsStore writes, means
+		// anonymous access.
+		if auths[addr] == (authConfig{}) {
+			continue
+		}
+
+		key, err := parseRegistryKey(addr)
+		if err != nil {
+			log.L.WithError(err).WithField("source", source).Warn("skip invalid registry")
+			continue
+		}
+
+		k.credentials[key] = append(k.credentials[key], credential{authConfig: auths[addr], key: key, source: source})
+	}
+}
+
+// lookup returns the credentials whose key matches target, the key of an
+// image's host and repository, the most specific key first.
+func (k *keyring) lookup(target registryKey) []credential {
+	var keys []registryKey
+	for key := range k.credentials {
+		if matched, _ := key.matches(target); matched {
+			keys = append(keys, key)
+		}
+	}
+
+	// Reverse sort the keys, so more specific keys match first: for
+	// quay.io/coreos/etcd, quay.io/coreos comes before quay.io.
+	slices.Sort(keys)
+	slices.Reverse(keys)
+
+	var creds []credential
+	for _, key := range keys {
+		creds = append(creds, k.credentials[key]...)
+	}
+
+	return creds
+}
 
 // credential is an auths entry found by a keyring lookup.
 type credential struct {
@@ -53,10 +99,12 @@ func (c *credential) basic() string {
 
 	username, password := c.Username, c.Password
 	if c.Auth != "" {
-		var err error
-		if username, password, err = c.decodeAuth(); err != nil {
+		u, p, err := c.decode()
+		if err != nil {
 			return ""
 		}
+
+		username, password = u, p
 	}
 
 	if username == "" {
@@ -64,67 +112,6 @@ func (c *credential) basic() string {
 	}
 
 	return base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
-}
-
-// keyring indexes credentials by registry key.
-type keyring struct {
-	// index holds the keys in insertion order.
-	index []registryKey
-
-	// creds holds the credentials of each key in insertion order.
-	creds map[registryKey][]credential
-}
-
-// add indexes the auths of a source after the credentials already added.
-func (k *keyring) add(source string, auths map[string]authConfig) {
-	if k.creds == nil {
-		k.creds = make(map[registryKey][]credential)
-	}
-
-	// Sort the registries, so aliases of one key keep a stable order.
-	for _, addr := range slices.Sorted(maps.Keys(auths)) {
-		// An empty entry, as docker login with a credsStore writes, means
-		// anonymous access, as containerd's ParseAuth and
-		// go-containerregistry's keychain read it.
-		if auths[addr] == (authConfig{}) {
-			continue
-		}
-
-		key, err := parseRegistryKey(addr)
-		if err != nil {
-			log.L.WithError(err).WithField("source", source).Warn("skip invalid registry")
-			continue
-		}
-
-		if _, ok := k.creds[key]; !ok {
-			k.index = append(k.index, key)
-		}
-
-		k.creds[key] = append(k.creds[key], credential{authConfig: auths[addr], key: key, source: source})
-	}
-}
-
-// lookup returns the credentials whose key matches target, the key of an
-// image's host and repository, the most specific key first.
-func (k *keyring) lookup(target registryKey) []credential {
-	var keys []registryKey
-	for _, key := range k.index {
-		if matched, _ := key.matches(target); matched {
-			keys = append(keys, key)
-		}
-	}
-
-	// Reverse sort the keys, so more specific keys match first: for
-	// quay.io/coreos/etcd, quay.io/coreos comes before quay.io.
-	slices.Sort(keys)
-	slices.Reverse(keys)
-
-	var creds []credential
-	for _, key := range keys {
-		creds = append(creds, k.creds[key]...)
-	}
-
-	return creds
 }
 
 // registryKey is a keyring key: a schemeless host, which may hold wildcards,
@@ -160,10 +147,7 @@ func parseRegistryKey(addr string) (registryKey, error) {
 		return "", fmt.Errorf("parse registry %q: %w", addr, err)
 	}
 
-	// The docker client allows exact matches, foo.bar.com/namespace, and
-	// hostname matches, foo.bar.com. It also considers /v2/ and /v1/
-	// equivalent to the hostname, see ResolveAuthConfig in
-	// docker/registry/auth.go.
+	// Treat /v2/ and /v1/ as equivalent to the hostname.
 	path := parsed.Path
 	if strings.HasPrefix(path, "/v2/") || strings.HasPrefix(path, "/v1/") {
 		path = path[3:]

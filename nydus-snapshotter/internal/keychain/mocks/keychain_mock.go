@@ -57,15 +57,15 @@ func (mr *MockKeychainMockRecorder) Resolve(ctx, ref any) *gomock.Call {
 }
 
 // Run mocks base method.
-func (m *MockKeychain) Run(ctx context.Context, onChange func()) {
+func (m *MockKeychain) Run(ctx context.Context, onCredentialChange func()) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "Run", ctx, onChange)
+	m.ctrl.Call(m, "Run", ctx, onCredentialChange)
 }
 
 // Run indicates an expected call of Run.
-func (mr *MockKeychainMockRecorder) Run(ctx, onChange any) *gomock.Call {
+func (mr *MockKeychainMockRecorder) Run(ctx, onCredentialChange any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Run", reflect.TypeOf((*MockKeychain)(nil).Run), ctx, onChange)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Run", reflect.TypeOf((*MockKeychain)(nil).Run), ctx, onCredentialChange)
 }
 
 // Synced mocks base method.

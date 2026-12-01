@@ -57,8 +57,8 @@ type Config struct {
 	// Registry is the registry host config.
 	Registry RegistryConfig `yaml:"registry"`
 
-	// Auth is the registry credential config.
-	Auth AuthConfig `yaml:"auth"`
+	// Keychain is the registry credential config.
+	Keychain KeychainConfig `yaml:"keychain"`
 
 	// Cgroup is the daemon resource config.
 	Cgroup CgroupConfig `yaml:"cgroup"`
@@ -109,23 +109,23 @@ type RegistryConfig struct {
 	ConfigPath string `yaml:"config_path"`
 }
 
-// AuthConfig is the registry credential config.
-type AuthConfig struct {
+// KeychainConfig is the registry credential config.
+type KeychainConfig struct {
 	// DockerConfig is the docker config.json source, always on.
-	DockerConfig AuthDockerConfig `yaml:"docker_config"`
+	DockerConfig KeychainDockerConfig `yaml:"docker_config"`
 
 	// KubeSecret is the Kubernetes secret source, optional.
-	KubeSecret AuthKubeSecretConfig `yaml:"kube_secret"`
+	KubeSecret KeychainKubeSecret `yaml:"kube_secret"`
 }
 
-// AuthDockerConfig is the docker config.json source config.
-type AuthDockerConfig struct {
+// KeychainDockerConfig is the docker config.json source config.
+type KeychainDockerConfig struct {
 	// Path is the config.json path, empty for kubelet's search order.
 	Path string `yaml:"path"`
 }
 
-// AuthKubeSecretConfig is the Kubernetes secret source config.
-type AuthKubeSecretConfig struct {
+// KeychainKubeSecret is the Kubernetes secret source config.
+type KeychainKubeSecret struct {
 	// Enable turns on the secret informer.
 	Enable bool `yaml:"enable"`
 
@@ -414,8 +414,8 @@ func New() *Config {
 		Registry: RegistryConfig{
 			ConfigPath: DefaultRegistryConfigPath,
 		},
-		Auth: AuthConfig{
-			KubeSecret: AuthKubeSecretConfig{
+		Keychain: KeychainConfig{
+			KubeSecret: KeychainKubeSecret{
 				Kubeconfig: DefaultAuthKubeconfig,
 			},
 		},
@@ -548,20 +548,20 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	if c.Auth.DockerConfig.Path != "" {
-		if !filepath.IsAbs(c.Auth.DockerConfig.Path) {
-			return fmt.Errorf("auth.docker_config.path must be an absolute path, got %q", c.Auth.DockerConfig.Path)
+	if c.Keychain.DockerConfig.Path != "" {
+		if !filepath.IsAbs(c.Keychain.DockerConfig.Path) {
+			return fmt.Errorf("keychain.docker_config.path must be an absolute path, got %q", c.Keychain.DockerConfig.Path)
 		}
 	}
 
-	if c.Auth.KubeSecret.Kubeconfig != "" {
-		if !filepath.IsAbs(c.Auth.KubeSecret.Kubeconfig) {
-			return fmt.Errorf("auth.kube_secret.kubeconfig must be an absolute path, got %q", c.Auth.KubeSecret.Kubeconfig)
+	if c.Keychain.KubeSecret.Kubeconfig != "" {
+		if !filepath.IsAbs(c.Keychain.KubeSecret.Kubeconfig) {
+			return fmt.Errorf("keychain.kube_secret.kubeconfig must be an absolute path, got %q", c.Keychain.KubeSecret.Kubeconfig)
 		}
 	}
 
-	if _, err := labels.Parse(c.Auth.KubeSecret.LabelSelector); err != nil {
-		return fmt.Errorf("invalid auth.kube_secret.label_selector: %w", err)
+	if _, err := labels.Parse(c.Keychain.KubeSecret.LabelSelector); err != nil {
+		return fmt.Errorf("invalid keychain.kube_secret.label_selector: %w", err)
 	}
 
 	if !sliceRegexp.MatchString(c.Cgroup.Slice) {

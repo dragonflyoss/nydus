@@ -283,7 +283,7 @@ func TestInstallUpgrade(t *testing.T) {
 func TestInstallKubeSecret(t *testing.T) {
 	t.Parallel()
 	n := newInstallNode(t)
-	n.writeConfig(t, "auth:\n  kube_secret:\n    enable: true\n")
+	n.writeConfig(t, "keychain:\n  kube_secret:\n    enable: true\n")
 	n.write(t, tokenDir+"/token", "issued", 0o600)
 	n.write(t, tokenDir+"/ca.crt", "ca", 0o644)
 	installer := n.install(t, "KUBERNETES_SERVICE_HOST=10.96.0.1", "KUBERNETES_SERVICE_PORT=443")

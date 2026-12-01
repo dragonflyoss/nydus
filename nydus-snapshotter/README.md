@@ -34,7 +34,7 @@ IMAGE_FLAGS="--platform linux/amd64,linux/arm64 --push"`.
    host, enables `nydus-snapshotter-v3.service`,
    restarts the service when its binary, unit or `config.yaml` changed, and
    keeps `/run/nydus-snapshotter/kubernetes/{token,ca.crt,kubeconfig}` in
-   sync for `auth.kube_secret`. `deploy/nydus-snapshotter/` holds the default
+   sync for `keychain.kube_secret`. `deploy/nydus-snapshotter/` holds the default
    `config.yaml`.
 2. Merge `deploy/containerd/config-v1.6.toml` into a
    `/etc/containerd/config.toml` of `version = 2`, or `config-v2.toml` into one

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-package auth
+package keychain
 
 import (
 	"context"
@@ -139,6 +139,16 @@ func TestKeychain_Resolve(t *testing.T) {
 				assert.Equal("YjpwYXNz", auth)
 			},
 		},
+		{
+			name:                 "fail on malformed docker config",
+			dockerConfigProvider: `{"auths":`,
+			ref:                  mockDockerHubReference,
+			expect: func(t *testing.T, auth string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "parse docker config")
+				assert.Empty(auth)
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -148,18 +158,18 @@ func TestKeychain_Resolve(t *testing.T) {
 				assert.NoError(t, os.WriteFile(path, []byte(tc.dockerConfigProvider), 0o600))
 			}
 
-			k := &keychain{docker: newDockerConfigProvider(path)}
+			k := &keychain{dockerConfigProvider: newDockerConfigProvider(path)}
 			if len(tc.secrets) > 0 {
-				secrets := &kubeSecretProvider{
-					secrets:  make(map[string]*secret),
-					synced:   func() bool { return true },
-					onChange: func() {},
+				provider := &kubeSecretProvider{
+					secrets:            make(map[string]*secret),
+					synced:             func() bool { return true },
+					onCredentialChange: func() {},
 				}
 
 				for _, s := range tc.secrets {
-					secrets.add(s)
+					provider.onAdd(s)
 				}
-				k.secrets.Store(secrets)
+				k.kubeSecretProvider.Store(provider)
 			}
 
 			auth, err := k.Resolve(t.Context(), tc.ref)
@@ -212,9 +222,9 @@ func TestKeychain_Synced(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			k := &keychain{cfg: config.AuthKubeSecretConfig{Enable: tc.enable}, docker: newDockerConfigProvider("")}
+			k := &keychain{cfg: config.KeychainKubeSecret{Enable: tc.enable}, dockerConfigProvider: newDockerConfigProvider("")}
 			if tc.secrets != nil {
-				k.secrets.Store(tc.secrets)
+				k.kubeSecretProvider.Store(tc.secrets)
 			}
 			tc.expect(t, k.Synced())
 		})
@@ -249,10 +259,10 @@ func TestKeychain_waitForKubeClient(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.New()
-			cfg.Auth.KubeSecret.Enable = true
-			cfg.Auth.KubeSecret.Kubeconfig = filepath.Join(t.TempDir(), "kubeconfig")
+			cfg.Keychain.KubeSecret.Enable = true
+			cfg.Keychain.KubeSecret.Kubeconfig = filepath.Join(t.TempDir(), "kubeconfig")
 			if tc.kubeconfig != "" {
-				assert.NoError(t, os.WriteFile(cfg.Auth.KubeSecret.Kubeconfig, []byte(tc.kubeconfig), 0o600))
+				assert.NoError(t, os.WriteFile(cfg.Keychain.KubeSecret.Kubeconfig, []byte(tc.kubeconfig), 0o600))
 			}
 
 			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
@@ -301,9 +311,9 @@ func TestKeychain_Run(t *testing.T) {
 			client := fake.NewClientset(mockSecret("a", "y", "1", "registry.example.com", "a"))
 			ctx, cancel := context.WithCancel(t.Context())
 			k := &keychain{
-				cfg:        config.AuthKubeSecretConfig{Enable: true},
-				kubeClient: func() (kubernetes.Interface, error) { return client, nil },
-				docker:     newDockerConfigProvider(filepath.Join(t.TempDir(), "config.json")),
+				cfg:                  config.KeychainKubeSecret{Enable: true},
+				kubeClient:           func(context.Context) (kubernetes.Interface, error) { return client, nil },
+				dockerConfigProvider: newDockerConfigProvider(filepath.Join(t.TempDir(), "config.json")),
 			}
 
 			changes := &atomic.Int32{}

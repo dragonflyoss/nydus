@@ -17,8 +17,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 
-	authmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/auth/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
+	keychainmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kmutex"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd"
 	nydusdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd/mocks"
@@ -158,7 +158,7 @@ func TestFileSystem_Reload(t *testing.T) {
 			f := &fileSystem{
 				systemd:   mockSystemd,
 				store:     s,
-				keychain:  authmocks.NewMockKeychain(ctl),
+				keychain:  keychainmocks.NewMockKeychain(ctl),
 				hosts:     registry.NewHosts(""),
 				driver:    NewMockDriver(ctl),
 				newClient: func(string) nydusd.Client { return nydusdmocks.NewMockClient(ctl) },

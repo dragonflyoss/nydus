@@ -22,8 +22,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 
-	authmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/auth/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
+	keychainmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kmutex"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd"
@@ -37,12 +37,12 @@ import (
 func TestPusher_pushCredential(t *testing.T) {
 	tests := []struct {
 		name   string
-		mock   func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder)
+		mock   func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder)
 		expect func(t *testing.T, p *pusher)
 	}{
 		{
 			name: "push changed credential",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				s.GetDaemon(mockRecord.ChainID).Return(mockRecord, nil).Times(1)
 				k.Resolve(gomock.Any(), gomock.Any()).Return(mockCredential, nil).Times(1)
 				c.UpdateAuth(gomock.Any(), mockCredential).Return(nil).Times(1)
@@ -56,7 +56,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		},
 		{
 			name: "skip unchanged credential",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				s.GetDaemon(mockRecord.ChainID).Return(mockRecord, nil).Times(2)
 				k.Resolve(gomock.Any(), gomock.Any()).Return(mockCredential, nil).Times(2)
 				c.UpdateAuth(gomock.Any(), mockCredential).Return(nil).Times(1)
@@ -69,7 +69,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		},
 		{
 			name: "push rotated credential",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				s.GetDaemon(mockRecord.ChainID).Return(mockRecord, nil).Times(2)
 				gomock.InOrder(
 					k.Resolve(gomock.Any(), gomock.Any()).Return(mockCredential, nil).Times(1),
@@ -86,7 +86,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		},
 		{
 			name: "push again to a restarted daemon",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				restarted := *mockRecord
 				restarted.CreatedAt = mockRecord.CreatedAt.Add(time.Hour)
 				gomock.InOrder(
@@ -104,7 +104,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		},
 		{
 			name: "count a daemon without the auth capability once per credential",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				without := *mockRecord
 				without.Capabilities = nil
 				s.GetDaemon(mockRecord.ChainID).Return(&without, nil).Times(2)
@@ -120,7 +120,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		},
 		{
 			name: "retry a daemon that is not identified yet",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				starting := *mockRecord
 				starting.Version, starting.Capabilities, starting.CreatedAt = "", nil, time.Now()
 				s.GetDaemon(mockRecord.ChainID).Return(&starting, nil).Times(1)
@@ -135,7 +135,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		},
 		{
 			name: "push to a daemon recorded without its version",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				old := *mockRecord
 				old.Version, old.Capabilities = "", nil
 				s.GetDaemon(mockRecord.ChainID).Return(&old, nil).Times(1)
@@ -151,7 +151,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		},
 		{
 			name: "keep credential when none is left",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				s.GetDaemon(mockRecord.ChainID).Return(mockRecord, nil).Times(1)
 				k.Resolve(gomock.Any(), gomock.Any()).Return("", nil).Times(1)
 			},
@@ -162,7 +162,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		},
 		{
 			name: "forget removed record",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				s.GetDaemon(mockRecord.ChainID).Return(nil, fmt.Errorf("record: %w", errdefs.ErrNotFound)).Times(1)
 			},
 			expect: func(t *testing.T, p *pusher) {
@@ -174,7 +174,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		},
 		{
 			name: "retry store failure",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				s.GetDaemon(mockRecord.ChainID).Return(nil, errors.New("foo")).Times(1)
 			},
 			expect: func(t *testing.T, p *pusher) {
@@ -184,7 +184,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		},
 		{
 			name: "skip invalid image reference",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				invalid := *mockRecord
 				invalid.ImageRef = mockInvalidRef
 				s.GetDaemon(mockRecord.ChainID).Return(&invalid, nil).Times(1)
@@ -196,7 +196,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		},
 		{
 			name: "skip unresolvable credential",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				s.GetDaemon(mockRecord.ChainID).Return(mockRecord, nil).Times(1)
 				k.Resolve(gomock.Any(), gomock.Any()).Return("", errors.New("foo")).Times(1)
 			},
@@ -207,7 +207,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		},
 		{
 			name: "ask a daemon without the auth route once per credential",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				s.GetDaemon(mockRecord.ChainID).Return(mockRecord, nil).Times(2)
 				k.Resolve(gomock.Any(), gomock.Any()).Return(mockCredential, nil).Times(2)
 				c.UpdateAuth(gomock.Any(), mockCredential).Return(fmt.Errorf("404: %w", errdefs.ErrNotImplemented)).Times(1)
@@ -222,7 +222,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		},
 		{
 			name: "send a credential the daemon rejects once",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				s.GetDaemon(mockRecord.ChainID).Return(mockRecord, nil).Times(2)
 				k.Resolve(gomock.Any(), gomock.Any()).Return(mockCredential, nil).Times(2)
 				c.UpdateAuth(gomock.Any(), mockCredential).Return(fmt.Errorf("400: %w", errdefs.ErrInvalidArgument)).Times(1)
@@ -237,7 +237,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		},
 		{
 			name: "skip a stopped daemon and forget what it was given",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				s.GetDaemon(mockRecord.ChainID).Return(mockRecord, nil).Times(2)
 				gomock.InOrder(
 					k.Resolve(gomock.Any(), gomock.Any()).Return(mockCredential, nil).Times(1),
@@ -256,7 +256,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		},
 		{
 			name: "retry a daemon that is starting",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				starting := *mockRecord
 				starting.CreatedAt = time.Now()
 				s.GetDaemon(mockRecord.ChainID).Return(&starting, nil).Times(1)
@@ -273,7 +273,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		},
 		{
 			name: "retry failed push",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				s.GetDaemon(mockRecord.ChainID).Return(mockRecord, nil).Times(1)
 				k.Resolve(gomock.Any(), gomock.Any()).Return(mockCredential, nil).Times(1)
 				c.UpdateAuth(gomock.Any(), mockCredential).Return(errors.New("foo")).Times(1)
@@ -288,7 +288,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		},
 		{
 			name: "push again after a push whose outcome is unknown",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				s.GetDaemon(mockRecord.ChainID).Return(mockRecord, nil).Times(3)
 				gomock.InOrder(
 					k.Resolve(gomock.Any(), gomock.Any()).Return(mockCredential, nil).Times(1),
@@ -311,7 +311,7 @@ func TestPusher_pushCredential(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctl := gomock.NewController(t)
 			defer ctl.Finish()
-			keychain := authmocks.NewMockKeychain(ctl)
+			keychain := keychainmocks.NewMockKeychain(ctl)
 			records := storemocks.NewMockStore(ctl)
 			client := nydusdmocks.NewMockClient(ctl)
 			tc.mock(keychain.EXPECT(), records.EXPECT(), client.EXPECT())
@@ -326,12 +326,12 @@ func TestPusher_pushCredential(t *testing.T) {
 func TestPusher_processNextWorkItem(t *testing.T) {
 	tests := []struct {
 		name   string
-		mock   func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder)
+		mock   func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder)
 		expect func(t *testing.T, p *pusher)
 	}{
 		{
 			name: "forget a daemon that was pushed to",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				s.GetDaemon(mockRecord.ChainID).Return(mockRecord, nil).Times(1)
 				k.Resolve(gomock.Any(), gomock.Any()).Return(mockCredential, nil).Times(1)
 				c.UpdateAuth(gomock.Any(), mockCredential).Return(nil).Times(1)
@@ -346,7 +346,7 @@ func TestPusher_processNextWorkItem(t *testing.T) {
 		},
 		{
 			name: "queue a daemon whose push failed again",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 				s.GetDaemon(mockRecord.ChainID).Return(nil, errors.New("foo")).Times(1)
 			},
 			expect: func(t *testing.T, p *pusher) {
@@ -358,7 +358,7 @@ func TestPusher_processNextWorkItem(t *testing.T) {
 		},
 		{
 			name: "stop once the queue shuts down",
-			mock: func(k *authmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, s *storemocks.MockStoreMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 			},
 			expect: func(t *testing.T, p *pusher) {
 				assert := assert.New(t)
@@ -372,7 +372,7 @@ func TestPusher_processNextWorkItem(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctl := gomock.NewController(t)
 			defer ctl.Finish()
-			keychain := authmocks.NewMockKeychain(ctl)
+			keychain := keychainmocks.NewMockKeychain(ctl)
 			records := storemocks.NewMockStore(ctl)
 			client := nydusdmocks.NewMockClient(ctl)
 			tc.mock(keychain.EXPECT(), records.EXPECT(), client.EXPECT())
@@ -444,7 +444,7 @@ func TestPusher_enqueue(t *testing.T) {
 			records := storemocks.NewMockStore(ctl)
 			tc.mock(records.EXPECT())
 
-			p := newPusher(authmocks.NewMockKeychain(ctl), records, nil, time.Minute)
+			p := newPusher(keychainmocks.NewMockKeychain(ctl), records, nil, time.Minute)
 			defer p.queue.ShutDown()
 			p.pushed[mockRecord.ChainID] = pushRecord{}
 			p.pushed[mockOtherRecord.ChainID] = pushRecord{}
@@ -458,19 +458,19 @@ func TestFileSystem_Run(t *testing.T) {
 	tests := []struct {
 		name       string
 		kubeSecret bool
-		mock       func(k *authmocks.MockKeychainMockRecorder, c *nydusdmocks.MockClientMockRecorder, pushed chan<- string)
+		mock       func(k *keychainmocks.MockKeychainMockRecorder, c *nydusdmocks.MockClientMockRecorder, pushed chan<- string)
 		expect     func(t *testing.T, pushed <-chan string)
 	}{
 		{
 			name:       "push the credentials the keychain reports changed",
 			kubeSecret: true,
-			mock: func(k *authmocks.MockKeychainMockRecorder, c *nydusdmocks.MockClientMockRecorder, pushed chan<- string) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, c *nydusdmocks.MockClientMockRecorder, pushed chan<- string) {
 				rotated := make(chan struct{})
-				k.Run(gomock.Any(), gomock.Any()).Do(func(ctx context.Context, onChange func()) {
-					onChange()
+				k.Run(gomock.Any(), gomock.Any()).Do(func(ctx context.Context, onCredentialChange func()) {
+					onCredentialChange()
 					select {
 					case <-rotated:
-						onChange()
+						onCredentialChange()
 						<-ctx.Done()
 					case <-ctx.Done():
 					}
@@ -504,14 +504,14 @@ func TestFileSystem_Run(t *testing.T) {
 		{
 			name:       "push nothing while the keychain reports no change",
 			kubeSecret: true,
-			mock: func(k *authmocks.MockKeychainMockRecorder, c *nydusdmocks.MockClientMockRecorder, pushed chan<- string) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, c *nydusdmocks.MockClientMockRecorder, pushed chan<- string) {
 				k.Run(gomock.Any(), gomock.Any()).Times(1)
 			},
 			expect: func(t *testing.T, pushed <-chan string) {},
 		},
 		{
 			name: "leave the keychain alone without kube secret",
-			mock: func(k *authmocks.MockKeychainMockRecorder, c *nydusdmocks.MockClientMockRecorder, pushed chan<- string) {
+			mock: func(k *keychainmocks.MockKeychainMockRecorder, c *nydusdmocks.MockClientMockRecorder, pushed chan<- string) {
 			},
 			expect: func(t *testing.T, pushed <-chan string) {},
 		},
@@ -520,7 +520,7 @@ func TestFileSystem_Run(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ctl := gomock.NewController(t)
-			keychain := authmocks.NewMockKeychain(ctl)
+			keychain := keychainmocks.NewMockKeychain(ctl)
 			client := nydusdmocks.NewMockClient(ctl)
 			pushed := make(chan string, 2)
 			tc.mock(keychain.EXPECT(), client.EXPECT(), pushed)
@@ -533,7 +533,7 @@ func TestFileSystem_Run(t *testing.T) {
 			cfg.Nydusd.Binary = filepath.Join(root, "nydus")
 			cfg.Nydusd.MountTimeout = config.Duration(2 * time.Second)
 			cfg.Cgroup = config.CgroupConfig{Slice: config.DefaultCgroupSlice}
-			cfg.Auth.KubeSecret.Enable = tc.kubeSecret
+			cfg.Keychain.KubeSecret.Enable = tc.kubeSecret
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
 

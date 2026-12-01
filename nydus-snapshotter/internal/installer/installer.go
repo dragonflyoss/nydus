@@ -143,7 +143,7 @@ func (i *Installer) Run(ctx context.Context) error {
 
 	// Sync the credentials before the install, so a restarted snapshotter finds
 	// a valid token.
-	if i.cfg.Auth.KubeSecret.Enable {
+	if i.cfg.Keychain.KubeSecret.Enable {
 		if err := i.syncKubeconfig(ctx); err != nil {
 			return err
 		}
@@ -169,7 +169,7 @@ func (i *Installer) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-tick.C:
-			if i.cfg.Auth.KubeSecret.Enable {
+			if i.cfg.Keychain.KubeSecret.Enable {
 				if err := i.syncKubeconfig(ctx); err != nil {
 					log.G(ctx).WithError(err).Error("sync kubernetes credentials")
 				}
