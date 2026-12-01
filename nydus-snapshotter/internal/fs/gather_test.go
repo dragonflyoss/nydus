@@ -160,7 +160,7 @@ func TestFileSystem_Gather(t *testing.T) {
 			cfg.RuntimeDir = filepath.Join(root, "run")
 			cfg.Registry.ConfigPath = ""
 			cfg.Nydusd.Binary = filepath.Join(root, "nydus")
-			cfg.Nydusd.MountTimeout = config.Duration(2 * time.Second)
+			cfg.Nydusd.MountTimeout = 2 * time.Second
 			cfg.Cgroup = config.CgroupConfig{Slice: config.DefaultCgroupSlice}
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))

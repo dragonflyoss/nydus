@@ -98,11 +98,11 @@ const (
 // a pointer.
 func (s *systemd) unitProperty(ctx context.Context, name, iface, property string, value any) error {
 	return s.retryOnDisconnect(ctx, func(conn *systemddbus.Conn) error {
-		p, err := conn.GetUnitTypePropertyContext(ctx, name, iface, property)
+		prop, err := conn.GetUnitTypePropertyContext(ctx, name, iface, property)
 		if err != nil {
 			return err
 		}
 
-		return p.Value.Store(value)
+		return prop.Value.Store(value)
 	})
 }

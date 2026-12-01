@@ -81,8 +81,8 @@ func (r *resolver) Resolve(ctx context.Context, namespace, ref string) (*fs.Imag
 
 	digests := identity.ChainIDs(diffIDs)
 	chainIDs := make([]string, 0, len(digests))
-	for _, d := range digests {
-		chainIDs = append(chainIDs, d.String())
+	for _, digest := range digests {
+		chainIDs = append(chainIDs, digest.String())
 	}
 
 	nydusImage, err := r.snapshotter.NydusImage(ctx, chainIDs)

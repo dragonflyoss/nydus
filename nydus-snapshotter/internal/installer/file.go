@@ -249,19 +249,19 @@ func (i *Installer) certsFiles() ([]file, error) {
 // before restarting the service is finished by the next one.
 func (i *Installer) installFiles(ctx context.Context, files []file) error {
 	var changed []file
-	for _, f := range files {
-		containerPath, err := i.containerPath(f.hostPath)
+	for _, file := range files {
+		containerPath, err := i.containerPath(file.hostPath)
 		if err != nil {
 			return err
 		}
 
-		installed, err := f.installed(containerPath)
+		installed, err := file.installed(containerPath)
 		if err != nil {
 			return err
 		}
 
 		if !installed {
-			changed = append(changed, f)
+			changed = append(changed, file)
 		}
 	}
 
@@ -271,17 +271,17 @@ func (i *Installer) installFiles(ctx context.Context, files []file) error {
 		}
 	}
 
-	for _, f := range changed {
-		containerPath, err := i.containerPath(f.hostPath)
+	for _, file := range changed {
+		containerPath, err := i.containerPath(file.hostPath)
 		if err != nil {
 			return err
 		}
 
-		if err := f.write(containerPath); err != nil {
+		if err := file.write(containerPath); err != nil {
 			return err
 		}
 
-		log.G(ctx).WithField("path", f.hostPath).Info("installed file")
+		log.G(ctx).WithField("path", file.hostPath).Info("installed file")
 	}
 
 	return nil
@@ -291,8 +291,8 @@ func (i *Installer) installFiles(ctx context.Context, files []file) error {
 // at start: its unit file, its binary or config.yaml. certs.d and nydus
 // binaries are read per daemon start.
 func (i *Installer) shouldRestart(changed []file) bool {
-	for _, f := range changed {
-		switch f.hostPath {
+	for _, file := range changed {
+		switch file.hostPath {
 		case filepath.Join(unitDir, nydusSnapshotterServiceUnit), nydusSnapshotterBinary, config.DefaultPath:
 			return true
 		}
@@ -334,8 +334,8 @@ func (i *Installer) writeRestartRequiredFile() error {
 		return fmt.Errorf("create dir of %s: %w", containerPath, err)
 	}
 
-	f := &file{hostPath: restartRequiredFile, perm: 0o644, data: []byte{}}
-	return f.write(containerPath)
+	marker := &file{hostPath: restartRequiredFile, perm: 0o644, data: []byte{}}
+	return marker.write(containerPath)
 }
 
 // removeRestartRequiredFile removes the restart-required file, which may be

@@ -22,7 +22,7 @@ tarfs, stargz, shared daemons, failover policies) carry over.
 | Registry credentials from Kubernetes secrets and docker config | CRI image-service proxy, registry mirrors |
 | `PUT /api/v1/backend/auth/basic` in `nydus` | Repairing a cache after an unclean reboot (a `nydus` concern) |
 | Per-image prefetch scope through a pull label | Preheat at pull time (start a daemon during pull) |
-| Cache GC by TTL and disk watermarks | Summing daemon metrics across images |
+| Cache GC by TTL and disk usage thresholds | Summing daemon metrics across images |
 
 Extension points exist for the parts expected to grow, each with one
 implementation today:
@@ -96,10 +96,10 @@ start on the node.
 
 ### Sizing the budget
 
-By default every daemon together gets four CPUs (`cgroup.cpu_quota: 400%`) and
+By default every daemon together gets four CPUs (`cgroup.cpus: 4`) and
 8GiB (`cgroup.memory_max`), is throttled from 6GiB (`cgroup.memory_high`), and
-one daemon gets one CPU and is throttled from 1GiB (`cgroup.daemon`). `0`, or
-`0%` for a CPU quota, lifts a limit.
+one daemon gets one CPU and is throttled from 1GiB (`cgroup.daemon`). `0`
+lifts a limit.
 
 Measured on a 36-CPU host with systemd 255 and 200 images of a few files each,
 so the memory figures are a floor, not what a large image under load takes:
@@ -113,7 +113,7 @@ so the memory figures are a floor, not what a large image under load takes:
 | Idle daemon without a CPU quota | 6 MiB, 59 threads: nydus sizes its thread pools by the CPUs it may use |
 | Snapshotter while it pulls 200 images and starts and stops 200 containers | 65 MiB at most, 7 CPU seconds |
 
-- **CPU.** `cgroup.cpu_quota` is shared: the chunk decompression and
+- **CPU.** `cgroup.cpus` is shared: the chunk decompression and
   verification of every image run inside it. Size it by how many containers
   read data they have not cached at the same time, as after a node restart,
   not by the number of daemons. A quota that runs out slows reads down and
@@ -538,7 +538,7 @@ is one blob: `<hex>.blob.data`, `.blob.meta`, `.group.map` and `.prefetch.lock`.
 
 - A ticker (`gc.interval`) runs two passes:
   - **TTL**: blobs whose `updated_at` is older than `blob_ttl` are evicted.
-  - **Disk watermark**: when usage reaches `disk_high_threshold_percent`, evict
+  - **Disk usage**: when usage reaches `disk_high_threshold_percent`, evict
     the least recently used blobs until usage would drop to
     `disk_low_threshold_percent`. With `disk_threshold` set, usage is the cache's
     own bytes against it, a logical quota as dragonfly-client's
@@ -581,7 +581,7 @@ Before             containerd.service kubelet.service
 OOMScoreAdjust     -999
 LimitNOFILE        1048576
 MemoryHigh         <cgroup.daemon.memory_high>
-CPUQuotaPerSecUSec <cgroup.daemon.cpu_quota>
+CPUQuotaPerSecUSec <cgroup.daemon.cpus>
 StandardOutput     journal
 SyslogIdentifier   nydusd
 LogExtraFields     NYDUS_CHAIN_ID=sha256:<chainID>
@@ -670,10 +670,10 @@ cgroup:
   # Total of every daemon.
   memory_max: 8GiB
   memory_high: 6GiB
-  cpu_quota: 400%
+  cpus: 4
   daemon:
     memory_high: 1GiB
-    cpu_quota: 100%
+    cpus: 1
 
 gc:
   interval: 15m
@@ -1218,7 +1218,7 @@ Metrics use the `nydus_snapshotter_` prefix, base units and `_total` counters
 | `nydus_snapshotter_preheats_total` | counter | `result`: `success`, `failure` |
 | `nydus_snapshotter_running_preheats` | gauge | |
 | `nydus_snapshotter_auth_updates_total` | counter | `result`: `success`, `failure`, `unsupported` |
-| `nydus_snapshotter_cache_evicted_bytes_total` | counter | `reason`: `orphan`, `ttl`, `watermark` |
+| `nydus_snapshotter_cache_evicted_bytes_total` | counter | `reason`: `orphan`, `ttl`, `disk_usage` |
 
 Every start attempted counts in `daemon_starts_total`, so the failures are a
 share of it, and the labelled counters report each known label value from 0,

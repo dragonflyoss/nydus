@@ -21,6 +21,9 @@ import (
 // reloadTimeout bounds applying the cgroup limits of a reloaded config.
 const reloadTimeout = time.Minute
 
+// usecPerPercent is the CPU time per second of 1% of one CPU: 10ms.
+const usecPerPercent = 10_000
+
 // Reload switches to a reloaded config: its cgroup limits apply now, the
 // rest to daemons started later.
 func (f *fileSystem) Reload(ctx context.Context, cfg *config.Config) error {
@@ -56,7 +59,7 @@ func (f *fileSystem) startDaemonSlice(ctx context.Context, cfg *config.Config) (
 	total := systemd.Resources{
 		MemoryMax:          uint64(cfg.Cgroup.MemoryMax),
 		MemoryHigh:         uint64(cfg.Cgroup.MemoryHigh),
-		CPUQuotaPerSecUSec: cfg.Cgroup.CPUQuota.PerSecUSec(),
+		CPUQuotaPerSecUSec: cpuQuotaPerSecUSec(cfg.Cgroup.CPUs),
 	}
 
 	slice := cfg.Cgroup.Slice
@@ -96,6 +99,16 @@ func (f *fileSystem) limitDaemons(ctx context.Context, cfg *config.Config) error
 func (f *fileSystem) daemonResources(cfg *config.Config) systemd.Resources {
 	return systemd.Resources{
 		MemoryHigh:         uint64(cfg.Cgroup.Daemon.MemoryHigh),
-		CPUQuotaPerSecUSec: cfg.Cgroup.Daemon.CPUQuota.PerSecUSec(),
+		CPUQuotaPerSecUSec: cpuQuotaPerSecUSec(cfg.Cgroup.Daemon.CPUs),
 	}
+}
+
+// cpuQuotaPerSecUSec converts a CPU core count to systemd's
+// CPUQuotaPerSecUSec on its 10ms (1% of one CPU) granularity.
+func cpuQuotaPerSecUSec(cpus float64) uint64 {
+	if cpus <= 0 {
+		return 0
+	}
+
+	return uint64(math.Round(cpus*100)) * usecPerPercent
 }

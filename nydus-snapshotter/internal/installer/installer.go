@@ -164,7 +164,7 @@ func (i *Installer) Run(ctx context.Context) error {
 	}
 
 	log.G(ctx).Info("installed, keeping the config and the credentials in sync")
-	tick := time.NewTicker(time.Duration(i.cfg.Installer.SyncInterval))
+	tick := time.NewTicker(i.cfg.Installer.SyncInterval)
 	defer tick.Stop()
 	for {
 		select {

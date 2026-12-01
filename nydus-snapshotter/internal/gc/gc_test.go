@@ -12,11 +12,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/alecthomas/units"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 	"golang.org/x/sys/unix"
@@ -28,23 +30,22 @@ import (
 )
 
 var (
-	mockNow = time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
+	mockNow = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 
 	mockOld = mockNow.Add(-time.Hour)
 
 	mockGCConfig = config.GCConfig{
-		Interval: config.Duration(time.Minute),
+		Interval: time.Minute,
 		Policy: config.GCPolicyConfig{
-			BlobTTL:                  config.Duration(24 * time.Hour),
+			BlobTTL:                  24 * time.Hour,
+			DiskThreshold:            100 * units.MiB,
 			DiskHighThresholdPercent: 80,
 			DiskLowThresholdPercent:  60,
 		},
 	}
-
-	mockLowUsage = diskUsage{total: 100 << 20, used: 10 << 20}
 )
 
-func TestGC_collect(t *testing.T) {
+func TestGC_evict(t *testing.T) {
 	tests := []struct {
 		name      string
 		files     map[string]time.Time
@@ -55,20 +56,6 @@ func TestGC_collect(t *testing.T) {
 		prepare   func(t *testing.T, g *gc)
 		expect    func(t *testing.T, dir string, s store.Store, err error)
 	}{
-		{
-			name:  "skip a round while a daemon starts",
-			files: map[string]time.Time{"a.blob.data": mockOld},
-			prepare: func(t *testing.T, g *gc) {
-				lock := g.DaemonStartLock()
-				lock.Lock()
-				t.Cleanup(lock.Unlock)
-			},
-			expect: func(t *testing.T, dir string, s store.Store, err error) {
-				assert := assert.New(t)
-				assert.ErrorIs(err, errBusy)
-				assert.FileExists(filepath.Join(dir, "a.blob.data"))
-			},
-		},
 		{
 			name:  "keep a blob whose daemon started after the candidates were picked",
 			files: map[string]time.Time{"a.blob.data": mockOld},
@@ -293,18 +280,6 @@ func TestGC_collect(t *testing.T) {
 			},
 		},
 		{
-			name:  "disk usage cannot be told",
-			files: map[string]time.Time{"a.blob.data": mockOld},
-			prepare: func(t *testing.T, g *gc) {
-				g.statfs = func(string, *unix.Statfs_t) error { return errors.New("foo") }
-			},
-			expect: func(t *testing.T, dir string, s store.Store, err error) {
-				assert := assert.New(t)
-				assert.EqualError(err, "statfs "+dir+": foo")
-				assert.FileExists(filepath.Join(dir, "a.blob.data"))
-			},
-		},
-		{
 			name:  "evict a blob whose record cannot be deleted",
 			files: map[string]time.Time{"a.blob.data": mockOld},
 			prepare: func(t *testing.T, g *gc) {
@@ -377,11 +352,6 @@ func TestGC_collect(t *testing.T) {
 					store:     s,
 					running:   func(context.Context) (map[string]struct{}, error) { return tc.running, nil },
 					committed: func(context.Context) (map[string]struct{}, error) { return tc.committed, nil },
-					now:       func() time.Time { return mockNow },
-					statfs: func(_ string, stat *unix.Statfs_t) error {
-						*stat = unix.Statfs_t{Bsize: 1, Blocks: mockLowUsage.total, Bavail: mockLowUsage.total - mockLowUsage.used}
-						return nil
-					},
 				}
 				if tc.prepare != nil {
 					tc.prepare(t, g)
@@ -394,7 +364,7 @@ func TestGC_collect(t *testing.T) {
 				}
 
 				start := time.Now()
-				err = g.collect(ctx)
+				err = g.evict(ctx)
 				assert.LessOrEqual(t, time.Since(start), recheckTimeout)
 				tc.expect(t, dir, s, err)
 			})
@@ -402,7 +372,7 @@ func TestGC_collect(t *testing.T) {
 	}
 }
 
-func TestGC_evict(t *testing.T) {
+func TestGC_evictBlob(t *testing.T) {
 	tests := []struct {
 		name   string
 		expect func(t *testing.T, g *gc, dir string)
@@ -419,7 +389,7 @@ func TestGC_evict(t *testing.T) {
 				assert.NoError(unix.Flock(int(f.Fd()), unix.LOCK_EX))
 
 				b := &blob{id: "a", files: []string{lock}}
-				assert.False(g.evict(t.Context(), b, metrics.ReasonOrphan))
+				assert.False(g.evictBlob(t.Context(), b, metrics.ReasonOrphan))
 				assert.FileExists(lock)
 			},
 		},
@@ -431,7 +401,7 @@ func TestGC_evict(t *testing.T) {
 				assert.NoError(os.WriteFile(lock, nil, 0o644))
 
 				b := &blob{id: "a", files: []string{lock}}
-				assert.True(g.evict(t.Context(), b, metrics.ReasonOrphan))
+				assert.True(g.evictBlob(t.Context(), b, metrics.ReasonOrphan))
 				assert.NoFileExists(lock)
 			},
 		},
@@ -443,7 +413,7 @@ func TestGC_evict(t *testing.T) {
 				assert.NoError(os.WriteFile(data, nil, 0o644))
 
 				b := &blob{id: "a", files: []string{data, filepath.Join(dir, "a.blob.meta")}}
-				assert.True(g.evict(t.Context(), b, metrics.ReasonOrphan))
+				assert.True(g.evictBlob(t.Context(), b, metrics.ReasonOrphan))
 				assert.NoFileExists(data)
 			},
 		},
@@ -456,7 +426,7 @@ func TestGC_evict(t *testing.T) {
 				g.dir = data
 
 				b := &blob{id: "a", files: []string{data}}
-				assert.False(g.evict(t.Context(), b, metrics.ReasonOrphan))
+				assert.False(g.evictBlob(t.Context(), b, metrics.ReasonOrphan))
 				assert.FileExists(data)
 			},
 		},
@@ -469,7 +439,7 @@ func TestGC_evict(t *testing.T) {
 				assert.NoError(os.Chtimes(data, mockOld, mockOld))
 
 				b := &blob{id: "a", files: []string{data}}
-				assert.False(g.evict(t.Context(), b, metrics.ReasonOrphan))
+				assert.False(g.evictBlob(t.Context(), b, metrics.ReasonOrphan))
 				assert.DirExists(data)
 			},
 		},
@@ -483,68 +453,36 @@ func TestGC_evict(t *testing.T) {
 	}
 }
 
-func TestGC_watermarkCandidates(t *testing.T) {
+func TestGC_selectByDiskUsage(t *testing.T) {
 	tests := []struct {
-		name      string
-		usage     diskUsage
-		threshold config.Size
-		cached    uint64
-		picked    []eviction
-		lru       []*blob
-		expect    func(t *testing.T, evictions []eviction, err error)
+		name       string
+		used       uint64
+		total      uint64
+		freed      uint64
+		candidates []*blob
+		expect     func(t *testing.T, evictions []eviction)
 	}{
 		{
-			name:      "keep a cache under its threshold on a full disk",
-			usage:     diskUsage{total: 100, used: 99},
-			threshold: 1000,
-			cached:    10,
-			lru:       []*blob{{id: "a", size: 10, accessTime: mockOld}},
-			expect: func(t *testing.T, evictions []eviction, err error) {
+			name:       "keep cache under the high threshold",
+			used:       79,
+			total:      100,
+			candidates: []*blob{{id: "a", size: 10, accessTime: mockOld}},
+			expect: func(t *testing.T, evictions []eviction) {
 				assert := assert.New(t)
-				assert.NoError(err)
 				assert.Empty(evictions)
 			},
 		},
 		{
-			name:      "evict a cache over its threshold down to the low watermark",
-			usage:     diskUsage{total: 100, used: 10},
-			threshold: 100,
-			cached:    90,
-			lru: []*blob{
-				{id: "newer", size: 20, accessTime: mockNow.Add(-time.Minute)},
-				{id: "older", size: 20, accessTime: mockNow.Add(-2 * time.Hour)},
-				{id: "oldest", size: 20, accessTime: mockNow.Add(-3 * time.Hour)},
-			},
-			expect: func(t *testing.T, evictions []eviction, err error) {
-				assert := assert.New(t)
-				assert.NoError(err)
-				if assert.Len(evictions, 2) {
-					assert.Equal("oldest", evictions[0].blob.id)
-					assert.Equal("older", evictions[1].blob.id)
-				}
-			},
-		},
-		{
-			name:  "keep cache under the high watermark",
-			usage: diskUsage{total: 100, used: 79},
-			lru:   []*blob{{id: "a", size: 10, accessTime: mockOld}},
-			expect: func(t *testing.T, evictions []eviction, err error) {
-				assert := assert.New(t)
-				assert.NoError(err)
-				assert.Empty(evictions)
-			},
-		},
-		{
-			name:  "evict least recently used down to the low watermark",
-			usage: diskUsage{total: 100, used: 90},
-			lru: []*blob{
+			name:  "evict least recently used down to the low threshold",
+			used:  90,
+			total: 100,
+			candidates: []*blob{
 				{id: "recent", size: 20, accessTime: mockNow.Add(-time.Minute)},
 				{id: "oldest", size: 20, accessTime: mockNow.Add(-3 * time.Hour)},
 				{id: "older", size: 20, accessTime: mockNow.Add(-2 * time.Hour)},
 			},
-			expect: func(t *testing.T, evictions []eviction, err error) {
+			expect: func(t *testing.T, evictions []eviction) {
 				assert := assert.New(t)
-				assert.NoError(err)
 				if assert.Len(evictions, 2) {
 					assert.Equal("oldest", evictions[0].blob.id)
 					assert.Equal("older", evictions[1].blob.id)
@@ -552,38 +490,38 @@ func TestGC_watermarkCandidates(t *testing.T) {
 			},
 		},
 		{
-			name:   "count picked blobs as freed",
-			usage:  diskUsage{total: 100, used: 90},
-			picked: []eviction{{blob: &blob{id: "orphan", size: 30}, reason: metrics.ReasonOrphan}},
-			lru:    []*blob{{id: "a", size: 20, accessTime: mockOld}},
-			expect: func(t *testing.T, evictions []eviction, err error) {
+			name:       "count already freed blobs",
+			used:       90,
+			total:      100,
+			freed:      30,
+			candidates: []*blob{{id: "a", size: 20, accessTime: mockOld}},
+			expect: func(t *testing.T, evictions []eviction) {
 				assert := assert.New(t)
-				assert.NoError(err)
 				assert.Empty(evictions)
 			},
 		},
 		{
 			name:  "skip a blob that frees nothing",
-			usage: diskUsage{total: 100, used: 90},
-			lru: []*blob{
+			used:  90,
+			total: 100,
+			candidates: []*blob{
 				{id: "linked", accessTime: mockNow.Add(-3 * time.Hour)},
 				{id: "a", size: 40, accessTime: mockOld},
 			},
-			expect: func(t *testing.T, evictions []eviction, err error) {
+			expect: func(t *testing.T, evictions []eviction) {
 				assert := assert.New(t)
-				assert.NoError(err)
 				if assert.Len(evictions, 1) {
 					assert.Equal("a", evictions[0].blob.id)
 				}
 			},
 		},
 		{
-			name:  "never evict more than the cache holds",
-			usage: diskUsage{total: 100, used: 99},
-			lru:   []*blob{{id: "a", size: 5, accessTime: mockOld}},
-			expect: func(t *testing.T, evictions []eviction, err error) {
+			name:       "never evict more than the cache holds",
+			used:       99,
+			total:      100,
+			candidates: []*blob{{id: "a", size: 5, accessTime: mockOld}},
+			expect: func(t *testing.T, evictions []eviction) {
 				assert := assert.New(t)
-				assert.NoError(err)
 				if assert.Len(evictions, 1) {
 					assert.Equal("a", evictions[0].blob.id)
 				}
@@ -593,18 +531,8 @@ func TestGC_watermarkCandidates(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			g := &gc{
-				cfg: mockGCConfig,
-				dir: t.TempDir(),
-				now: func() time.Time { return mockNow },
-				statfs: func(_ string, stat *unix.Statfs_t) error {
-					*stat = unix.Statfs_t{Bsize: 1, Blocks: tc.usage.total, Bavail: tc.usage.total - tc.usage.used}
-					return nil
-				},
-			}
-			g.cfg.Policy.DiskThreshold = tc.threshold
-			evictions, err := g.watermarkCandidates(t.Context(), tc.cached, tc.picked, tc.lru)
-			tc.expect(t, evictions, err)
+			g := &gc{cfg: mockGCConfig}
+			tc.expect(t, g.selectByDiskUsage(t.Context(), tc.used, tc.total, tc.freed, tc.candidates))
 		})
 	}
 }
@@ -618,7 +546,7 @@ func TestGC_Run(t *testing.T) {
 			name: "run a round every interval",
 			expect: func(t *testing.T, g *gc, blob string, failing *atomic.Bool) {
 				assert := assert.New(t)
-				time.Sleep(time.Duration(g.cfg.Interval) - time.Second)
+				time.Sleep(g.cfg.Interval - time.Second)
 				synctest.Wait()
 				assert.FileExists(blob)
 
@@ -628,23 +556,7 @@ func TestGC_Run(t *testing.T) {
 
 				assert.NoError(os.WriteFile(blob, []byte("data"), 0o644))
 				assert.NoError(os.Chtimes(blob, mockOld, mockOld))
-				time.Sleep(time.Duration(g.cfg.Interval))
-				synctest.Wait()
-				assert.NoFileExists(blob)
-			},
-		},
-		{
-			name: "retry a round a starting daemon skipped after the busy interval",
-			expect: func(t *testing.T, g *gc, blob string, failing *atomic.Bool) {
-				assert := assert.New(t)
-				lock := g.DaemonStartLock()
-				lock.Lock()
-				time.Sleep(time.Duration(g.cfg.Interval))
-				synctest.Wait()
-				assert.FileExists(blob)
-
-				lock.Unlock()
-				time.Sleep(busyRetryInterval)
+				time.Sleep(g.cfg.Interval)
 				synctest.Wait()
 				assert.NoFileExists(blob)
 			},
@@ -654,12 +566,12 @@ func TestGC_Run(t *testing.T) {
 			expect: func(t *testing.T, g *gc, blob string, failing *atomic.Bool) {
 				assert := assert.New(t)
 				failing.Store(true)
-				time.Sleep(time.Duration(g.cfg.Interval))
+				time.Sleep(g.cfg.Interval)
 				synctest.Wait()
 				assert.FileExists(blob)
 
 				failing.Store(false)
-				time.Sleep(time.Duration(g.cfg.Interval))
+				time.Sleep(g.cfg.Interval)
 				synctest.Wait()
 				assert.NoFileExists(blob)
 			},
@@ -697,7 +609,6 @@ func TestGC_Run(t *testing.T) {
 				}
 
 				g := New(cfg, s, running, committed).(*gc)
-				g.now = func() time.Time { return mockNow }
 				ctx, cancel := context.WithCancel(t.Context())
 				done := make(chan struct{})
 				go func() {
@@ -713,50 +624,117 @@ func TestGC_Run(t *testing.T) {
 	}
 }
 
-func TestGC_usage(t *testing.T) {
+func TestGC_DaemonStartLock(t *testing.T) {
 	tests := []struct {
-		name      string
-		threshold config.Size
-		dir       func(t *testing.T) string
-		expect    func(t *testing.T, usage diskUsage, err error)
+		name   string
+		expect func(t *testing.T, g *gc, blob string, picked <-chan struct{})
 	}{
 		{
-			name: "usage of the file system holding the cache",
-			dir:  func(t *testing.T) string { return t.TempDir() },
-			expect: func(t *testing.T, usage diskUsage, err error) {
+			name: "wait for a starting daemon before evicting",
+			expect: func(t *testing.T, g *gc, blob string, picked <-chan struct{}) {
 				assert := assert.New(t)
-				assert.NoError(err)
-				assert.NotZero(usage.total)
-				assert.LessOrEqual(usage.used, usage.total)
-			},
-		},
-		{
-			name:      "cached bytes against the disk threshold",
-			threshold: 100,
-			dir:       func(t *testing.T) string { return filepath.Join(t.TempDir(), "missing") },
-			expect: func(t *testing.T, usage diskUsage, err error) {
-				assert := assert.New(t)
-				assert.NoError(err)
-				assert.Equal(diskUsage{total: 100, used: 40}, usage)
-			},
-		},
-		{
-			name: "missing cache dir",
-			dir:  func(t *testing.T) string { return filepath.Join(t.TempDir(), "missing") },
-			expect: func(t *testing.T, usage diskUsage, err error) {
-				assert := assert.New(t)
-				assert.ErrorIs(err, os.ErrNotExist)
-				assert.Zero(usage)
+				lock := g.DaemonStartLock()
+				lock.Lock()
+
+				done := make(chan error, 1)
+				go func() {
+					done <- g.evict(t.Context())
+				}()
+
+				<-picked
+				select {
+				case err := <-done:
+					assert.Failf("evict finished while start lock was held", "err=%v", err)
+				default:
+				}
+				assert.FileExists(blob)
+
+				lock.Unlock()
+				assert.NoError(<-done)
+				assert.NoFileExists(blob)
 			},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			g := &gc{cfg: mockGCConfig, dir: tc.dir(t), statfs: unix.Statfs}
+			cfg := config.New()
+			cfg.RootDir = t.TempDir()
+			cfg.GC = mockGCConfig
+			assert.NoError(t, os.Mkdir(cfg.CacheDir(), 0o700))
+			blob := filepath.Join(cfg.CacheDir(), "a.blob.data")
+			assert.NoError(t, os.WriteFile(blob, []byte("data"), 0o644))
+			assert.NoError(t, os.Chtimes(blob, mockOld, mockOld))
+
+			picked := make(chan struct{})
+			var once sync.Once
+			running := func(context.Context) (map[string]struct{}, error) {
+				once.Do(func() { close(picked) })
+				return map[string]struct{}{}, nil
+			}
+
+			s, err := store.New(filepath.Join(t.TempDir(), "nydusd.db"))
+			if !assert.NoError(t, err) {
+				t.FailNow()
+			}
+			defer s.Close()
+
+			committed := func(context.Context) (map[string]struct{}, error) {
+				return map[string]struct{}{}, nil
+			}
+
+			g := New(cfg, s, running, committed).(*gc)
+			tc.expect(t, g, blob, picked)
+		})
+	}
+}
+
+func TestGC_diskUsage(t *testing.T) {
+	tests := []struct {
+		name      string
+		threshold units.Base2Bytes
+		dir       func(t *testing.T) string
+		expect    func(t *testing.T, used, total uint64, err error)
+	}{
+		{
+			name: "usage of the file system holding the cache",
+			dir:  func(t *testing.T) string { return t.TempDir() },
+			expect: func(t *testing.T, used, total uint64, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.NotZero(total)
+				assert.LessOrEqual(used, total)
+			},
+		},
+		{
+			name:      "cached bytes against the disk threshold",
+			threshold: 100,
+			dir:       func(t *testing.T) string { return filepath.Join(t.TempDir(), "missing") },
+			expect: func(t *testing.T, used, total uint64, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.EqualValues(40, used)
+				assert.EqualValues(100, total)
+			},
+		},
+		{
+			name: "missing cache dir",
+			dir:  func(t *testing.T) string { return filepath.Join(t.TempDir(), "missing") },
+			expect: func(t *testing.T, used, total uint64, err error) {
+				assert := assert.New(t)
+				assert.ErrorIs(err, os.ErrNotExist)
+				assert.Zero(used)
+				assert.Zero(total)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &gc{cfg: mockGCConfig, dir: tc.dir(t)}
 			g.cfg.Policy.DiskThreshold = tc.threshold
-			usage, err := g.usage(40)
-			tc.expect(t, usage, err)
+			used, total, err := g.diskUsage(40)
+			tc.expect(t, used, total, err)
 		})
 	}
 }

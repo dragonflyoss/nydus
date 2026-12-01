@@ -163,7 +163,7 @@ func (f *hostFileConfig) addr() (string, error) {
 	// A server may carry userinfo and these errors reach containerd and pod
 	// events, so they name the redacted URL, and the cause alone when it does
 	// not parse: a url.Error quotes the whole input.
-	u, err := url.Parse(server)
+	parsedURL, err := url.Parse(server)
 	if err != nil {
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) {
@@ -174,26 +174,26 @@ func (f *hostFileConfig) addr() (string, error) {
 	}
 
 	if f.OverridePath {
-		return "", fmt.Errorf("server %q: override_path is not supported by nydus: %w", u.Redacted(), errdefs.ErrNotImplemented)
+		return "", fmt.Errorf("server %q: override_path is not supported by nydus: %w", parsedURL.Redacted(), errdefs.ErrNotImplemented)
 	}
 
-	if u.Host == "" {
-		return "", fmt.Errorf("server %q has no host: %w", u.Redacted(), errdefs.ErrInvalidArgument)
+	if parsedURL.Host == "" {
+		return "", fmt.Errorf("server %q has no host: %w", parsedURL.Redacted(), errdefs.ErrInvalidArgument)
 	}
 
 	// containerd reaches Docker Hub through the [host] table its docs put
 	// beside this server; a daemon reads from the server alone.
-	host := u.Host
+	host := parsedURL.Host
 	if host == DockerHubHost {
 		host = dockerHubRegistryHost
 	}
 
 	prefix := ""
-	if u.Path != "" {
-		prefix = strings.TrimSuffix(strings.TrimSuffix(path.Clean(u.Path), "/v2"), "/")
+	if parsedURL.Path != "" {
+		prefix = strings.TrimSuffix(strings.TrimSuffix(path.Clean(parsedURL.Path), "/v2"), "/")
 	}
 
-	return u.Scheme + "://" + host + prefix, nil
+	return parsedURL.Scheme + "://" + host + prefix, nil
 }
 
 // caCerts returns the ca key, a string or a string array, as a slice.
@@ -206,12 +206,12 @@ func (f *hostFileConfig) caCerts() ([]string, error) {
 	case []any:
 		cas := make([]string, 0, len(ca))
 		for _, item := range ca {
-			s, ok := item.(string)
+			cert, ok := item.(string)
 			if !ok {
 				return nil, fmt.Errorf("decode ca: unexpected %T in list", item)
 			}
 
-			cas = append(cas, s)
+			cas = append(cas, cert)
 		}
 
 		return cas, nil

@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/alecthomas/units"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -31,7 +32,7 @@ func TestConfig_Watch(t *testing.T) {
 			expect: func(t *testing.T, reloaded []*Config) {
 				assert := assert.New(t)
 				assert.Len(reloaded, 1)
-				assert.Equal(Size(4<<30), reloaded[0].Cgroup.MemoryMax)
+				assert.Equal(4*units.GiB, reloaded[0].Cgroup.MemoryMax)
 			},
 		},
 		{
@@ -41,7 +42,7 @@ func TestConfig_Watch(t *testing.T) {
 			expect: func(t *testing.T, reloaded []*Config) {
 				assert := assert.New(t)
 				assert.Len(reloaded, 1)
-				assert.Equal(Size(4<<30), reloaded[0].Cgroup.MemoryMax)
+				assert.Equal(4*units.GiB, reloaded[0].Cgroup.MemoryMax)
 			},
 		},
 		{

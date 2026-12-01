@@ -10,7 +10,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -18,32 +17,32 @@ import (
 )
 
 const (
-	// blobDataSuffix names a blob's sparse decoded data.
-	blobDataSuffix = ".blob.data"
+	// BlobDataSuffix names a blob's sparse decoded data.
+	BlobDataSuffix = ".blob.data"
 
 	// BlobMetaSuffix names a blob's chunk table, in the cache and in the
 	// image dir of a bootstrap layer.
 	BlobMetaSuffix = ".blob.meta"
 
-	// groupMapSuffix names a blob's chunk group bitmap.
-	groupMapSuffix = ".group.map"
+	// GroupMapSuffix names a blob's chunk group bitmap.
+	GroupMapSuffix = ".group.map"
 
-	// prefetchLockSuffix names the lock a daemon holds while prefetching a
+	// PrefetchLockSuffix names the lock a daemon holds while prefetching a
 	// blob.
-	prefetchLockSuffix = ".prefetch.lock"
+	PrefetchLockSuffix = ".prefetch.lock"
 
 	// TempMetaPrefix prefixes the temporary file of a blob meta being written
-	// into the cache, by nydus or by a daemon start, which GC sweeps once a
-	// crash left it behind, refer to nydus-storage/src/cache/local.rs.
+	// into the cache, which GC sweeps once a crash left it behind.
 	TempMetaPrefix = ".blob-meta-"
+)
 
+const (
 	// blockSize is the unit of stat's block count.
 	blockSize = 512
 )
 
-// blobSuffixes are the cache files of one blob, refer to the Bootstrap plus
-// blob-dir mount section of docs/nydus.md.
-var blobSuffixes = []string{blobDataSuffix, BlobMetaSuffix, groupMapSuffix, prefetchLockSuffix}
+// blobSuffixes are the cache files of one blob.
+var blobSuffixes = []string{BlobDataSuffix, BlobMetaSuffix, GroupMapSuffix, PrefetchLockSuffix}
 
 // blob is one blob's cache files.
 type blob struct {
@@ -64,10 +63,10 @@ type blob struct {
 	accessTime time.Time
 }
 
-// add adds a cache file to the blob. Its allocated blocks count, since data
+// addFile adds a cache file to the blob. Its allocated blocks count, since data
 // files are sparse; a file linked elsewhere, a blob meta shared with its
 // bootstrap layer, frees nothing.
-func (b *blob) add(path string, info os.FileInfo) {
+func (b *blob) addFile(path string, info os.FileInfo) {
 	b.files = append(b.files, path)
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
 		if stat.Nlink <= 1 {
@@ -82,21 +81,21 @@ func (b *blob) add(path string, info os.FileInfo) {
 	}
 }
 
-// lockPrefetch takes the blob's prefetch lock without blocking, so no daemon
-// prefetches it while it is evicted. It reports false when a daemon holds the
-// lock; an absent lock file is free.
-func (b *blob) lockPrefetch(dir string) (func(), bool, error) {
-	f, err := os.Open(filepath.Join(dir, b.id+prefetchLockSuffix))
+// tryLockPrefetch tries to take the blob's prefetch lock without blocking, so
+// no daemon prefetches it while it is evicted. It returns nil and true when no
+// lock file exists, or false when a daemon holds the lock.
+func (b *blob) tryLockPrefetch(dir string) (*os.File, bool, error) {
+	file, err := os.Open(filepath.Join(dir, b.id+PrefetchLockSuffix))
 	if errors.Is(err, os.ErrNotExist) {
-		return func() {}, true, nil
+		return nil, true, nil
 	}
 
 	if err != nil {
 		return nil, false, err
 	}
 
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		f.Close()
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		file.Close()
 		if errors.Is(err, unix.EWOULDBLOCK) {
 			return nil, false, nil
 		}
@@ -104,20 +103,5 @@ func (b *blob) lockPrefetch(dir string) (func(), bool, error) {
 		return nil, false, err
 	}
 
-	return func() { f.Close() }, true, nil
-}
-
-// cacheFile is the name of a file in the blob cache.
-type cacheFile string
-
-// blobID returns the ID of the blob the file belongs to, false for a file of
-// no blob.
-func (f cacheFile) blobID() (string, bool) {
-	for _, suffix := range blobSuffixes {
-		if id, ok := strings.CutSuffix(string(f), suffix); ok && id != "" {
-			return id, true
-		}
-	}
-
-	return "", false
+	return file, true, nil
 }

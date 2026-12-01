@@ -383,7 +383,7 @@ func TestInstaller_Run(t *testing.T) {
 			t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
 			t.Setenv("KUBERNETES_SERVICE_PORT", "443")
 			cfg.Installer.ServiceAccountPath = t.TempDir()
-			cfg.Installer.SyncInterval = config.Duration(10 * time.Millisecond)
+			cfg.Installer.SyncInterval = 10 * time.Millisecond
 			cfg.Installer.Registries.Enable = true
 			cfg.Keychain.KubeSecret.Enable = tc.kubeSecret
 			assert.NoError(t, os.CopyFS(cfg.Installer.ServiceAccountPath, mockServiceAccount))

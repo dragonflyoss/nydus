@@ -168,8 +168,8 @@ func New(path string) (Store, error) {
 			return fmt.Errorf("create bucket %s: %w", bucketKeyV1, err)
 		}
 
-		if v := root.Get(bucketKeyDBVersion); v != nil {
-			version, err := strconv.Atoi(string(v))
+		if rawVersion := root.Get(bucketKeyDBVersion); rawVersion != nil {
+			version, err := strconv.Atoi(string(rawVersion))
 			if err != nil {
 				return fmt.Errorf("decode schema version: %w", err)
 			}
@@ -262,14 +262,14 @@ func (s *store) ListDaemons() ([]*Daemon, error) {
 // PutBlobs creates or replaces blobs, all in one transaction.
 func (s *store) PutBlobs(blobs []*Blob) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
-		b := s.bucket(tx, bucketKeyBlobs)
+		bucket := s.bucket(tx, bucketKeyBlobs)
 		for _, blob := range blobs {
 			value, err := json.Marshal(blob)
 			if err != nil {
 				return fmt.Errorf("encode blob %s: %w", blob.ID, err)
 			}
 
-			if err := b.Put([]byte(blob.ID), value); err != nil {
+			if err := bucket.Put([]byte(blob.ID), value); err != nil {
 				return fmt.Errorf("put blob %s: %w", blob.ID, err)
 			}
 		}
@@ -322,9 +322,9 @@ func (s *store) ListBlobs() ([]*Blob, error) {
 // DeleteBlobs deletes the blobs of the IDs.
 func (s *store) DeleteBlobs(ids []string) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
-		b := s.bucket(tx, bucketKeyBlobs)
+		bucket := s.bucket(tx, bucketKeyBlobs)
 		for _, id := range ids {
-			if err := b.Delete([]byte(id)); err != nil {
+			if err := bucket.Delete([]byte(id)); err != nil {
 				return fmt.Errorf("delete blob %s: %w", id, err)
 			}
 		}

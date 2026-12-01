@@ -110,43 +110,43 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		}
 	}
 
-	s := &Server{
+	server := &Server{
 		cfg:     cfg,
 		systemd: systemd.New(),
 	}
 
 	// Initialize the store.
 	var err error
-	s.store, err = store.New(filepath.Join(cfg.RootDir, "nydusd.db"))
+	server.store, err = store.New(filepath.Join(cfg.RootDir, "nydusd.db"))
 	if err != nil {
 		return nil, err
 	}
 
 	// Initialize the keychain.
-	s.keychain = keychain.New(cfg)
+	server.keychain = keychain.New(cfg)
 
 	// Initialize the GC and the file system, which need each other: the GC
 	// asks for the blobs of running daemons, a starting daemon holds the
 	// GC's start lock.
-	s.gc = gc.New(cfg, s.store,
-		func(ctx context.Context) (map[string]struct{}, error) { return s.fileSystem.RunningBlobs(ctx) },
-		func(ctx context.Context) (map[string]struct{}, error) { return s.snapshotter.CommittedBlobs(ctx) },
+	server.gc = gc.New(cfg, server.store,
+		func(ctx context.Context) (map[string]struct{}, error) { return server.fileSystem.RunningBlobs(ctx) },
+		func(ctx context.Context) (map[string]struct{}, error) { return server.snapshotter.CommittedBlobs(ctx) },
 	)
 
-	s.fileSystem, err = fs.New(ctx, cfg, s.systemd, s.store, s.keychain, s.gc.DaemonStartLock())
+	server.fileSystem, err = fs.New(ctx, cfg, server.systemd, server.store, server.keychain, server.gc.DaemonStartLock())
 	if err != nil {
 		return nil, fmt.Errorf("init nydus file system: %w", err)
 	}
 
 	// Initialize the snapshotter.
-	s.snapshotter, err = snapshot.New(cfg.RootDir, s.fileSystem)
+	server.snapshotter, err = snapshot.New(cfg.RootDir, server.fileSystem)
 	if err != nil {
 		return nil, fmt.Errorf("init snapshotter: %w", err)
 	}
 
 	// Initialize the metrics server if metrics is enabled.
 	if cfg.Metrics.Addr != "" {
-		s.metricsServer, err = metrics.NewServer(cfg.Metrics.Addr, s.fileSystem)
+		server.metricsServer, err = metrics.NewServer(cfg.Metrics.Addr, server.fileSystem)
 		if err != nil {
 			return nil, err
 		}
@@ -154,26 +154,26 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 
 	// Initialize the health server, which answers NOT_SERVING until the
 	// registry credentials are synced.
-	s.healthServer = health.NewServer()
-	s.healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_NOT_SERVING)
+	server.healthServer = health.NewServer()
+	server.healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_NOT_SERVING)
 
 	// Initialize the gRPC server. It matches containerd's proxy client
 	// limits, and lets Stop wait for in-flight handlers before the stores
 	// close. The preheat and health services share its socket.
-	s.grpcServer = grpc.NewServer(
+	server.grpcServer = grpc.NewServer(
 		grpc.MaxRecvMsgSize(defaults.DefaultMaxRecvMsgSize),
 		grpc.MaxSendMsgSize(defaults.DefaultMaxSendMsgSize),
 		grpc.WaitForHandlers(true),
 	)
-	snapshotsapi.RegisterSnapshotsServer(s.grpcServer, snapshotservice.FromSnapshotter(s.snapshotter))
-	resolver := preheat.NewResolver(cfg.Containerd.Addr, s.snapshotter)
-	nydussnapshotterv1.RegisterNydusSnapshotterServer(s.grpcServer, preheat.NewService(resolver, s.fileSystem))
-	grpc_health_v1.RegisterHealthServer(s.grpcServer, s.healthServer)
+	snapshotsapi.RegisterSnapshotsServer(server.grpcServer, snapshotservice.FromSnapshotter(server.snapshotter))
+	resolver := preheat.NewResolver(cfg.Containerd.Addr, server.snapshotter)
+	nydussnapshotterv1.RegisterNydusSnapshotterServer(server.grpcServer, preheat.NewService(resolver, server.fileSystem))
+	grpc_health_v1.RegisterHealthServer(server.grpcServer, server.healthServer)
 
 	// Initialize the context of the background workers.
-	s.ctx, s.cancel = context.WithCancel(ctx)
+	server.ctx, server.cancel = context.WithCancel(ctx)
 
-	return s, nil
+	return server, nil
 }
 
 // Serve starts the snapshotter server.

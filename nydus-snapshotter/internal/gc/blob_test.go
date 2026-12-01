@@ -17,7 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestBlob_add(t *testing.T) {
+func TestBlob_addFile(t *testing.T) {
 	tests := []struct {
 		name   string
 		link   bool
@@ -73,17 +73,17 @@ func TestBlob_add(t *testing.T) {
 			}
 
 			b := &blob{id: "a"}
-			b.add(path, tc.info(t, path))
+			b.addFile(path, tc.info(t, path))
 			assert.Equal(t, []string{path}, b.files)
 			tc.expect(t, b)
 		})
 	}
 }
 
-func TestCacheFile_blobID(t *testing.T) {
+func TestGC_blobID(t *testing.T) {
 	tests := []struct {
 		name   string
-		file   cacheFile
+		file   string
 		expect func(t *testing.T, id string, ok bool)
 	}{
 		{
@@ -144,7 +144,7 @@ func TestCacheFile_blobID(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			id, ok := tc.file.blobID()
+			id, ok := (&gc{}).blobID(tc.file)
 			tc.expect(t, id, ok)
 		})
 	}

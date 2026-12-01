@@ -619,7 +619,7 @@ func TestInstaller_Run_nodeLabel(t *testing.T) {
 			client := fake.NewClientset(mockNode)
 			cfg := config.New()
 			assert.NoError(t, cfg.Load(config.DefaultPath))
-			cfg.Installer.SyncInterval = config.Duration(10 * time.Millisecond)
+			cfg.Installer.SyncInterval = 10 * time.Millisecond
 			cfg.Installer.Registries.Enable = true
 			i, err := New(cfg, mockSystemd)
 			if err != nil {

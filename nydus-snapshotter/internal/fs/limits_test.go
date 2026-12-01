@@ -146,7 +146,7 @@ func TestFileSystem_Reload(t *testing.T) {
 			cfg.RuntimeDir = filepath.Join(root, "run")
 			cfg.Registry.ConfigPath = ""
 			cfg.Nydusd.Binary = filepath.Join(root, "nydus")
-			cfg.Nydusd.MountTimeout = config.Duration(2 * time.Second)
+			cfg.Nydusd.MountTimeout = 2 * time.Second
 			cfg.Cgroup = config.CgroupConfig{Slice: config.DefaultCgroupSlice}
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
@@ -170,9 +170,54 @@ func TestFileSystem_Reload(t *testing.T) {
 
 			next := *cfg
 			next.Cgroup.MemoryMax = 4 << 30
-			next.Cgroup.CPUQuota = 200
+			next.Cgroup.CPUs = 2
 			next.Cgroup.Daemon.MemoryHigh = 1 << 30
 			tc.expect(t, f, f.Reload(t.Context(), &next))
+		})
+	}
+}
+
+func TestCPUQuotaPerSecUSec(t *testing.T) {
+	tests := []struct {
+		name   string
+		cpus   float64
+		expect uint64
+	}{
+		{
+			name:   "no limit",
+			cpus:   0,
+			expect: 0,
+		},
+		{
+			name:   "minimum granularity",
+			cpus:   0.01,
+			expect: 10_000,
+		},
+		{
+			name:   "one CPU",
+			cpus:   1,
+			expect: 1_000_000,
+		},
+		{
+			name:   "fractional CPU without float drift",
+			cpus:   1.1,
+			expect: 1_100_000,
+		},
+		{
+			name:   "one and a half CPUs",
+			cpus:   1.5,
+			expect: 1_500_000,
+		},
+		{
+			name:   "four CPUs",
+			cpus:   4,
+			expect: 4_000_000,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expect, cpuQuotaPerSecUSec(tc.cpus))
 		})
 	}
 }

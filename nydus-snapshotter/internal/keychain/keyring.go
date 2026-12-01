@@ -99,12 +99,12 @@ func (c *credential) basic() string {
 
 	username, password := c.Username, c.Password
 	if c.Auth != "" {
-		u, p, err := c.decode()
+		decodedUsername, decodedPassword, err := c.decode()
 		if err != nil {
 			return ""
 		}
 
-		username, password = u, p
+		username, password = decodedUsername, decodedPassword
 	}
 
 	if username == "" {

@@ -55,10 +55,10 @@ cgroup:
   slice: system-nydusd.slice
   memory_max: 8GiB
   memory_high: 6GiB
-  cpu_quota: 400%
+  cpus: 4
   daemon:
     memory_high: 1GiB
-    cpu_quota: 100%
+    cpus: 1
 gc:
   interval: 15m
   policy:

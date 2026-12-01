@@ -28,37 +28,37 @@ func (*fuseDriver) Name() string {
 }
 
 // Args returns the daemon's arguments after the nydus binary.
-func (*fuseDriver) Args(d *Daemon) []string {
-	record := d.Record
+func (*fuseDriver) Args(daemon *Daemon) []string {
+	record := daemon.Record
 	return []string{
 		"fuse",
 		"--bootstrap", record.BootstrapPath,
-		"--config", d.ConfigPath,
+		"--config", daemon.ConfigPath,
 		"--mountpoint", record.Mountpoint,
 		"--apiserver", "unix://" + record.SocketPath,
-		"--log-level", d.LogLevel,
+		"--log-level", daemon.LogLevel,
 		"--log-journald",
-		"--fsname", "nydus-" + d.id.Short(),
+		"--fsname", "nydus-" + daemon.id.Short(),
 	}
 }
 
 // Mounted reports whether the daemon's mount is in place. mountinfo lists
 // resolved paths, so the mountpoint's parent is resolved first; never the
 // mountpoint itself, whose lstat fails or hangs on a dead FUSE server.
-func (*fuseDriver) Mounted(d *Daemon) (bool, error) {
-	parent, err := filepath.EvalSymlinks(filepath.Dir(d.Record.Mountpoint))
+func (*fuseDriver) Mounted(daemon *Daemon) (bool, error) {
+	parent, err := filepath.EvalSymlinks(filepath.Dir(daemon.Record.Mountpoint))
 	if err != nil {
 		return false, fmt.Errorf("resolve mountpoint: %w", err)
 	}
 
-	mountpoint := filepath.Join(parent, filepath.Base(d.Record.Mountpoint))
+	mountpoint := filepath.Join(parent, filepath.Base(daemon.Record.Mountpoint))
 	mounts, err := mountinfo.GetMounts(mountinfo.SingleEntryFilter(mountpoint))
 	if err != nil {
 		return false, fmt.Errorf("read mountinfo: %w", err)
 	}
 
-	for _, m := range mounts {
-		if m.FSType == "fuse" || strings.HasPrefix(m.FSType, "fuse.") {
+	for _, mount := range mounts {
+		if mount.FSType == "fuse" || strings.HasPrefix(mount.FSType, "fuse.") {
 			return true, nil
 		}
 	}
@@ -69,16 +69,16 @@ func (*fuseDriver) Mounted(d *Daemon) (bool, error) {
 // Unmount detaches what the daemon's mount left behind once the daemon
 // stopped, a stale mount included; an absent mount is not an error. A lazy
 // detach never blocks on a dead FUSE server.
-func (*fuseDriver) Unmount(d *Daemon) error {
+func (*fuseDriver) Unmount(daemon *Daemon) error {
 	// Detach every stacked mount, until none is left.
 	for {
-		err := unix.Unmount(d.Record.Mountpoint, unix.MNT_DETACH)
+		err := unix.Unmount(daemon.Record.Mountpoint, unix.MNT_DETACH)
 		if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOENT) {
 			return nil
 		}
 
 		if err != nil {
-			return fmt.Errorf("unmount %s: %w", d.Record.Mountpoint, err)
+			return fmt.Errorf("unmount %s: %w", daemon.Record.Mountpoint, err)
 		}
 	}
 }

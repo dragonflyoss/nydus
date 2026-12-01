@@ -7,6 +7,7 @@
 package keychain
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -63,7 +64,7 @@ type kubeSecretProvider struct {
 // informer.RunWithContext. The label selector is validated by config.
 // onCredentialChange is called from the informer's handler goroutine.
 func newKubeSecretProvider(client kubernetes.Interface, labelSelector string, onCredentialChange func()) (*kubeSecretProvider, error) {
-	k := &kubeSecretProvider{
+	provider := &kubeSecretProvider{
 		onCredentialChange: onCredentialChange,
 		secrets:            make(map[string]*secret),
 	}
@@ -74,19 +75,19 @@ func newKubeSecretProvider(client kubernetes.Interface, labelSelector string, on
 			options.LabelSelector = labelSelector
 		}),
 	)
-	k.informer = factory.Core().V1().Secrets().Informer()
+	provider.informer = factory.Core().V1().Secrets().Informer()
 
-	registration, err := k.informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    k.onAdd,
-		UpdateFunc: k.onUpdate,
-		DeleteFunc: k.onDelete,
+	registration, err := provider.informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    provider.onAdd,
+		UpdateFunc: provider.onUpdate,
+		DeleteFunc: provider.onDelete,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("add secret event handler: %w", err)
 	}
 
-	k.synced = registration.HasSynced
-	return k, nil
+	provider.synced = registration.HasSynced
+	return provider, nil
 }
 
 // hasDataFields reports whether a managedFields field set owns the secret's
@@ -135,14 +136,14 @@ func (k *kubeSecretProvider) onDelete(obj any) {
 
 // onAdd parses a secret and keeps it, or forgets it when malformed.
 func (k *kubeSecretProvider) onAdd(obj any) {
-	s, ok := obj.(*corev1.Secret)
+	kubeSecret, ok := obj.(*corev1.Secret)
 	if !ok {
 		return
 	}
 
-	key := s.Namespace + "/" + s.Name
-	data, ok := s.Data[corev1.DockerConfigJsonKey]
-	if !ok || s.Type != corev1.SecretTypeDockerConfigJson {
+	key := kubeSecret.Namespace + "/" + kubeSecret.Name
+	data, ok := kubeSecret.Data[corev1.DockerConfigJsonKey]
+	if !ok || kubeSecret.Type != corev1.SecretTypeDockerConfigJson {
 		log.L.WithFields(log.Fields{"secret": key, "key": corev1.DockerConfigJsonKey}).Warn("skip secret without key")
 		k.setSecret(key, nil)
 		return
@@ -157,15 +158,15 @@ func (k *kubeSecretProvider) onAdd(obj any) {
 		return
 	}
 
-	k.setSecret(key, &secret{key: key, updatedAt: k.updatedAt(s), auths: cfg.Auths})
+	k.setSecret(key, &secret{key: key, updatedAt: k.updatedAt(kubeSecret), auths: cfg.Auths})
 }
 
 // updatedAt returns when a secret's data last changed: the newest time of
 // managedFields entries that own data or stringData, which unlike event order
 // survives a restart, or its creation when no manager tracks it.
-func (k *kubeSecretProvider) updatedAt(s *corev1.Secret) time.Time {
-	updatedAt := s.CreationTimestamp.Time
-	for _, entry := range s.ManagedFields {
+func (k *kubeSecretProvider) updatedAt(secret *corev1.Secret) time.Time {
+	updatedAt := secret.CreationTimestamp.Time
+	for _, entry := range secret.ManagedFields {
 		if !k.hasDataFields(entry.FieldsV1) {
 			continue
 		}
@@ -181,12 +182,12 @@ func (k *kubeSecretProvider) updatedAt(s *corev1.Secret) time.Time {
 // setSecret replaces the secret of a namespace/name key, nil to forget it, and
 // calls onCredentialChange. The secrets of the initial list are reported
 // together once it is complete, by whoever waits for synced.
-func (k *kubeSecretProvider) setSecret(key string, s *secret) {
+func (k *kubeSecretProvider) setSecret(key string, entry *secret) {
 	k.mu.Lock()
-	if s == nil {
+	if entry == nil {
 		delete(k.secrets, key)
 	} else {
-		k.secrets[key] = s
+		k.secrets[key] = entry
 	}
 
 	k.keyring = nil
@@ -205,16 +206,12 @@ func (k *kubeSecretProvider) lookup(target registryKey) []credential {
 
 	if k.keyring == nil {
 		secrets := slices.SortedFunc(maps.Values(k.secrets), func(a, b *secret) int {
-			if c := b.updatedAt.Compare(a.updatedAt); c != 0 {
-				return c
-			}
-
-			return strings.Compare(a.key, b.key)
+			return cmp.Or(b.updatedAt.Compare(a.updatedAt), strings.Compare(a.key, b.key))
 		})
 
 		k.keyring = newKeyring()
-		for _, s := range secrets {
-			k.keyring.add("secret "+s.key, s.auths)
+		for _, secret := range secrets {
+			k.keyring.add("secret "+secret.key, secret.auths)
 		}
 	}
 

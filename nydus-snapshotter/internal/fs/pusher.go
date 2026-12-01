@@ -39,17 +39,17 @@ const (
 func (f *fileSystem) Run(ctx context.Context) {
 	// A start is over, one way or the other, within the bound of a Mount.
 	cfg := f.cfg.Load()
-	p := newPusher(f.keychain, f.store, f.newClient, f.mountTimeout(cfg))
+	pusher := newPusher(f.keychain, f.store, f.newClient, f.mountTimeout(cfg))
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
 	// Only the credentials of kube_secret change behind the snapshotter.
 	if cfg.Keychain.KubeSecret.Enable {
-		wg.Go(func() { f.keychain.Run(ctx, p.enqueue) })
+		wg.Go(func() { f.keychain.Run(ctx, pusher.enqueue) })
 	}
 
 	wg.Go(func() { f.runPreheats(ctx) })
-	p.run(ctx)
+	pusher.run(ctx)
 }
 
 // pushRecord is a credential one daemon accepted or rejected.
@@ -90,11 +90,11 @@ type pusher struct {
 }
 
 // newPusher returns a pusher that sends the credentials keychain resolves to
-// the daemons recorded in s. A daemon start takes at most startTimeout.
-func newPusher(keychain keychain.Keychain, s store.Store, newClient func(socket string) nydusd.Client, startTimeout time.Duration) *pusher {
+// the daemons recorded in store. A daemon start takes at most startTimeout.
+func newPusher(keychain keychain.Keychain, store store.Store, newClient func(socket string) nydusd.Client, startTimeout time.Duration) *pusher {
 	return &pusher{
 		keychain:     keychain,
-		store:        s,
+		store:        store,
 		newClient:    newClient,
 		queue:        workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]()),
 		pushed:       make(map[string]pushRecord),
@@ -271,10 +271,10 @@ func (p *pusher) daemonStarting(record *store.Daemon) bool {
 }
 
 // recordPush keeps the credential a daemon accepted or rejected.
-func (p *pusher) recordPush(chainID string, r pushRecord) {
+func (p *pusher) recordPush(chainID string, record pushRecord) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.pushed[chainID] = r
+	p.pushed[chainID] = record
 }
 
 // forgetPush drops the record of a daemon, so the next credential is sent.

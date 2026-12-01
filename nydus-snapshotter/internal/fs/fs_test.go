@@ -284,8 +284,8 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert.Equal(cfg.Nydusd.Binary, unit.ExecStart[0])
 				assert.Contains(unit.Before, "containerd.service")
 				assert.True(unit.Notify)
-				assert.Equal(time.Duration(cfg.Nydusd.MountTimeout), unit.TimeoutStart)
-				assert.Equal(time.Duration(config.DefaultNydusdWatchdogTimeout), unit.Watchdog)
+				assert.Equal(cfg.Nydusd.MountTimeout, unit.TimeoutStart)
+				assert.Equal(config.DefaultNydusdWatchdogTimeout, unit.Watchdog)
 				assert.NotContains(strings.Join(unit.ExecStart, " "), mockCredential)
 			},
 		},
@@ -478,7 +478,7 @@ func TestFileSystem_Mount(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
 				cfg := *f.cfg.Load()
-				cfg.Nydusd.MountTimeout = config.Duration(100 * time.Millisecond)
+				cfg.Nydusd.MountTimeout = 100 * time.Millisecond
 				f.cfg.Store(&cfg)
 				id := mockID
 				assert.NoError(f.locker.Lock(t.Context(), id))
@@ -884,7 +884,7 @@ func TestFileSystem_Mount(t *testing.T) {
 			cfg.RuntimeDir = filepath.Join(root, "run")
 			cfg.Registry.ConfigPath = ""
 			cfg.Nydusd.Binary = filepath.Join(root, "nydus")
-			cfg.Nydusd.MountTimeout = config.Duration(2 * time.Second)
+			cfg.Nydusd.MountTimeout = 2 * time.Second
 			cfg.Cgroup = config.CgroupConfig{Slice: config.DefaultCgroupSlice}
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
@@ -1296,7 +1296,7 @@ func TestFileSystem_Release(t *testing.T) {
 			cfg.RuntimeDir = filepath.Join(root, "run")
 			cfg.Registry.ConfigPath = ""
 			cfg.Nydusd.Binary = filepath.Join(root, "nydus")
-			cfg.Nydusd.MountTimeout = config.Duration(2 * time.Second)
+			cfg.Nydusd.MountTimeout = 2 * time.Second
 			cfg.Cgroup = config.CgroupConfig{Slice: config.DefaultCgroupSlice}
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
@@ -1425,7 +1425,7 @@ func TestFileSystem_MountRelease(t *testing.T) {
 			cfg.RuntimeDir = filepath.Join(root, "run")
 			cfg.Registry.ConfigPath = ""
 			cfg.Nydusd.Binary = filepath.Join(root, "nydus")
-			cfg.Nydusd.MountTimeout = config.Duration(2 * time.Second)
+			cfg.Nydusd.MountTimeout = 2 * time.Second
 			cfg.Cgroup = config.CgroupConfig{Slice: config.DefaultCgroupSlice}
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
@@ -1532,7 +1532,7 @@ func TestFileSystem_ReleaseConcurrent(t *testing.T) {
 				cfg.RuntimeDir = filepath.Join(root, "run")
 				cfg.Registry.ConfigPath = ""
 				cfg.Nydusd.Binary = filepath.Join(root, "nydus")
-				cfg.Nydusd.MountTimeout = config.Duration(2 * time.Second)
+				cfg.Nydusd.MountTimeout = 2 * time.Second
 				cfg.Cgroup = config.CgroupConfig{Slice: config.DefaultCgroupSlice}
 				assert.NoError(t, os.CopyFS(root, mockRootFS))
 				assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))
@@ -1752,7 +1752,7 @@ func TestFileSystem_RunningBlobs(t *testing.T) {
 			cfg.RuntimeDir = filepath.Join(root, "run")
 			cfg.Registry.ConfigPath = ""
 			cfg.Nydusd.Binary = filepath.Join(root, "nydus")
-			cfg.Nydusd.MountTimeout = config.Duration(2 * time.Second)
+			cfg.Nydusd.MountTimeout = 2 * time.Second
 			cfg.Cgroup = config.CgroupConfig{Slice: config.DefaultCgroupSlice}
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))

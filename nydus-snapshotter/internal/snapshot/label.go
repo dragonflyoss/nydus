@@ -133,10 +133,10 @@ func (m idMapping) rootID() (int, error) {
 		return 0, nil
 	}
 
-	for r := range strings.SplitSeq(string(m), ",") {
+	for entry := range strings.SplitSeq(string(m), ",") {
 		var containerID, hostID, size uint32
-		if _, err := fmt.Sscanf(r, "%d:%d:%d", &containerID, &hostID, &size); err != nil {
-			return 0, fmt.Errorf("parse id mapping %q: %w", r, errdefs.ErrInvalidArgument)
+		if _, err := fmt.Sscanf(entry, "%d:%d:%d", &containerID, &hostID, &size); err != nil {
+			return 0, fmt.Errorf("parse id mapping %q: %w", entry, errdefs.ErrInvalidArgument)
 		}
 
 		if containerID == 0 && size > 0 {

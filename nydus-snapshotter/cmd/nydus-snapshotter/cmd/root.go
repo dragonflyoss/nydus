@@ -94,23 +94,23 @@ func initConfig() {
 func runNydusSnapshotter(ctx context.Context, cfg *config.Config) error {
 	log.G(ctx).WithField("version", version.String()).Info("starting nydus-snapshotter")
 
-	s, err := server.New(ctx, cfg)
+	srv, err := server.New(ctx, cfg)
 	if err != nil {
 		return err
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- s.Serve()
+		errCh <- srv.Serve()
 	}()
 
 	select {
 	case err := <-errCh:
-		s.Stop()
+		srv.Stop()
 		return err
 	case <-ctx.Done():
 		log.G(ctx).Info("stopping nydus-snapshotter")
-		s.Stop()
+		srv.Stop()
 		return <-errCh
 	}
 }

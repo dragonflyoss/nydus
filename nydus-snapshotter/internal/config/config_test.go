@@ -7,12 +7,14 @@
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/alecthomas/units"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -72,23 +74,23 @@ func TestConfig_Load(t *testing.T) {
 				assert.Equal("debug", cfg.Log.Level)
 				assert.True(cfg.Keychain.KubeSecret.Enable)
 				assert.Equal("app=cr-credential", cfg.Keychain.KubeSecret.LabelSelector)
-				assert.Equal(Duration(20*time.Second), cfg.Nydusd.MountTimeout)
+				assert.Equal(20*time.Second, cfg.Nydusd.MountTimeout)
 				assert.Equal("/run/nydus-other", cfg.Nydusd.Config.RuntimeDir)
 				assert.Equal(NydusdStorageConfig{Dir: "/data/nydus-cache", SkipVerifyChecksums: true, FetchSize: 4 << 20}, cfg.Nydusd.Config.Storage)
 				assert.Equal("/data/nydus-cache", cfg.CacheDir())
-				assert.Equal(NydusdPrefetchConfig{ConcurrentBlobCount: 4, RequestTimeout: Duration(2 * time.Hour), RetryInterval: Duration(3 * time.Hour), Scope: "ondemand"}, cfg.Nydusd.Config.Prefetch)
+				assert.Equal(NydusdPrefetchConfig{ConcurrentBlobCount: 4, RequestTimeout: 2 * time.Hour, RetryInterval: 3 * time.Hour, Scope: "ondemand"}, cfg.Nydusd.Config.Prefetch)
 				assert.Equal("debug", cfg.Nydusd.Log.Level)
-				assert.Equal(Duration(time.Minute), cfg.Nydusd.WatchdogTimeout)
+				assert.Equal(time.Minute, cfg.Nydusd.WatchdogTimeout)
 				assert.Equal("http://dragonfly-scheduler.dragonfly-system.svc:8002", cfg.Nydusd.Config.Backend.Config.Dragonfly.SchedulerEndpoint)
-				assert.Equal(Duration(30*time.Second), cfg.Nydusd.Config.Backend.Config.Dragonfly.RequestTimeout)
-				assert.Equal(Duration(5*time.Second), cfg.Nydusd.Config.Backend.Config.Dragonfly.RequestReadTimeout)
-				assert.Equal(NydusdHTTPConfig{RequestTimeout: Duration(2 * time.Minute), RequestReadTimeout: Duration(10 * time.Second), MaxRetries: 5, Proxy: NydusdProxyConfig{Addr: "http://127.0.0.1:65001"}}, cfg.Nydusd.Config.Backend.Config.HTTP)
-				assert.Equal(NydusdFallbackConfig{RequestTimeout: Duration(45 * time.Second), RequestReadTimeout: Duration(4 * time.Second), MaxRetries: 2, RateLimit: 2}, cfg.Nydusd.Config.Backend.Config.Fallback)
-				assert.Equal(Size(8<<30), cfg.Cgroup.MemoryMax)
-				assert.Equal(CPUQuota(400), cfg.Cgroup.CPUQuota)
-				assert.Equal(uint64(4_000_000), cfg.Cgroup.CPUQuota.PerSecUSec())
-				assert.Equal(Size(1<<30), cfg.Cgroup.Daemon.MemoryHigh)
-				assert.Equal(Duration(720*time.Hour), cfg.GC.Policy.BlobTTL)
+				assert.Equal(30*time.Second, cfg.Nydusd.Config.Backend.Config.Dragonfly.RequestTimeout)
+				assert.Equal(5*time.Second, cfg.Nydusd.Config.Backend.Config.Dragonfly.RequestReadTimeout)
+				assert.Equal(NydusdHTTPConfig{RequestTimeout: 2 * time.Minute, RequestReadTimeout: 10 * time.Second, MaxRetries: 5, Proxy: NydusdProxyConfig{Addr: "http://127.0.0.1:65001"}}, cfg.Nydusd.Config.Backend.Config.HTTP)
+				assert.Equal(NydusdFallbackConfig{RequestTimeout: 45 * time.Second, RequestReadTimeout: 4 * time.Second, MaxRetries: 2, RateLimit: 2}, cfg.Nydusd.Config.Backend.Config.Fallback)
+				assert.Equal(8*units.GiB, cfg.Cgroup.MemoryMax)
+				assert.Equal(4.0, cfg.Cgroup.CPUs)
+				assert.Equal(units.GiB, cfg.Cgroup.Daemon.MemoryHigh)
+				assert.Equal(1.0, cfg.Cgroup.Daemon.CPUs)
+				assert.Equal(720*time.Hour, cfg.GC.Policy.BlobTTL)
 				assert.Equal("testdata/config.yaml", cfg.Path())
 			},
 		},
@@ -142,7 +144,7 @@ nydusd:
 				assert.NoError(err)
 				assert.True(changed)
 				assert.False(restartOnly)
-				assert.Equal(Size(4<<30), cfg.Cgroup.MemoryMax)
+				assert.Equal(4*units.GiB, cfg.Cgroup.MemoryMax)
 				assert.Equal("http://scheduler:8002", cfg.Nydusd.Config.Backend.Config.Dragonfly.SchedulerEndpoint)
 				assert.Equal(5, cfg.Nydusd.Config.Backend.Config.Fallback.RateLimit)
 				assert.Equal(uint64(4<<20), cfg.Nydusd.Config.Storage.FetchSize)
@@ -210,7 +212,7 @@ nydusd:
 				assert.NoError(err)
 				assert.True(changed)
 				assert.True(restartOnly)
-				assert.Equal(Size(4<<30), cfg.Cgroup.MemoryMax)
+				assert.Equal(4*units.GiB, cfg.Cgroup.MemoryMax)
 				assert.Equal(running.Log.Level, cfg.Log.Level)
 			},
 		},
@@ -320,7 +322,7 @@ func TestConfig_Parse(t *testing.T) {
 			expect: func(t *testing.T, cfg *Config, err error) {
 				assert := assert.New(t)
 				assert.ErrorContains(err, "decode config")
-				assert.ErrorContains(err, "parse duration")
+				assert.ErrorContains(err, "time.Duration")
 			},
 		},
 		{
@@ -462,7 +464,7 @@ func TestConfig_Validate(t *testing.T) {
 		},
 		{
 			name:   "mount timeout under a second",
-			mutate: func(cfg *Config) { cfg.Nydusd.MountTimeout = Duration(time.Nanosecond) },
+			mutate: func(cfg *Config) { cfg.Nydusd.MountTimeout = time.Nanosecond },
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
 				assert.ErrorContains(err, "nydusd.mount_timeout must be at least 1s")
@@ -470,7 +472,7 @@ func TestConfig_Validate(t *testing.T) {
 		},
 		{
 			name:   "watchdog timeout a daemon cannot keep",
-			mutate: func(cfg *Config) { cfg.Nydusd.WatchdogTimeout = Duration(time.Second) },
+			mutate: func(cfg *Config) { cfg.Nydusd.WatchdogTimeout = time.Second },
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
 				assert.ErrorContains(err, "nydusd.watchdog_timeout must be 0 or at least 10s")
@@ -510,7 +512,7 @@ func TestConfig_Validate(t *testing.T) {
 		},
 		{
 			name:   "prefetch retry interval that is negative",
-			mutate: func(cfg *Config) { cfg.Nydusd.Config.Prefetch.RetryInterval = Duration(-time.Second) },
+			mutate: func(cfg *Config) { cfg.Nydusd.Config.Prefetch.RetryInterval = -time.Second },
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
 				assert.ErrorContains(err, "nydusd.config.prefetch.retry_interval must not be negative")
@@ -658,6 +660,78 @@ func TestConfig_Validate(t *testing.T) {
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
 				assert.ErrorContains(err, "invalid cgroup.slice")
+			},
+		},
+		{
+			name:   "negative cgroup memory max",
+			mutate: func(cfg *Config) { cfg.Cgroup.MemoryMax = -units.GiB },
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, "cgroup.memory_max must not be negative")
+			},
+		},
+		{
+			name:   "negative cgroup memory high",
+			mutate: func(cfg *Config) { cfg.Cgroup.MemoryHigh = -units.GiB },
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, "cgroup.memory_high must not be negative")
+			},
+		},
+		{
+			name:   "negative daemon memory high",
+			mutate: func(cfg *Config) { cfg.Cgroup.Daemon.MemoryHigh = -units.GiB },
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, "cgroup.daemon.memory_high must not be negative")
+			},
+		},
+		{
+			name:   "cpus disabled",
+			mutate: func(cfg *Config) { cfg.Cgroup.CPUs, cfg.Cgroup.Daemon.CPUs = 0, 0 },
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+			},
+		},
+		{
+			name:   "negative cpus",
+			mutate: func(cfg *Config) { cfg.Cgroup.CPUs = -1 },
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, "cgroup.cpus must be 0 or at least 0.01")
+			},
+		},
+		{
+			name:   "cpus below granularity",
+			mutate: func(cfg *Config) { cfg.Cgroup.Daemon.CPUs = 0.005 },
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, "cgroup.daemon.cpus must be 0 or at least 0.01")
+			},
+		},
+		{
+			name:   "cpus nan",
+			mutate: func(cfg *Config) { cfg.Cgroup.CPUs = math.NaN() },
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, "cgroup.cpus must be 0 or at least 0.01")
+			},
+		},
+		{
+			name:   "cpus out of range",
+			mutate: func(cfg *Config) { cfg.Cgroup.CPUs = math.Inf(1) },
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, "cgroup.cpus is out of range")
+			},
+		},
+		{
+			name:   "negative disk threshold",
+			mutate: func(cfg *Config) { cfg.GC.Policy.DiskThreshold = -units.GiB },
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, "gc.policy.disk_threshold must not be negative")
 			},
 		},
 		{

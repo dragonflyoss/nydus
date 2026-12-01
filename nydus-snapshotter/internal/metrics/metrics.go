@@ -41,9 +41,9 @@ const (
 	// TTL.
 	ReasonTTL = "ttl"
 
-	// ReasonWatermark is the reason for evicting a least recently used blob
-	// over the high watermark.
-	ReasonWatermark = "watermark"
+	// ReasonDiskUsage is the reason for evicting a least recently used blob
+	// over the disk high threshold.
+	ReasonDiskUsage = "disk_usage"
 )
 
 var (
@@ -121,13 +121,13 @@ var (
 	}, labelResult, ResultSuccess, ResultFailure, ResultUnsupported)
 
 	// CacheEvictedBytesTotal counts bytes evicted from the blob cache by
-	// reason: ttl, watermark or orphan.
+	// reason: ttl, disk_usage or orphan.
 	CacheEvictedBytesTotal = newCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Subsystem: "cache",
 		Name:      "evicted_bytes_total",
 		Help:      "Bytes evicted from the blob cache.",
-	}, labelReason, ReasonTTL, ReasonWatermark, ReasonOrphan)
+	}, labelReason, ReasonTTL, ReasonDiskUsage, ReasonOrphan)
 )
 
 // newCounterVec returns a registered counter vector of one label whose known

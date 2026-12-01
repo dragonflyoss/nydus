@@ -531,7 +531,7 @@ func TestFileSystem_Run(t *testing.T) {
 			cfg.RuntimeDir = filepath.Join(root, "run")
 			cfg.Registry.ConfigPath = ""
 			cfg.Nydusd.Binary = filepath.Join(root, "nydus")
-			cfg.Nydusd.MountTimeout = config.Duration(2 * time.Second)
+			cfg.Nydusd.MountTimeout = 2 * time.Second
 			cfg.Cgroup = config.CgroupConfig{Slice: config.DefaultCgroupSlice}
 			cfg.Keychain.KubeSecret.Enable = tc.kubeSecret
 			assert.NoError(t, os.CopyFS(root, mockRootFS))

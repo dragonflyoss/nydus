@@ -602,7 +602,7 @@ func (f *fileSystem) preheatUnit(cfg *config.Config, id daemonID, ref *registry.
 			"--log-level", cfg.Nydusd.Log.Level,
 			"--log-journald",
 		},
-		TimeoutStop:      time.Duration(cfg.Nydusd.MountTimeout),
+		TimeoutStop:      cfg.Nydusd.MountTimeout,
 		LimitNOFILE:      limitNOFILE,
 		SyslogIdentifier: "nydusd-preheat",
 		LogExtraFields:   []string{"NYDUS_CHAIN_ID=" + id.ChainID()},
@@ -653,13 +653,13 @@ func (f *fileSystem) recordPreheatBlobs(ctx context.Context, progress *preheatPr
 	ids := make([]string, 0, len(progress.Blobs))
 	for _, blob := range progress.Blobs {
 		// Blob IDs name cache files, so only sha256 digests count.
-		d, err := digest.Parse(blob.Digest)
-		if err != nil || d.Algorithm() != digest.SHA256 {
+		parsed, err := digest.Parse(blob.Digest)
+		if err != nil || parsed.Algorithm() != digest.SHA256 {
 			continue
 		}
 
-		preheated[d.Encoded()] = blob
-		ids = append(ids, d.Encoded())
+		preheated[parsed.Encoded()] = blob
+		ids = append(ids, parsed.Encoded())
 	}
 
 	f.blobsMu.Lock()
@@ -701,13 +701,13 @@ func (f *fileSystem) removePreheatConfig(ctx context.Context, dir string) {
 }
 
 // readPreheatFile decodes a JSON file of a preheat's directory.
-func (f *fileSystem) readPreheatFile(path string, v any) error {
+func (f *fileSystem) readPreheatFile(path string, value any) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
 
-	if err := json.Unmarshal(data, v); err != nil {
+	if err := json.Unmarshal(data, value); err != nil {
 		return fmt.Errorf("decode %s: %w", path, err)
 	}
 
@@ -716,8 +716,8 @@ func (f *fileSystem) readPreheatFile(path string, v any) error {
 
 // writePreheatFile writes a JSON file of a preheat's directory, replacing
 // it atomically.
-func (f *fileSystem) writePreheatFile(path string, v any) error {
-	data, err := json.Marshal(v)
+func (f *fileSystem) writePreheatFile(path string, value any) error {
+	data, err := json.Marshal(value)
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", path, err)
 	}

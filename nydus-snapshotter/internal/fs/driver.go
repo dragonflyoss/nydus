@@ -21,14 +21,14 @@ type Driver interface {
 	Name() string
 
 	// Args returns the daemon's arguments after the nydus binary.
-	Args(d *Daemon) []string
+	Args(daemon *Daemon) []string
 
 	// Mounted reports whether the daemon's mount is in place.
-	Mounted(d *Daemon) (bool, error)
+	Mounted(daemon *Daemon) (bool, error)
 
 	// Unmount detaches what the daemon's mount left behind once the daemon
 	// stopped, a stale mount included; an absent mount is not an error.
-	Unmount(d *Daemon) error
+	Unmount(daemon *Daemon) error
 }
 
 // newDriver returns the driver of a name.

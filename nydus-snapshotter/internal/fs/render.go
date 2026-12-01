@@ -114,7 +114,7 @@ func (r *renderOptions) render() ([]byte, error) {
 
 // renderDaemonConfig renders the daemon's config, with the keychain's
 // credential, and writes it into the daemon's runtime dir.
-func (f *fileSystem) renderDaemonConfig(ctx context.Context, cfg *config.Config, d *Daemon, ref *registry.Reference, prefetchScope string) error {
+func (f *fileSystem) renderDaemonConfig(ctx context.Context, cfg *config.Config, daemon *Daemon, ref *registry.Reference, prefetchScope string) error {
 	endpoint, err := f.hosts.Resolve(ref.Registry)
 	if err != nil {
 		return err
@@ -125,7 +125,7 @@ func (f *fileSystem) renderDaemonConfig(ctx context.Context, cfg *config.Config,
 		return fmt.Errorf("resolve credential of %s: %w", ref.Name, err)
 	}
 
-	return f.writeNydusConfig(cfg, ref, endpoint, d.RuntimeDir, d.ConfigPath, &renderOptions{
+	return f.writeNydusConfig(cfg, ref, endpoint, daemon.RuntimeDir, daemon.ConfigPath, &renderOptions{
 		auth:          credential,
 		prefetchScope: cmp.Or(prefetchScope, cfg.Nydusd.Config.Prefetch.Scope),
 	})

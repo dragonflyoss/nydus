@@ -66,7 +66,7 @@ func newDockerConfigProvider(path string) *dockerConfigProvider {
 // lookup returns the credentials matching target, or nil without an error when
 // no docker config file exists.
 func (d *dockerConfigProvider) lookup(ctx context.Context, target registryKey) ([]credential, error) {
-	k, err := d.load(ctx)
+	keyring, err := d.load(ctx)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -75,7 +75,7 @@ func (d *dockerConfigProvider) lookup(ctx context.Context, target registryKey) (
 		return nil, err
 	}
 
-	return k.lookup(target), nil
+	return keyring.lookup(target), nil
 }
 
 // load returns the keyring of the first existing file in paths, read again
@@ -126,18 +126,18 @@ func (d *dockerConfigProvider) load(ctx context.Context) (*keyring, error) {
 
 // read reads and indexes the auths of a docker config.json.
 func (d *dockerConfigProvider) read(ctx context.Context, path string) (*dockerConfigFile, error) {
-	f, err := os.Open(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer file.Close()
 
-	info, err := f.Stat()
+	info, err := file.Stat()
 	if err != nil {
 		return nil, err
 	}
 
-	data, err := io.ReadAll(f)
+	data, err := io.ReadAll(file)
 	if err != nil {
 		return nil, err
 	}
@@ -151,12 +151,12 @@ func (d *dockerConfigProvider) read(ctx context.Context, path string) (*dockerCo
 		log.G(ctx).WithField("path", path).Warn("docker config credsStore and credHelpers are unsupported, only auths are read")
 	}
 
-	k := newKeyring()
-	k.add(path, cfg.Auths)
+	keyring := newKeyring()
+	keyring.add(path, cfg.Auths)
 	return &dockerConfigFile{
 		path:    path,
 		size:    info.Size(),
-		keyring: k,
+		keyring: keyring,
 		modTime: info.ModTime(),
 	}, nil
 }

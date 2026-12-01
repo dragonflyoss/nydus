@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/alecthomas/units"
 	"github.com/containerd/containerd/v2/defaults"
 )
 
@@ -38,6 +39,10 @@ const (
 	// keep-alive every half of it, and a shorter one would have systemd kill
 	// a healthy daemon over a scheduling delay.
 	minWatchdogTimeout = 10 * time.Second
+
+	// minCPUs is the smallest non-zero CPU limit: systemd enforces CPUQuota on
+	// a 10ms (1% of one CPU) granularity.
+	minCPUs = 0.01
 )
 
 const (
@@ -84,11 +89,11 @@ const (
 
 	// DefaultNydusdWatchdogTimeout is the default watchdog timeout of a
 	// daemon, the one systemd gives its own daemons.
-	DefaultNydusdWatchdogTimeout = Duration(3 * time.Minute)
+	DefaultNydusdWatchdogTimeout = 3 * time.Minute
 
 	// DefaultNydusdMountTimeout bounds a daemon start, a unit job and a mount
 	// wait.
-	DefaultNydusdMountTimeout = Duration(10 * time.Second)
+	DefaultNydusdMountTimeout = 10 * time.Second
 )
 
 const (
@@ -97,11 +102,11 @@ const (
 
 	// DefaultNydusdHTTPRequestTimeout is nydus's default timeout of a request
 	// to the origin registry, its body included.
-	DefaultNydusdHTTPRequestTimeout = Duration(time.Minute)
+	DefaultNydusdHTTPRequestTimeout = time.Minute
 
 	// DefaultNydusdHTTPRequestReadTimeout is nydus's default read timeout of
 	// a request to the origin registry.
-	DefaultNydusdHTTPRequestReadTimeout = Duration(5 * time.Second)
+	DefaultNydusdHTTPRequestReadTimeout = 5 * time.Second
 
 	// DefaultNydusdHTTPMaxRetries is nydus's default retry count of a request
 	// to the origin registry.
@@ -110,11 +115,11 @@ const (
 	// DefaultNydusdDragonflyRequestTimeout is nydus's default timeout of each
 	// attempt of a request through seed peers, its body included, refer to
 	// the Dragonfly section of docs/nydus.md.
-	DefaultNydusdDragonflyRequestTimeout = Duration(time.Minute)
+	DefaultNydusdDragonflyRequestTimeout = time.Minute
 
 	// DefaultNydusdDragonflyRequestReadTimeout is nydus's default wait of an
 	// on-demand read for a seed peer.
-	DefaultNydusdDragonflyRequestReadTimeout = Duration(5 * time.Second)
+	DefaultNydusdDragonflyRequestReadTimeout = 5 * time.Second
 
 	// DefaultNydusdDragonflyMaxRetries is nydus's default retry count of an
 	// on-demand read through seed peers.
@@ -122,11 +127,11 @@ const (
 
 	// DefaultNydusdFallbackRequestTimeout is nydus's default timeout of a
 	// request the fallback sends to the origin, its body included.
-	DefaultNydusdFallbackRequestTimeout = Duration(time.Minute)
+	DefaultNydusdFallbackRequestTimeout = time.Minute
 
 	// DefaultNydusdFallbackRequestReadTimeout is nydus's default read timeout
 	// of a request the fallback sends to the origin.
-	DefaultNydusdFallbackRequestReadTimeout = Duration(5 * time.Second)
+	DefaultNydusdFallbackRequestReadTimeout = 5 * time.Second
 
 	// DefaultNydusdFallbackMaxRetries is nydus's default retry count of a
 	// request the fallback sends to the origin.
@@ -146,51 +151,50 @@ const (
 
 	// DefaultNydusdPrefetchRequestTimeout is nydus's default timeout of
 	// prefetching one whole blob.
-	DefaultNydusdPrefetchRequestTimeout = Duration(time.Hour)
+	DefaultNydusdPrefetchRequestTimeout = time.Hour
 
 	// DefaultNydusdPrefetchRetryInterval is nydus's default wait before a
 	// failed prefetch read is sent once more.
-	DefaultNydusdPrefetchRetryInterval = Duration(6 * time.Hour)
+	DefaultNydusdPrefetchRetryInterval = 6 * time.Hour
 
 	// DefaultNydusdPrefetchScope is the default prefetch scope of a daemon.
 	DefaultNydusdPrefetchScope = "auto"
 )
 
 const (
-	// DefaultCgroupSlice is the slice daemons run in, named as systemd names
-	// the slice of a service's instances.
+	// DefaultCgroupSlice is the slice daemons run in, which holds their total
+	// budget.
 	DefaultCgroupSlice = "system-nydusd.slice"
 
 	// DefaultCgroupMemoryMax is the default memory.max of all daemons.
-	DefaultCgroupMemoryMax = Size(8 << 30)
+	DefaultCgroupMemoryMax = 8 * units.GiB
 
 	// DefaultCgroupMemoryHigh is the default memory.high of all daemons.
-	DefaultCgroupMemoryHigh = Size(6 << 30)
+	DefaultCgroupMemoryHigh = 6 * units.GiB
 
-	// DefaultCgroupCPUQuota is the default CPU quota of all daemons, four
-	// CPUs.
-	DefaultCgroupCPUQuota = CPUQuota(400)
+	// DefaultCgroupCPUs is the default CPU limit of all daemons, four CPUs.
+	DefaultCgroupCPUs = 4.0
 
 	// DefaultCgroupDaemonMemoryHigh is the default memory.high of one daemon.
-	DefaultCgroupDaemonMemoryHigh = Size(1 << 30)
+	DefaultCgroupDaemonMemoryHigh = units.GiB
 
-	// DefaultCgroupDaemonCPUQuota is the default CPU quota of one daemon, one
-	// CPU. nydus sizes its thread pools by the CPUs it may use, so a daemon
-	// without a quota starts a thread per CPU of the node.
-	DefaultCgroupDaemonCPUQuota = CPUQuota(100)
+	// DefaultCgroupDaemonCPUs is the default CPU limit of one daemon, one CPU.
+	// nydus sizes its thread pools by the CPUs it may use, so a daemon without
+	// a limit starts a thread per CPU of the node.
+	DefaultCgroupDaemonCPUs = 1.0
 )
 
 const (
 	// DefaultGCInterval is the default cache GC interval.
-	DefaultGCInterval = Duration(15 * time.Minute)
+	DefaultGCInterval = 15 * time.Minute
 
 	// DefaultGCBlobTTL is the default cache TTL of an unused blob.
-	DefaultGCBlobTTL = Duration(30 * 24 * time.Hour)
+	DefaultGCBlobTTL = 30 * 24 * time.Hour
 
-	// DefaultGCDiskHighThresholdPercent starts disk watermark eviction.
+	// DefaultGCDiskHighThresholdPercent starts disk usage eviction.
 	DefaultGCDiskHighThresholdPercent = 80
 
-	// DefaultGCDiskLowThresholdPercent stops disk watermark eviction.
+	// DefaultGCDiskLowThresholdPercent stops disk usage eviction.
 	DefaultGCDiskLowThresholdPercent = 60
 )
 
@@ -207,7 +211,7 @@ const (
 
 	// DefaultInstallerSyncInterval is how often the installer syncs, well
 	// within the hour a projected token lives.
-	DefaultInstallerSyncInterval = Duration(time.Minute)
+	DefaultInstallerSyncInterval = time.Minute
 )
 
 var (

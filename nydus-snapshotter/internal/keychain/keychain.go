@@ -66,13 +66,13 @@ type keychain struct {
 
 // New returns a keychain. Nothing is watched until Run.
 func New(cfg *config.Config) Keychain {
-	k := &keychain{
+	kc := &keychain{
 		cfg:                  cfg.Keychain.KubeSecret,
 		dockerConfigProvider: newDockerConfigProvider(cfg.Keychain.DockerConfig.Path),
 	}
 
-	k.kubeClient = k.waitForKubeClient
-	return k
+	kc.kubeClient = kc.waitForKubeClient
+	return kc
 }
 
 // Run watches the kube_secret provider until ctx is done and calls

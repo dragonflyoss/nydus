@@ -5,7 +5,7 @@
  */
 
 // Package gc garbage collects the blob cache shared by nydus daemons, by
-// TTL and disk watermarks.
+// orphan status, TTL, and disk usage thresholds.
 package gc
 
 import (
@@ -29,25 +29,19 @@ import (
 )
 
 const (
-	// recentWindow protects files written lately, which a starting daemon or
-	// a racing pull may be about to use.
-	recentWindow = 5 * time.Minute
-
-	// busyRetryInterval is when a round skipped by a starting daemon retries.
-	busyRetryInterval = 5 * time.Second
+	// minEvictAge is the minimum age a file must reach before GC can remove
+	// it, protecting files written by a starting daemon or a racing pull.
+	minEvictAge = 10 * time.Minute
 
 	// evictBatchSize is how many blobs a round unlinks under the lock at
 	// once, so a starting daemon waits for one batch at most, never for a
 	// whole round.
-	evictBatchSize = 16
+	evictBatchSize = 64
 
 	// recheckTimeout bounds asking for the running blobs under the lock, so a
 	// starting daemon never waits for a hung answer either.
 	recheckTimeout = 5 * time.Second
 )
-
-// errBusy means a daemon is starting and the round must retry.
-var errBusy = errors.New("cache is in use by a starting daemon")
 
 // BlobsFunc returns a set of blob IDs.
 type BlobsFunc func(ctx context.Context) (map[string]struct{}, error)
@@ -62,18 +56,9 @@ type GC interface {
 	DaemonStartLock() sync.Locker
 }
 
-// diskUsage is the size and usage of a filesystem in bytes.
-type diskUsage struct {
-	// total is the filesystem size.
-	total uint64
-
-	// used is the space in use.
-	used uint64
-}
-
-// eviction is a blob to evict and why.
+// eviction pairs a blob chosen for eviction with the reason label.
 type eviction struct {
-	// blob is the blob.
+	// blob is the blob to evict.
 	blob *blob
 
 	// reason is the eviction reason label.
@@ -97,28 +82,20 @@ type gc struct {
 	// committed returns the blobs committed bootstraps reference.
 	committed BlobsFunc
 
-	// now returns the current time.
-	now func() time.Time
-
-	// statfs is statfs(2).
-	statfs func(path string, stat *unix.Statfs_t) error
-
 	// mu is held for reading by starting daemons; a round takes it for
-	// writing only to recheck and unlink a batch, or is skipped.
+	// writing only to recheck and unlink a batch.
 	mu sync.RWMutex
 }
 
 // New returns the GC of the blob cache of cfg. running and committed tell
 // the blobs that daemons and committed bootstraps reference.
-func New(cfg *config.Config, s store.Store, running, committed BlobsFunc) GC {
+func New(cfg *config.Config, store store.Store, running, committed BlobsFunc) GC {
 	return &gc{
 		cfg:       cfg.GC,
 		dir:       cfg.CacheDir(),
-		store:     s,
+		store:     store,
 		running:   running,
 		committed: committed,
-		now:       time.Now,
-		statfs:    unix.Statfs,
 	}
 }
 
@@ -130,233 +107,89 @@ func (g *gc) DaemonStartLock() sync.Locker {
 
 // Run runs a round every interval until ctx is done.
 func (g *gc) Run(ctx context.Context) {
-	timer := time.NewTimer(time.Duration(g.cfg.Interval))
-	defer timer.Stop()
+	ticker := time.NewTicker(g.cfg.Interval)
+	defer ticker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-timer.C:
+		case <-ticker.C:
 		}
 
 		// Bound a round by the interval.
-		next := time.Duration(g.cfg.Interval)
-		roundCtx, cancel := context.WithTimeout(ctx, next)
-		if err := g.collect(roundCtx); errors.Is(err, errBusy) {
-			next = busyRetryInterval
-		} else if err != nil && ctx.Err() == nil {
+		roundCtx, cancel := context.WithTimeout(ctx, g.cfg.Interval)
+		if err := g.evict(roundCtx); err != nil && ctx.Err() == nil {
 			log.G(ctx).WithError(err).Error("cache gc")
 		}
-		cancel()
 
-		timer.Reset(next)
+		cancel()
 	}
 }
 
-// collect runs one round: pick candidates without the lock, then recheck them
-// against the running daemons and unlink them under it, a batch at a time.
-func (g *gc) collect(ctx context.Context) error {
-	evictions, err := g.candidates(ctx)
+// evict runs one GC round:
+//  1. Load running and committed blob references and scan the cache directory.
+//  2. Select blobs to evict by orphan, TTL, and disk usage thresholds.
+//  3. Recheck running daemons and remove files in batches under the lock.
+//  4. Delete the evicted blob records from the store in one transaction.
+func (g *gc) evict(ctx context.Context) error {
+	// Load referenced blobs before touching the cache directory.
+	running, err := g.running(ctx)
 	if err != nil {
 		return err
 	}
 
-	var evictErr error
+	committed, err := g.committed(ctx)
+	if err != nil {
+		return err
+	}
+
+	// Scan cached blobs and sweep stale temporary files.
+	blobs, err := g.scan(ctx)
+	if err != nil {
+		return err
+	}
+
+	// Select blobs to evict by orphan, TTL, and disk usage thresholds.
+	evictions, err := g.selectEvictions(ctx, blobs, running, committed)
+	if err != nil {
+		return err
+	}
+
+	if len(evictions) == 0 {
+		return nil
+	}
+
+	// Evict in batches and forget their records on return.
 	evicted := make([]string, 0, len(evictions))
+	defer func() {
+		if len(evicted) == 0 {
+			return
+		}
+
+		if err := g.store.DeleteBlobs(evicted); err != nil {
+			log.G(ctx).WithError(err).Warn("forget evicted blobs")
+		}
+	}()
+
 	for batch := range slices.Chunk(evictions, evictBatchSize) {
 		ids, err := g.evictBatch(ctx, batch)
 		if err != nil {
-			evictErr = err
-			break
+			return err
 		}
 
 		evicted = append(evicted, ids...)
 	}
 
-	// Forget the evicted blobs in one transaction.
-	if len(evicted) > 0 {
-		if err := g.store.DeleteBlobs(evicted); err != nil {
-			log.G(ctx).WithError(err).Warn("forget evicted blobs")
-		}
-	}
-
-	return evictErr
+	return nil
 }
 
-// evictBatch rechecks a batch of candidates against the running daemons and
-// unlinks them under the lock, and returns the blobs it evicted. It fails
-// with errBusy while a daemon starts and once ctx is done.
-func (g *gc) evictBatch(ctx context.Context, batch []eviction) ([]string, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	if !g.mu.TryLock() {
-		return nil, errBusy
-	}
-	defer g.mu.Unlock()
-
-	// A daemon may have started since the candidates were picked.
-	recheckCtx, cancel := context.WithTimeout(ctx, recheckTimeout)
-	running, err := g.running(recheckCtx)
-	cancel()
-	if err != nil {
-		return nil, err
-	}
-
-	evicted := make([]string, 0, len(batch))
-	for _, e := range batch {
-		if _, ok := running[e.blob.id]; !ok && g.evict(ctx, e.blob, e.reason) {
-			evicted = append(evicted, e.blob.id)
-		}
-	}
-
-	return evicted, nil
-}
-
-// candidates returns the blobs to evict: orphans, blobs past their TTL, and
-// least recently used blobs over the high watermark. Blobs of running
-// daemons and recent writes are never candidates.
-func (g *gc) candidates(ctx context.Context) ([]eviction, error) {
-	running, err := g.running(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	committed, err := g.committed(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	blobs, err := g.scan(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	now := g.now()
-	var (
-		evictions []eviction
-		lru       []*blob
-		cached    uint64
-	)
-	for _, b := range blobs {
-		cached += b.size
-		if _, ok := running[b.id]; ok || now.Sub(b.modTime) < recentWindow {
-			continue
-		}
-
-		_, referenced := committed[b.id]
-		switch {
-		case !referenced:
-			evictions = append(evictions, eviction{blob: b, reason: metrics.ReasonOrphan})
-		case now.Sub(b.accessTime) > time.Duration(g.cfg.Policy.BlobTTL):
-			evictions = append(evictions, eviction{blob: b, reason: metrics.ReasonTTL})
-		default:
-			lru = append(lru, b)
-		}
-	}
-
-	watermark, err := g.watermarkCandidates(ctx, cached, evictions, lru)
-	if err != nil {
-		return nil, err
-	}
-
-	return append(evictions, watermark...), nil
-}
-
-// watermarkCandidates returns the least recently used blobs to evict once
-// usage reaches the high watermark, down to the low watermark. The blobs
-// already picked count as freed. Without disk_threshold, a disk others fill
-// can evict every unused blob each round; disk_threshold bounds the cache by
-// its own bytes instead.
-func (g *gc) watermarkCandidates(ctx context.Context, cached uint64, picked []eviction, lru []*blob) ([]eviction, error) {
-	usage, err := g.usage(cached)
-	if err != nil {
-		return nil, err
-	}
-
-	if usage.total == 0 || usage.used*100 < usage.total*uint64(g.cfg.Policy.DiskHighThresholdPercent) {
-		return nil, nil
-	}
-
-	need := usage.used - min(usage.used, usage.total*uint64(g.cfg.Policy.DiskLowThresholdPercent)/100)
-	for _, e := range picked {
-		need -= min(need, e.blob.size)
-	}
-
-	log.G(ctx).WithFields(log.Fields{"used": usage.used, "total": usage.total, "need": need}).Info("cache usage is over the high watermark")
-	slices.SortFunc(lru, func(a, b *blob) int {
-		return a.accessTime.Compare(b.accessTime)
-	})
-
-	var evictions []eviction
-	for _, b := range lru {
-		if need == 0 {
-			break
-		}
-
-		// A blob whose files are all linked elsewhere frees nothing.
-		if b.size == 0 {
-			continue
-		}
-
-		evictions = append(evictions, eviction{blob: b, reason: metrics.ReasonWatermark})
-		need -= min(need, b.size)
-	}
-
-	return evictions, nil
-}
-
-// evict removes a blob's cache files and reports whether it did. A blob whose
-// prefetch lock is held is in use and kept.
-func (g *gc) evict(ctx context.Context, b *blob, reason string) bool {
-	logger := log.G(ctx).WithFields(log.Fields{"blob": b.id, "reason": reason})
-	unlock, locked, err := b.lockPrefetch(g.dir)
-	if err != nil {
-		logger.WithError(err).Warn("lock blob prefetch")
-		return false
-	}
-
-	if !locked {
-		return false
-	}
-	defer unlock()
-
-	for _, file := range b.files {
-		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
-			logger.WithError(err).Warn("evict blob")
-			return false
-		}
-	}
-
-	metrics.CacheEvictedBytesTotal.WithLabelValues(reason).Add(float64(b.size))
-	logger.WithField("bytes", b.size).Info("evicted blob")
-
-	return true
-}
-
-// usage returns the usage the watermarks apply to. With disk_threshold, it
-// is the cache's own bytes against the threshold, a logical quota. Without,
-// it is the usage of the cache's filesystem.
-func (g *gc) usage(cached uint64) (diskUsage, error) {
-	if g.cfg.Policy.DiskThreshold > 0 {
-		return diskUsage{total: uint64(g.cfg.Policy.DiskThreshold), used: cached}, nil
-	}
-
-	var stat unix.Statfs_t
-	if err := g.statfs(g.dir, &stat); err != nil {
-		return diskUsage{}, fmt.Errorf("statfs %s: %w", g.dir, err)
-	}
-
-	total := stat.Blocks * uint64(stat.Bsize)
-	return diskUsage{total: total, used: total - stat.Bavail*uint64(stat.Bsize)}, nil
-}
-
-// scan groups the cache files by blob and removes stale temporary files.
+// scan groups the cache files by blob, attaches their last access time from
+// the store, and removes stale temporary files.
 func (g *gc) scan(ctx context.Context) ([]*blob, error) {
 	entries, err := os.ReadDir(g.dir)
 	if err != nil {
-		return nil, fmt.Errorf("read cache dir %s: %w", g.dir, err)
+		return nil, fmt.Errorf("read cache dir %q: %w", g.dir, err)
 	}
 
 	records, err := g.store.ListBlobs()
@@ -369,7 +202,8 @@ func (g *gc) scan(ctx context.Context) ([]*blob, error) {
 		updatedAt[record.ID] = record.UpdatedAt
 	}
 
-	now := g.now()
+	// Group cache files by blob ID and clean up stale temporary files.
+	now := time.Now()
 	blobs := map[string]*blob{}
 	for _, entry := range entries {
 		path := filepath.Join(g.dir, entry.Name())
@@ -379,32 +213,36 @@ func (g *gc) scan(ctx context.Context) ([]*blob, error) {
 		}
 
 		if strings.HasPrefix(entry.Name(), TempMetaPrefix) {
-			g.removeStaleTempFile(ctx, path, now.Sub(info.ModTime()))
+			if now.Sub(info.ModTime()) > minEvictAge {
+				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+					log.G(ctx).WithError(err).WithField("path", path).Warn("remove stale temporary file")
+				}
+			}
+
 			continue
 		}
 
-		id, ok := cacheFile(entry.Name()).blobID()
+		id, ok := g.blobID(entry.Name())
 		if !ok {
 			continue
 		}
 
-		b, ok := blobs[id]
-		if !ok {
-			b = &blob{id: id}
-			blobs[id] = b
+		if _, ok := blobs[id]; !ok {
+			blobs[id] = &blob{id: id}
 		}
-		b.add(path, info)
+
+		blobs[id].addFile(path, info)
 	}
 
+	// Fill each blob's accessTime and sort by ID for deterministic ordering.
 	result := make([]*blob, 0, len(blobs))
-	for _, b := range blobs {
-		// A blob without a record predates the store; its files tell.
-		b.accessTime = b.modTime
-		if t, ok := updatedAt[b.id]; ok {
-			b.accessTime = t
+	for _, blob := range blobs {
+		blob.accessTime = blob.modTime
+		if lastUsed, ok := updatedAt[blob.id]; ok {
+			blob.accessTime = lastUsed
 		}
 
-		result = append(result, b)
+		result = append(result, blob)
 	}
 
 	slices.SortFunc(result, func(a, b *blob) int {
@@ -414,14 +252,186 @@ func (g *gc) scan(ctx context.Context) ([]*blob, error) {
 	return result, nil
 }
 
-// removeStaleTempFile removes a temporary file of the given age once no write
-// can still be using it.
-func (g *gc) removeStaleTempFile(ctx context.Context, path string, age time.Duration) {
-	if age <= recentWindow {
-		return
+// selectEvictions picks blobs to evict in three passes:
+//  1. Orphan blobs not referenced by any committed bootstrap.
+//  2. Expired blobs past BlobTTL.
+//  3. Least recently used blobs when disk usage exceeds the high threshold.
+//
+// Blobs in use by running daemons or newer than minEvictAge are skipped.
+func (g *gc) selectEvictions(ctx context.Context, blobs []*blob, running, committed map[string]struct{}) ([]eviction, error) {
+	var (
+		now        = time.Now()
+		evictions  []eviction
+		candidates []*blob
+		cacheSize  uint64
+		evictSize  uint64
+	)
+
+	// Collect orphans, TTL-expired blobs, and remaining LRU candidates.
+	for _, blob := range blobs {
+		cacheSize += blob.size
+		if _, ok := running[blob.id]; ok {
+			continue
+		}
+
+		if now.Sub(blob.modTime) < minEvictAge {
+			continue
+		}
+
+		if _, ok := committed[blob.id]; !ok {
+			evictions = append(evictions, eviction{blob: blob, reason: metrics.ReasonOrphan})
+			evictSize += blob.size
+			continue
+		}
+
+		if now.Sub(blob.accessTime) > g.cfg.Policy.BlobTTL {
+			evictions = append(evictions, eviction{blob: blob, reason: metrics.ReasonTTL})
+			evictSize += blob.size
+			continue
+		}
+
+		candidates = append(candidates, blob)
 	}
 
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.G(ctx).WithError(err).WithField("path", path).Warn("remove stale temporary file")
+	// Evict least recently used blobs when disk usage exceeds the high threshold.
+	usedSize, totalSize, err := g.diskUsage(cacheSize)
+	if err != nil {
+		return nil, err
 	}
+
+	return append(evictions, g.selectByDiskUsage(ctx, usedSize, totalSize, evictSize, candidates)...), nil
+}
+
+// selectByDiskUsage picks least recently used blobs once disk usage reaches
+// the high threshold, freeing enough space to drop back to the low threshold.
+func (g *gc) selectByDiskUsage(ctx context.Context, usedSize, totalSize, evictSize uint64, candidates []*blob) []eviction {
+	if totalSize == 0 || usedSize*100 < totalSize*uint64(g.cfg.Policy.DiskHighThresholdPercent) {
+		return nil
+	}
+
+	lowThresholdSize := totalSize * uint64(g.cfg.Policy.DiskLowThresholdPercent) / 100
+	if usedSize <= lowThresholdSize || usedSize-lowThresholdSize <= evictSize {
+		return nil
+	}
+
+	needEvictSize := usedSize - lowThresholdSize - evictSize
+	log.G(ctx).WithFields(log.Fields{"used": usedSize, "total": totalSize, "need": needEvictSize}).Info("cache usage is over the high threshold")
+
+	// Evict oldest accessed blobs first, breaking ties by blob ID.
+	slices.SortFunc(candidates, func(a, b *blob) int {
+		return cmp.Or(a.accessTime.Compare(b.accessTime), cmp.Compare(a.id, b.id))
+	})
+
+	var (
+		evictions    []eviction
+		selectedSize uint64
+	)
+	for _, blob := range candidates {
+		if selectedSize >= needEvictSize {
+			break
+		}
+
+		// A blob whose files are all linked elsewhere frees nothing.
+		if blob.size == 0 {
+			continue
+		}
+
+		evictions = append(evictions, eviction{blob: blob, reason: metrics.ReasonDiskUsage})
+		selectedSize += blob.size
+	}
+
+	return evictions
+}
+
+// evictBatch rechecks a batch of targets against running daemons under the
+// write lock, unlinks their files, and returns the evicted blob IDs.
+func (g *gc) evictBatch(ctx context.Context, batch []eviction) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	// Recheck running daemons because one may have started since scan.
+	recheckCtx, cancel := context.WithTimeout(ctx, recheckTimeout)
+	defer cancel()
+
+	running, err := g.running(recheckCtx)
+	if err != nil {
+		return nil, err
+	}
+
+	evicted := make([]string, 0, len(batch))
+	for _, target := range batch {
+		if _, active := running[target.blob.id]; active {
+			continue
+		}
+
+		if g.evictBlob(ctx, target.blob, target.reason) {
+			evicted = append(evicted, target.blob.id)
+		}
+	}
+
+	return evicted, nil
+}
+
+// evictBlob removes a blob's cache files and reports whether it succeeded.
+// A blob whose prefetch lock is held is in use and kept.
+func (g *gc) evictBlob(ctx context.Context, target *blob, reason string) bool {
+	logger := log.G(ctx).WithFields(log.Fields{"blob": target.id, "reason": reason})
+	lockFile, locked, err := target.tryLockPrefetch(g.dir)
+	if err != nil {
+		logger.WithError(err).Warn("lock blob prefetch")
+		return false
+	}
+
+	if !locked {
+		return false
+	}
+
+	if lockFile != nil {
+		defer lockFile.Close()
+	}
+
+	for _, file := range target.files {
+		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+			logger.WithError(err).Warn("evict blob")
+			return false
+		}
+	}
+
+	metrics.CacheEvictedBytesTotal.WithLabelValues(reason).Add(float64(target.size))
+	logger.WithField("bytes", target.size).Info("evicted blob")
+	return true
+}
+
+// diskUsage returns the used and total bytes the disk thresholds apply to.
+// With disk_threshold, it is the cache's own bytes against the threshold, a
+// logical quota. Without, it is the usage of the cache's filesystem.
+func (g *gc) diskUsage(cacheSize uint64) (usedSize, totalSize uint64, err error) {
+	if g.cfg.Policy.DiskThreshold > 0 {
+		return cacheSize, uint64(g.cfg.Policy.DiskThreshold), nil
+	}
+
+	var stat unix.Statfs_t
+	if err := unix.Statfs(g.dir, &stat); err != nil {
+		return 0, 0, fmt.Errorf("statfs %q: %w", g.dir, err)
+	}
+
+	totalSize = stat.Blocks * uint64(stat.Bsize)
+	usedSize = totalSize - min(totalSize, stat.Bavail*uint64(stat.Bsize))
+	return usedSize, totalSize, nil
+}
+
+// blobID returns the ID of the blob a cache filename belongs to, false for a
+// file of no blob.
+func (g *gc) blobID(filename string) (string, bool) {
+	for _, suffix := range blobSuffixes {
+		if id, ok := strings.CutSuffix(filename, suffix); ok && id != "" {
+			return id, true
+		}
+	}
+
+	return "", false
 }

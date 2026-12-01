@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alecthomas/units"
 	"github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/labels"
@@ -142,13 +144,13 @@ type CgroupConfig struct {
 	Slice string `yaml:"slice"`
 
 	// MemoryMax is the total memory.max of all daemons, 0 for no limit.
-	MemoryMax Size `yaml:"memory_max"`
+	MemoryMax units.Base2Bytes `yaml:"memory_max"`
 
 	// MemoryHigh is the total memory.high of all daemons, 0 for no limit.
-	MemoryHigh Size `yaml:"memory_high"`
+	MemoryHigh units.Base2Bytes `yaml:"memory_high"`
 
-	// CPUQuota is the total CPU quota of all daemons, 0% for no limit.
-	CPUQuota CPUQuota `yaml:"cpu_quota"`
+	// CPUs is the total CPU limit of all daemons in cores, 0 for no limit.
+	CPUs float64 `yaml:"cpus"`
 
 	// Daemon is the per-daemon budget.
 	Daemon CgroupDaemonConfig `yaml:"daemon"`
@@ -157,16 +159,16 @@ type CgroupConfig struct {
 // CgroupDaemonConfig is the per-daemon resource config.
 type CgroupDaemonConfig struct {
 	// MemoryHigh is the per-daemon memory.high, 0 for no limit.
-	MemoryHigh Size `yaml:"memory_high"`
+	MemoryHigh units.Base2Bytes `yaml:"memory_high"`
 
-	// CPUQuota is the per-daemon CPU quota, 0% for no limit.
-	CPUQuota CPUQuota `yaml:"cpu_quota"`
+	// CPUs is the per-daemon CPU limit in cores, 0 for no limit.
+	CPUs float64 `yaml:"cpus"`
 }
 
 // GCConfig is the blob cache GC config.
 type GCConfig struct {
 	// Interval is the GC interval.
-	Interval Duration `yaml:"interval"`
+	Interval time.Duration `yaml:"interval"`
 
 	// Policy is the eviction policy.
 	Policy GCPolicyConfig `yaml:"policy"`
@@ -175,16 +177,16 @@ type GCConfig struct {
 // GCPolicyConfig is the blob cache eviction policy.
 type GCPolicyConfig struct {
 	// BlobTTL evicts blobs unused for longer.
-	BlobTTL Duration `yaml:"blob_ttl"`
+	BlobTTL time.Duration `yaml:"blob_ttl"`
 
 	// DiskThreshold is the capacity the percentages apply to, 0 for the
 	// whole filesystem.
-	DiskThreshold Size `yaml:"disk_threshold"`
+	DiskThreshold units.Base2Bytes `yaml:"disk_threshold"`
 
-	// DiskHighThresholdPercent starts watermark eviction.
+	// DiskHighThresholdPercent starts disk usage eviction.
 	DiskHighThresholdPercent int `yaml:"disk_high_threshold_percent"`
 
-	// DiskLowThresholdPercent stops watermark eviction.
+	// DiskLowThresholdPercent stops disk usage eviction.
 	DiskLowThresholdPercent int `yaml:"disk_low_threshold_percent"`
 }
 
@@ -207,7 +209,7 @@ type InstallerConfig struct {
 
 	// SyncInterval is how often the token and the config are copied to the
 	// host and the node label is checked.
-	SyncInterval Duration `yaml:"sync_interval"`
+	SyncInterval time.Duration `yaml:"sync_interval"`
 
 	// Registries is the registries config of the installer.
 	Registries InstallerRegistriesConfig `yaml:"registries"`
@@ -243,11 +245,11 @@ type NydusdConfig struct {
 	Log NydusdLogConfig `yaml:"log"`
 
 	// MountTimeout bounds a daemon start, a unit job and a mount wait.
-	MountTimeout Duration `yaml:"mount_timeout"`
+	MountTimeout time.Duration `yaml:"mount_timeout"`
 
 	// WatchdogTimeout is how long systemd waits for the keep-alive a daemon
 	// sends before it takes the daemon for hung and kills it, 0 to disable.
-	WatchdogTimeout Duration `yaml:"watchdog_timeout"`
+	WatchdogTimeout time.Duration `yaml:"watchdog_timeout"`
 
 	// Config is the config of each daemon.
 	Config NydusdDaemonConfig `yaml:"config"`
@@ -299,11 +301,11 @@ type NydusdPrefetchConfig struct {
 	ConcurrentBlobCount int `yaml:"concurrent_blob_count"`
 
 	// RequestTimeout is the timeout of prefetching one whole blob.
-	RequestTimeout Duration `yaml:"request_timeout"`
+	RequestTimeout time.Duration `yaml:"request_timeout"`
 
 	// RetryInterval is the wait before a failed prefetch read is sent once
 	// more, drawn between it and twice it.
-	RetryInterval Duration `yaml:"retry_interval"`
+	RetryInterval time.Duration `yaml:"retry_interval"`
 
 	// Scope is the default prefetch scope, overridden per image by the
 	// nydus-prefetch label.
@@ -335,11 +337,11 @@ type NydusdRegistryConfig struct {
 // origin registry, which mirrors nydus-config's backend.config.http.
 type NydusdHTTPConfig struct {
 	// RequestTimeout is the timeout of a request, its body included.
-	RequestTimeout Duration `yaml:"request_timeout"`
+	RequestTimeout time.Duration `yaml:"request_timeout"`
 
 	// RequestReadTimeout is the longest wait for the connection, the
 	// response and each part of its body.
-	RequestReadTimeout Duration `yaml:"request_read_timeout"`
+	RequestReadTimeout time.Duration `yaml:"request_read_timeout"`
 
 	// MaxRetries is the retry count of a request; 0 is rendered, so it never
 	// falls back to nydus's default.
@@ -364,11 +366,11 @@ type NydusdDragonflyConfig struct {
 
 	// RequestTimeout is the timeout of each attempt of a request through
 	// seed peers, its body included.
-	RequestTimeout Duration `yaml:"request_timeout"`
+	RequestTimeout time.Duration `yaml:"request_timeout"`
 
 	// RequestReadTimeout is the longest an on-demand read waits for a seed
 	// peer before it goes to the origin.
-	RequestReadTimeout Duration `yaml:"request_read_timeout"`
+	RequestReadTimeout time.Duration `yaml:"request_read_timeout"`
 
 	// MaxRetries is the retry count of an on-demand read; 0 is rendered, so
 	// it never falls back to nydus's default.
@@ -380,11 +382,11 @@ type NydusdDragonflyConfig struct {
 // it. It mirrors nydus-config's backend.config.fallback.
 type NydusdFallbackConfig struct {
 	// RequestTimeout is the timeout of a request, its body included.
-	RequestTimeout Duration `yaml:"request_timeout"`
+	RequestTimeout time.Duration `yaml:"request_timeout"`
 
 	// RequestReadTimeout is the longest wait for the connection, the
 	// response and each part of its body.
-	RequestReadTimeout Duration `yaml:"request_read_timeout"`
+	RequestReadTimeout time.Duration `yaml:"request_read_timeout"`
 
 	// MaxRetries is the retry count of a request; 0 is rendered, so it never
 	// falls back to nydus's default.
@@ -423,10 +425,10 @@ func New() *Config {
 			Slice:      DefaultCgroupSlice,
 			MemoryMax:  DefaultCgroupMemoryMax,
 			MemoryHigh: DefaultCgroupMemoryHigh,
-			CPUQuota:   DefaultCgroupCPUQuota,
+			CPUs:       DefaultCgroupCPUs,
 			Daemon: CgroupDaemonConfig{
 				MemoryHigh: DefaultCgroupDaemonMemoryHigh,
-				CPUQuota:   DefaultCgroupDaemonCPUQuota,
+				CPUs:       DefaultCgroupDaemonCPUs,
 			},
 		},
 		GC: GCConfig{
@@ -568,12 +570,36 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid cgroup.slice %q", c.Cgroup.Slice)
 	}
 
+	if c.Cgroup.MemoryMax < 0 {
+		return errors.New("cgroup.memory_max must not be negative")
+	}
+
+	if c.Cgroup.MemoryHigh < 0 {
+		return errors.New("cgroup.memory_high must not be negative")
+	}
+
+	if err := validateCPUs("cgroup.cpus", c.Cgroup.CPUs); err != nil {
+		return err
+	}
+
+	if c.Cgroup.Daemon.MemoryHigh < 0 {
+		return errors.New("cgroup.daemon.memory_high must not be negative")
+	}
+
+	if err := validateCPUs("cgroup.daemon.cpus", c.Cgroup.Daemon.CPUs); err != nil {
+		return err
+	}
+
 	if c.GC.Interval <= 0 {
 		return errors.New("gc.interval must be positive")
 	}
 
 	if c.GC.Policy.BlobTTL <= 0 {
 		return errors.New("gc.policy.blob_ttl must be positive")
+	}
+
+	if c.GC.Policy.DiskThreshold < 0 {
+		return errors.New("gc.policy.disk_threshold must not be negative")
 	}
 
 	if c.GC.Policy.DiskHighThresholdPercent < 1 || c.GC.Policy.DiskHighThresholdPercent > 99 {
@@ -614,12 +640,12 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid nydusd.log.level %q, want one of %s", c.Nydusd.Log.Level, strings.Join(nydusdLogLevels, ", "))
 	}
 
-	if time.Duration(c.Nydusd.MountTimeout) < minMountTimeout {
+	if c.Nydusd.MountTimeout < minMountTimeout {
 		return fmt.Errorf("nydusd.mount_timeout must be at least %s", minMountTimeout)
 	}
 
 	if c.Nydusd.WatchdogTimeout != 0 {
-		if time.Duration(c.Nydusd.WatchdogTimeout) < minWatchdogTimeout {
+		if c.Nydusd.WatchdogTimeout < minWatchdogTimeout {
 			return fmt.Errorf("nydusd.watchdog_timeout must be 0 or at least %s", minWatchdogTimeout)
 		}
 	}
@@ -642,8 +668,8 @@ func (c *Config) Validate() error {
 
 	// The address may carry the proxy's credentials, so it is never echoed.
 	if c.Nydusd.Config.Backend.Config.HTTP.Proxy.Addr != "" {
-		u, err := url.Parse(c.Nydusd.Config.Backend.Config.HTTP.Proxy.Addr)
-		if err != nil || u.Scheme == "" || u.Host == "" {
+		parsedURL, err := url.Parse(c.Nydusd.Config.Backend.Config.HTTP.Proxy.Addr)
+		if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
 			return errors.New("nydusd.config.backend.config.http.proxy.addr must be a URL with a scheme and a host")
 		}
 	}
@@ -699,6 +725,19 @@ func (c *Config) Validate() error {
 
 	if !slices.Contains(PrefetchScopes, c.Nydusd.Config.Prefetch.Scope) {
 		return fmt.Errorf("invalid nydusd.config.prefetch.scope %q, want one of %s", c.Nydusd.Config.Prefetch.Scope, strings.Join(PrefetchScopes, ", "))
+	}
+
+	return nil
+}
+
+// validateCPUs validates a CPU limit in cores, where 0 means no limit.
+func validateCPUs(name string, cpus float64) error {
+	if math.IsNaN(cpus) || cpus < 0 || (cpus != 0 && cpus < minCPUs) {
+		return fmt.Errorf("%s must be 0 or at least %g", name, minCPUs)
+	}
+
+	if math.IsInf(cpus, 0) || cpus*1_000_000 >= math.MaxUint64 {
+		return fmt.Errorf("%s is out of range", name)
 	}
 
 	return nil

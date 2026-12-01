@@ -44,12 +44,12 @@ type daemonID string
 func daemonIDFromChainID(chainID string) (daemonID, error) {
 	// Only sha256 is accepted, as containerd's chain IDs are: Unit and
 	// ChainID rebuild their names from the hex alone.
-	d, err := digest.Parse(chainID)
-	if err != nil || d.Algorithm() != digest.SHA256 {
+	parsed, err := digest.Parse(chainID)
+	if err != nil || parsed.Algorithm() != digest.SHA256 {
 		return "", fmt.Errorf("invalid chain id %q: %w", chainID, errdefs.ErrInvalidArgument)
 	}
 
-	return daemonID(d.Encoded()), nil
+	return daemonID(parsed.Encoded()), nil
 }
 
 // daemonIDFromUnit returns the daemon ID of a daemon unit name.

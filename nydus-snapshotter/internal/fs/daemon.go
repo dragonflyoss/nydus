@@ -83,41 +83,41 @@ func (f *fileSystem) daemon(cfg *config.Config, id daemonID) *Daemon {
 // reuseDaemon returns the mountpoint of a running daemon once it answers. One
 // that does not answer may still serve containers, so it is reported
 // unavailable and never stopped here; Release stops it once unused.
-func (f *fileSystem) reuseDaemon(ctx context.Context, d *Daemon, image *Image) (string, error) {
-	if err := f.checkDaemonReady(ctx, d); err != nil {
+func (f *fileSystem) reuseDaemon(ctx context.Context, daemon *Daemon, image *Image) (string, error) {
+	if err := f.checkDaemonReady(ctx, daemon); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return "", fmt.Errorf("check daemon %s: %w", d.Record.Unit, ctxErr)
+			return "", fmt.Errorf("check daemon %s: %w", daemon.Record.Unit, ctxErr)
 		}
 
 		// Only the class reaches containerd: a hung API's timeout would
 		// otherwise resolve to DeadlineExceeded.
-		return "", fmt.Errorf("daemon %s is not ready: %v: %w", d.Record.Unit, err, errdefs.ErrUnavailable) //nolint:errorlint // the cause is named, only the class is wrapped
+		return "", fmt.Errorf("daemon %s is not ready: %v: %w", daemon.Record.Unit, err, errdefs.ErrUnavailable) //nolint:errorlint // the cause is named, only the class is wrapped
 	}
 
-	if err := f.recordRunningDaemon(ctx, d.Record, image); err != nil {
+	if err := f.recordRunningDaemon(ctx, daemon.Record, image); err != nil {
 		return "", err
 	}
 
-	return d.Record.Mountpoint, nil
+	return daemon.Record.Mountpoint, nil
 }
 
 // startDaemon prepares the daemon's files, renders its config and starts its
 // unit, whose startDaemon job ends once the daemon reports ready.
-func (f *fileSystem) startDaemon(ctx context.Context, cfg *config.Config, d *Daemon, ref *registry.Reference, image *Image) error {
+func (f *fileSystem) startDaemon(ctx context.Context, cfg *config.Config, daemon *Daemon, ref *registry.Reference, image *Image) error {
 	// Hold off cache GC until the record protects the blobs; a running
 	// daemon's blobs are protected by its record alone.
 	f.startLock.Lock()
-	err := f.prepareDaemon(cfg, d, ref, image)
+	err := f.prepareDaemon(cfg, daemon, ref, image)
 	f.startLock.Unlock()
 	if err != nil {
 		return err
 	}
 
-	if err := f.renderDaemonConfig(ctx, cfg, d, ref, image.PrefetchScope); err != nil {
+	if err := f.renderDaemonConfig(ctx, cfg, daemon, ref, image.PrefetchScope); err != nil {
 		return err
 	}
 
-	unit, err := f.daemonUnit(cfg, d, ref)
+	unit, err := f.daemonUnit(cfg, daemon, ref)
 	if err != nil {
 		return err
 	}
@@ -125,24 +125,24 @@ func (f *fileSystem) startDaemon(ctx context.Context, cfg *config.Config, d *Dae
 	// The unit is Type=notify: its start job ends once the daemon sent
 	// READY=1, or fails when the daemon exits or the start timeout passes.
 	if err := f.systemd.StartTransientUnit(ctx, unit); err != nil {
-		return fmt.Errorf("%w, see journalctl -u %s", err, d.Record.Unit)
+		return fmt.Errorf("%w, see journalctl -u %s", err, daemon.Record.Unit)
 	}
 
 	// Check once what ready stands for, so a daemon that reported it without
 	// its mount or its API fails here and not under a container.
-	if err := f.checkDaemonReady(ctx, d); err != nil {
-		return fmt.Errorf("daemon %s reported ready but is not: %w", d.Record.Unit, err)
+	if err := f.checkDaemonReady(ctx, daemon); err != nil {
+		return fmt.Errorf("daemon %s reported ready but is not: %w", daemon.Record.Unit, err)
 	}
 
-	if err := f.identifyDaemon(ctx, d.Record); err != nil {
+	if err := f.identifyDaemon(ctx, daemon.Record); err != nil {
 		return err
 	}
 
-	if err := f.store.PutDaemon(d.Record); err != nil {
+	if err := f.store.PutDaemon(daemon.Record); err != nil {
 		return fmt.Errorf("record daemon: %w", err)
 	}
 
-	if err := f.recordBlobUsage(d.Record.Blobs); err != nil {
+	if err := f.recordBlobUsage(daemon.Record.Blobs); err != nil {
 		log.G(ctx).WithError(err).Warn("record blob usage")
 	}
 
@@ -151,16 +151,16 @@ func (f *fileSystem) startDaemon(ctx context.Context, cfg *config.Config, d *Dae
 
 // prepareDaemon cleans up what a dead daemon left behind, links the bootstrap,
 // seeds the cache and records the daemon.
-func (f *fileSystem) prepareDaemon(cfg *config.Config, d *Daemon, ref *registry.Reference, image *Image) error {
-	if err := f.driver.Unmount(d); err != nil {
+func (f *fileSystem) prepareDaemon(cfg *config.Config, daemon *Daemon, ref *registry.Reference, image *Image) error {
+	if err := f.driver.Unmount(daemon); err != nil {
 		return err
 	}
 
-	if err := os.Remove(d.Record.SocketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(daemon.Record.SocketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove stale api socket: %w", err)
 	}
 
-	for _, dir := range []string{d.RootDir, d.Record.Mountpoint, d.RuntimeDir} {
+	for _, dir := range []string{daemon.RootDir, daemon.Record.Mountpoint, daemon.RuntimeDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("create %s: %w", dir, err)
 		}
@@ -169,21 +169,21 @@ func (f *fileSystem) prepareDaemon(cfg *config.Config, d *Daemon, ref *registry.
 	// Link the bootstrap so removing it from one containerd namespace cannot
 	// pull it from under a daemon serving another.
 	layer := NewBootstrapLayer(image.BootstrapDir)
-	if err := layer.linkBootstrap(d.Record.BootstrapPath); err != nil {
+	if err := layer.linkBootstrap(daemon.Record.BootstrapPath); err != nil {
 		return err
 	}
 
-	if err := layer.describeImage(d.Record, ref); err != nil {
+	if err := layer.describeImage(daemon.Record, ref); err != nil {
 		return err
 	}
 
-	if err := layer.seedCache(cfg.CacheDir(), d.Record.Blobs); err != nil {
+	if err := layer.seedCache(cfg.CacheDir(), daemon.Record.Blobs); err != nil {
 		return err
 	}
 
 	// Record the daemon before resolving its credential, so a secret change
 	// from now on reaches the daemon.
-	if err := f.store.PutDaemon(d.Record); err != nil {
+	if err := f.store.PutDaemon(daemon.Record); err != nil {
 		return fmt.Errorf("record daemon: %w", err)
 	}
 
@@ -191,7 +191,7 @@ func (f *fileSystem) prepareDaemon(cfg *config.Config, d *Daemon, ref *registry.
 }
 
 // daemonUnit returns the transient unit running a daemon.
-func (f *fileSystem) daemonUnit(cfg *config.Config, d *Daemon, ref *registry.Reference) (*systemd.Unit, error) {
+func (f *fileSystem) daemonUnit(cfg *config.Config, daemon *Daemon, ref *registry.Reference) (*systemd.Unit, error) {
 	// Resolve the version the binary links to, so the unit names the binary
 	// it runs and an upgrade switching the link meanwhile cannot change it.
 	binary, err := filepath.EvalSymlinks(cfg.Nydusd.Binary)
@@ -200,43 +200,43 @@ func (f *fileSystem) daemonUnit(cfg *config.Config, d *Daemon, ref *registry.Ref
 	}
 
 	return &systemd.Unit{
-		Name:             d.Record.Unit,
+		Name:             daemon.Record.Unit,
 		Description:      "nydus daemon of " + ref.Name,
 		Slice:            cfg.Cgroup.Slice,
-		ExecStart:        append([]string{binary}, f.driver.Args(d)...),
+		ExecStart:        append([]string{binary}, f.driver.Args(daemon)...),
 		Before:           []string{"containerd.service", "kubelet.service"},
 		Notify:           true,
-		TimeoutStart:     time.Duration(cfg.Nydusd.MountTimeout),
-		Watchdog:         time.Duration(cfg.Nydusd.WatchdogTimeout),
-		TimeoutStop:      time.Duration(cfg.Nydusd.MountTimeout),
+		TimeoutStart:     cfg.Nydusd.MountTimeout,
+		Watchdog:         cfg.Nydusd.WatchdogTimeout,
+		TimeoutStop:      cfg.Nydusd.MountTimeout,
 		OOMScoreAdjust:   oomScoreAdjust,
 		LimitNOFILE:      limitNOFILE,
 		SyslogIdentifier: "nydusd",
-		LogExtraFields:   []string{"NYDUS_CHAIN_ID=" + d.Record.ChainID},
+		LogExtraFields:   []string{"NYDUS_CHAIN_ID=" + daemon.Record.ChainID},
 		Resources:        f.daemonResources(cfg),
 	}, nil
 }
 
 // checkDaemonReady returns nil when the daemon's mount is in place and its
 // API answers.
-func (f *fileSystem) checkDaemonReady(ctx context.Context, d *Daemon) error {
-	mounted, err := f.driver.Mounted(d)
+func (f *fileSystem) checkDaemonReady(ctx context.Context, daemon *Daemon) error {
+	mounted, err := f.driver.Mounted(daemon)
 	if err != nil {
 		return err
 	}
 
 	if !mounted {
-		return fmt.Errorf("%s is not mounted", d.Record.Mountpoint)
+		return fmt.Errorf("%s is not mounted", daemon.Record.Mountpoint)
 	}
 
-	return f.newClient(d.Record.SocketPath).Ready(ctx)
+	return f.newClient(daemon.Record.SocketPath).Ready(ctx)
 }
 
 // settledUnitState returns the unit's active state once it is neither
 // activating nor deactivating.
 func (f *fileSystem) settledUnitState(ctx context.Context, cfg *config.Config, unit string) (systemd.ActiveState, error) {
 	var state systemd.ActiveState
-	err := wait.PollUntilContextTimeout(ctx, pollInterval, time.Duration(cfg.Nydusd.MountTimeout), true, func(ctx context.Context) (bool, error) {
+	err := wait.PollUntilContextTimeout(ctx, pollInterval, cfg.Nydusd.MountTimeout, true, func(ctx context.Context) (bool, error) {
 		var err error
 		state, err = f.systemd.ActiveState(ctx, unit)
 		return state != systemd.ActiveStateActivating && state != systemd.ActiveStateDeactivating, err
@@ -296,31 +296,31 @@ func (f *fileSystem) recordRunningDaemon(ctx context.Context, record *store.Daem
 
 // abortDaemonStart cleans up after a failed start, so no half started daemon or
 // record is left behind.
-func (f *fileSystem) abortDaemonStart(ctx context.Context, cfg *config.Config, d *Daemon) {
+func (f *fileSystem) abortDaemonStart(ctx context.Context, cfg *config.Config, daemon *Daemon) {
 	// The request may be done by now, so the stop runs on a deadline of its
 	// own.
 	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), f.mountTimeout(cfg))
 	defer cancel()
-	if err := f.stopDaemon(stopCtx, d); err != nil {
-		log.G(ctx).WithError(err).WithField("unit", d.Record.Unit).Error("stop daemon after failed start")
+	if err := f.stopDaemon(stopCtx, daemon); err != nil {
+		log.G(ctx).WithError(err).WithField("unit", daemon.Record.Unit).Error("stop daemon after failed start")
 	}
 }
 
 // stopDaemon stops a daemon, detaches what its mount left behind and removes
 // its files and record. The daemon unmounts on SIGTERM itself. Its logs stay
 // in the journal.
-func (f *fileSystem) stopDaemon(ctx context.Context, d *Daemon) error {
-	if err := f.systemd.StopUnit(ctx, d.Record.Unit); err != nil {
+func (f *fileSystem) stopDaemon(ctx context.Context, daemon *Daemon) error {
+	if err := f.systemd.StopUnit(ctx, daemon.Record.Unit); err != nil {
 		return err
 	}
 
-	if err := f.driver.Unmount(d); err != nil {
+	if err := f.driver.Unmount(daemon); err != nil {
 		return err
 	}
 
 	// Record when the blobs were last used; a daemon without a record has
 	// no blobs to record.
-	record, err := f.store.GetDaemon(d.Record.ChainID)
+	record, err := f.store.GetDaemon(daemon.Record.ChainID)
 	if err != nil && !errdefs.IsNotFound(err) {
 		log.G(ctx).WithError(err).Warn("get daemon to record blob usage")
 	}
@@ -331,13 +331,13 @@ func (f *fileSystem) stopDaemon(ctx context.Context, d *Daemon) error {
 		}
 	}
 
-	for _, path := range []string{d.RootDir, d.RuntimeDir, d.Record.SocketPath} {
+	for _, path := range []string{daemon.RootDir, daemon.RuntimeDir, daemon.Record.SocketPath} {
 		if err := os.RemoveAll(path); err != nil {
 			return fmt.Errorf("remove %s: %w", path, err)
 		}
 	}
 
-	return f.store.DeleteDaemon(d.Record.ChainID)
+	return f.store.DeleteDaemon(daemon.Record.ChainID)
 }
 
 // recordBlobUsage records that a daemon referencing the blobs started: one

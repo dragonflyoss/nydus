@@ -42,20 +42,20 @@ func TestRenderOptions_render(t *testing.T) {
 					Backend: config.NydusdBackendConfig{
 						Config: config.NydusdRegistryConfig{
 							HTTP: config.NydusdHTTPConfig{
-								RequestTimeout:     config.Duration(2 * time.Minute),
-								RequestReadTimeout: config.Duration(10 * time.Second),
+								RequestTimeout:     2 * time.Minute,
+								RequestReadTimeout: 10 * time.Second,
 								MaxRetries:         5,
 								Proxy:              config.NydusdProxyConfig{Addr: "http://127.0.0.1:65001"},
 							},
 							Dragonfly: config.NydusdDragonflyConfig{
 								SchedulerEndpoint:  "http://scheduler:8002",
-								RequestTimeout:     config.Duration(time.Minute),
-								RequestReadTimeout: config.Duration(5 * time.Second),
+								RequestTimeout:     time.Minute,
+								RequestReadTimeout: 5 * time.Second,
 								MaxRetries:         1,
 							},
 							Fallback: config.NydusdFallbackConfig{
-								RequestTimeout:     config.Duration(45 * time.Second),
-								RequestReadTimeout: config.Duration(4 * time.Second),
+								RequestTimeout:     45 * time.Second,
+								RequestReadTimeout: 4 * time.Second,
 								RateLimit:          2,
 							},
 						},
@@ -67,8 +67,8 @@ func TestRenderOptions_render(t *testing.T) {
 					},
 					Prefetch: config.NydusdPrefetchConfig{
 						ConcurrentBlobCount: 4,
-						RequestTimeout:      config.Duration(2 * time.Hour),
-						RetryInterval:       config.Duration(3 * time.Hour),
+						RequestTimeout:      2 * time.Hour,
+						RetryInterval:       3 * time.Hour,
 						Scope:               "auto",
 					},
 				},
@@ -162,8 +162,8 @@ func TestRenderOptions_render(t *testing.T) {
 						Config: config.NydusdRegistryConfig{
 							Dragonfly: config.NydusdDragonflyConfig{
 								SchedulerEndpoint:  "http://scheduler:8002",
-								RequestTimeout:     config.Duration(time.Minute),
-								RequestReadTimeout: config.Duration(5 * time.Second),
+								RequestTimeout:     time.Minute,
+								RequestReadTimeout: 5 * time.Second,
 							},
 						},
 					},
@@ -304,7 +304,7 @@ func TestFileSystem_renderDaemonConfig(t *testing.T) {
 			cfg.RuntimeDir = filepath.Join(root, "run")
 			cfg.Registry.ConfigPath = ""
 			cfg.Nydusd.Binary = filepath.Join(root, "nydus")
-			cfg.Nydusd.MountTimeout = config.Duration(2 * time.Second)
+			cfg.Nydusd.MountTimeout = 2 * time.Second
 			cfg.Cgroup = config.CgroupConfig{Slice: config.DefaultCgroupSlice}
 			assert.NoError(t, os.CopyFS(root, mockRootFS))
 			assert.NoError(t, os.MkdirAll(cfg.CacheDir(), 0o700))

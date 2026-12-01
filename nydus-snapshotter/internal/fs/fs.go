@@ -164,7 +164,7 @@ type fileSystem struct {
 // New returns the Nydus v3 file system. It starts the daemon slice with its
 // limits, applies the daemon limits to the daemons already running and
 // recovers the preheats a previous run left.
-func New(ctx context.Context, cfg *config.Config, systemd systemd.Systemd, s store.Store, keychain keychain.Keychain, startLock sync.Locker) (FileSystem, error) {
+func New(ctx context.Context, cfg *config.Config, systemd systemd.Systemd, store store.Store, keychain keychain.Keychain, startLock sync.Locker) (FileSystem, error) {
 	driver, err := newDriver(cfg.Nydusd.Driver)
 	if err != nil {
 		return nil, err
@@ -176,9 +176,9 @@ func New(ctx context.Context, cfg *config.Config, systemd systemd.Systemd, s sto
 		}
 	}
 
-	f := &fileSystem{
+	fs := &fileSystem{
 		systemd:   systemd,
-		store:     s,
+		store:     store,
 		keychain:  keychain,
 		hosts:     registry.NewHosts(cfg.Registry.ConfigPath),
 		driver:    driver,
@@ -187,24 +187,24 @@ func New(ctx context.Context, cfg *config.Config, systemd systemd.Systemd, s sto
 		startLock: startLock,
 		preheats:  newPreheatQueue(cfg.Preheat.MaxConcurrentImages),
 	}
-	f.cfg.Store(cfg)
+	fs.cfg.Store(cfg)
 
-	deferred, err := f.startDaemonSlice(ctx, cfg)
+	deferred, err := fs.startDaemonSlice(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
 
 	// Daemons that outlived a restart take the limits this start read.
-	if err := f.limitDaemons(ctx, cfg); err != nil {
+	if err := fs.limitDaemons(ctx, cfg); err != nil {
 		log.G(ctx).WithError(err).Warn("apply daemon limits, retrying on release")
 		deferred = true
 	}
-	f.limitsDeferred.Store(deferred)
+	fs.limitsDeferred.Store(deferred)
 
 	// Preheats that outlived a restart are watched once Run starts.
-	f.preheats.recovered = f.recoverPreheats(ctx)
+	fs.preheats.recovered = fs.recoverPreheats(ctx)
 
-	return f, nil
+	return fs, nil
 }
 
 // Mount ensures the daemon serving the image is ready and returns its
@@ -225,14 +225,14 @@ func (f *fileSystem) Mount(ctx context.Context, image *Image) (string, error) {
 	defer f.locker.Unlock(string(id))
 
 	cfg := f.cfg.Load()
-	d := f.daemon(cfg, id)
-	state, err := f.settledUnitState(ctx, cfg, d.Record.Unit)
+	daemon := f.daemon(cfg, id)
+	state, err := f.settledUnitState(ctx, cfg, daemon.Record.Unit)
 	if err != nil {
-		return "", fmt.Errorf("wait for unit %s to settle: %w", d.Record.Unit, err)
+		return "", fmt.Errorf("wait for unit %s to settle: %w", daemon.Record.Unit, err)
 	}
 
 	if state == systemd.ActiveStateActive {
-		return f.reuseDaemon(ctx, d, image)
+		return f.reuseDaemon(ctx, daemon, image)
 	}
 
 	// Fail fast before credentials are known, or the daemon could never get
@@ -248,21 +248,21 @@ func (f *fileSystem) Mount(ctx context.Context, image *Image) (string, error) {
 
 	start := time.Now()
 	metrics.DaemonStartsTotal.Inc()
-	if err := f.startDaemon(ctx, cfg, d, ref, image); err != nil {
+	if err := f.startDaemon(ctx, cfg, daemon, ref, image); err != nil {
 		metrics.DaemonStartFailuresTotal.Inc()
-		f.abortDaemonStart(ctx, cfg, d)
+		f.abortDaemonStart(ctx, cfg, daemon)
 		return "", err
 	}
 	metrics.DaemonStartDuration.Observe(time.Since(start).Seconds())
 
 	// A reload that listed the units before this one started missed it.
 	if latest := f.cfg.Load(); latest != cfg {
-		if err := f.systemd.SetResources(ctx, d.Record.Unit, f.daemonResources(latest)); err != nil {
-			log.G(ctx).WithError(err).WithField("unit", d.Record.Unit).Warn("apply reloaded daemon limits")
+		if err := f.systemd.SetResources(ctx, daemon.Record.Unit, f.daemonResources(latest)); err != nil {
+			log.G(ctx).WithError(err).WithField("unit", daemon.Record.Unit).Warn("apply reloaded daemon limits")
 		}
 	}
 
-	return d.Record.Mountpoint, nil
+	return daemon.Record.Mountpoint, nil
 }
 
 // Release stops every daemon whose image is no longer used and forgets
@@ -393,24 +393,24 @@ func (f *fileSystem) probeDaemons(ctx context.Context, cfg *config.Config, ids [
 // answers. It reports the daemon when it stops and when it resumes answering.
 // A daemon that does not answer may still serve its containers, so it is
 // never stopped here.
-func (f *fileSystem) probeDaemon(ctx context.Context, d *Daemon) {
-	err := f.checkDaemonReady(ctx, d)
+func (f *fileSystem) probeDaemon(ctx context.Context, daemon *Daemon) {
+	err := f.checkDaemonReady(ctx, daemon)
 
 	// A pass that ended tells nothing about the daemon.
 	if ctx.Err() != nil {
 		return
 	}
 
-	logger := log.G(ctx).WithField("unit", d.Record.Unit)
+	logger := log.G(ctx).WithField("unit", daemon.Record.Unit)
 	if err != nil {
-		if _, reported := f.unresponsive.LoadOrStore(d.id, struct{}{}); !reported {
+		if _, reported := f.unresponsive.LoadOrStore(daemon.id, struct{}{}); !reported {
 			logger.WithError(err).Warn("daemon does not answer, its containers may hang")
 		}
 
 		return
 	}
 
-	if _, reported := f.unresponsive.LoadAndDelete(d.id); reported {
+	if _, reported := f.unresponsive.LoadAndDelete(daemon.id); reported {
 		logger.Info("daemon answers again")
 	}
 }
@@ -430,8 +430,8 @@ func (f *fileSystem) releaseDaemon(ctx context.Context, cfg *config.Config, id d
 	}
 	_, inUse := images[id.ChainID()]
 
-	d := f.daemon(cfg, id)
-	state, err := f.systemd.ActiveState(ctx, d.Record.Unit)
+	daemon := f.daemon(cfg, id)
+	state, err := f.systemd.ActiveState(ctx, daemon.Record.Unit)
 	if err != nil {
 		return err
 	}
@@ -444,23 +444,23 @@ func (f *fileSystem) releaseDaemon(ctx context.Context, cfg *config.Config, id d
 		// Keep the record, so the daemon's files are cleaned up once unused.
 		// A daemon whose tmpfs runtime dir is gone went with a reboot, which
 		// is no crash.
-		if _, err := os.Stat(d.RuntimeDir); err != nil {
+		if _, err := os.Stat(daemon.RuntimeDir); err != nil {
 			return nil
 		}
 
-		return f.recordDaemonFailure(ctx, d)
+		return f.recordDaemonFailure(ctx, daemon)
 	}
 
-	log.G(ctx).WithField("unit", d.Record.Unit).Info("stopping unused daemon")
-	return f.stopDaemon(ctx, d)
+	log.G(ctx).WithField("unit", daemon.Record.Unit).Info("stopping unused daemon")
+	return f.stopDaemon(ctx, daemon)
 }
 
 // recordDaemonFailure records that a daemon exited while its image was in
 // use, and counts and reports it once: a record that tells the failure was
 // reported, by this snapshotter or the one before its restart. The next start
 // of the daemon writes a new record.
-func (f *fileSystem) recordDaemonFailure(ctx context.Context, d *Daemon) error {
-	record, err := f.store.GetDaemon(d.Record.ChainID)
+func (f *fileSystem) recordDaemonFailure(ctx context.Context, daemon *Daemon) error {
+	record, err := f.store.GetDaemon(daemon.Record.ChainID)
 	if err != nil {
 		return err
 	}
@@ -519,5 +519,5 @@ func (f *fileSystem) daemonUnits(ctx context.Context, cfg *config.Config) (map[d
 
 // mountTimeout returns how long a Mount may take.
 func (f *fileSystem) mountTimeout(cfg *config.Config) time.Duration {
-	return mountTimeoutFactor * time.Duration(cfg.Nydusd.MountTimeout)
+	return mountTimeoutFactor * cfg.Nydusd.MountTimeout
 }

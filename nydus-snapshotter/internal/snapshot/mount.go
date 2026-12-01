@@ -35,7 +35,7 @@ type layer struct {
 func (s *snapshotter) mounts(ctx context.Context, snap storage.Snapshot, info snapshots.Info) ([]mount.Mount, error) {
 	// A nydus layer being unpacked has only empty data layers below it, so it
 	// mounts its own directory instead of a long chain of empty lower dirs.
-	if l := labels(info.Labels); snap.Kind == snapshots.KindActive && snapshotKey(info.Name).isUnpack() && (l.isNydusBlob() || l.isNydusBootstrap()) {
+	if snapLabels := labels(info.Labels); snap.Kind == snapshots.KindActive && snapshotKey(info.Name).isUnpack() && (snapLabels.isNydusBlob() || snapLabels.isNydusBootstrap()) {
 		return s.overlayMounts(snap, nil), nil
 	}
 
@@ -50,8 +50,8 @@ func (s *snapshotter) mounts(ctx context.Context, snap storage.Snapshot, info sn
 		return nil, err
 	}
 
-	i := slices.IndexFunc(layers, func(l layer) bool {
-		return labels(l.info.Labels).isNydusBootstrap()
+	i := slices.IndexFunc(layers, func(item layer) bool {
+		return labels(item.info.Labels).isNydusBootstrap()
 	})
 
 	if i < 0 {
@@ -106,9 +106,9 @@ func (s *snapshotter) mountImage(ctx context.Context, bootstrap layer) (string, 
 // labels (Image.Unpack, CRI's fallback unpack, image volumes), and the
 // container would start on a rootfs holding only image/image.boot.
 func (s *snapshotter) checkUnlabelledNydus(layers []layer) error {
-	for _, l := range layers {
-		if labels(l.info.Labels).isNydusBlob() {
-			return fmt.Errorf("snapshot %s is a nydus data layer without a labelled bootstrap, remove the image and pull it through CRI again: %w", l.info.Name, errdefs.ErrFailedPrecondition)
+	for _, layer := range layers {
+		if labels(layer.info.Labels).isNydusBlob() {
+			return fmt.Errorf("snapshot %s is a nydus data layer without a labelled bootstrap, remove the image and pull it through CRI again: %w", layer.info.Name, errdefs.ErrFailedPrecondition)
 		}
 	}
 
@@ -159,8 +159,8 @@ func (s *snapshotter) overlayMounts(snap storage.Snapshot, lowers []string) []mo
 // upperPaths returns the fs directories of layers.
 func (s *snapshotter) upperPaths(layers []layer) []string {
 	paths := make([]string, 0, len(layers))
-	for _, l := range layers {
-		paths = append(paths, s.upperPath(l.id))
+	for _, layer := range layers {
+		paths = append(paths, s.upperPath(layer.id))
 	}
 
 	return paths
