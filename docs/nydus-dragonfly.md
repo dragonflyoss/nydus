@@ -368,8 +368,8 @@ and trigger fallback to the HTTP proxy path.
 |---------|------|---------|
 | `backend-dragonfly-proxy` | `dragonfly-client-util` | Dragonfly SDK integration. x86_64/aarch64 only (ring crate limitation). |
 
-The following capabilities are always compiled in (no feature flag required):
-- **DNS resolution** (`hickory-resolver`, `once_cell`): Caching and singleflight deduplication via hickory-dns.
+The following capabilities have no feature flag of their own:
+- **DNS resolution** (`hickory-resolver`, `once_cell`): Caching and singleflight deduplication via hickory-dns. Compiled in with `backend-oss`, `backend-registry`, `backend-s3`, and `backend-http-proxy`.
 - **QPS rate limiter** (`rand`): Source fallback protection to prevent thundering herd on origin.
 - **Prefetch rate limiter** (`leaky-bucket`): Bandwidth throttling for background prefetch.
 
