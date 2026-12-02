@@ -38,7 +38,7 @@ var (
 
 	mockPreheatToken = &PreheatCredential{BearerToken: "token"}
 
-	mockPreheatSucceeded = &preheatProgress{
+	mockPreheatSucceeded = &Preheat{
 		State: PreheatStateSucceeded,
 		Blobs: []PreheatBlob{
 			{Digest: "sha256:" + mockBlobID, ContentLength: 512, FinishedContentLength: 512, IsFinished: true},
@@ -47,7 +47,7 @@ var (
 		UpdatedAt: time.Now(),
 	}
 
-	mockPreheatFailed = &preheatProgress{
+	mockPreheatFailed = &Preheat{
 		State: PreheatStateFailed,
 		Blobs: []PreheatBlob{
 			{Digest: "sha256:" + mockBlobID, ContentLength: 512, FinishedContentLength: 512, IsFinished: true},
@@ -57,7 +57,7 @@ var (
 		UpdatedAt:   time.Now(),
 	}
 
-	mockPreheatRunning = &preheatProgress{
+	mockPreheatRunning = &Preheat{
 		State: PreheatStateRunning,
 		Blobs: []PreheatBlob{
 			{Digest: "sha256:" + mockBlobID, ContentLength: 512, FinishedContentLength: 512, IsFinished: true},
@@ -67,7 +67,7 @@ var (
 	}
 )
 
-func writeMockPreheatState(dir string, progress *preheatProgress) error {
+func writeMockPreheatState(dir string, progress *Preheat) error {
 	data, err := json.Marshal(progress)
 	if err != nil {
 		return err
@@ -369,21 +369,15 @@ func TestFileSystem_Preheat(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, image *Image) {
 				assert := assert.New(t)
 				f.preheater.mu.Lock()
-				f.preheater.jobs[daemonID(mockID)] = &preheatJob{
-					id: daemonID(mockID),
-					preheat: Preheat{
-						State:     PreheatStateFailed,
-						CreatedAt: time.Now().Add(-time.Hour),
-						UpdatedAt: time.Now().Add(-time.Minute),
-					},
+				f.preheater.jobs[daemonID(mockID)] = &Preheat{
+					State:     PreheatStateFailed,
+					CreatedAt: time.Now().Add(-time.Hour),
+					UpdatedAt: time.Now().Add(-time.Minute),
 				}
-				f.preheater.jobs[daemonID(mockOtherID)] = &preheatJob{
-					id: daemonID(mockOtherID),
-					preheat: Preheat{
-						State:     PreheatStateSucceeded,
-						CreatedAt: time.Now().Add(-preheatRetention - time.Hour),
-						UpdatedAt: time.Now().Add(-preheatRetention - time.Minute),
-					},
+				f.preheater.jobs[daemonID(mockOtherID)] = &Preheat{
+					State:     PreheatStateSucceeded,
+					CreatedAt: time.Now().Add(-preheatRetention - time.Hour),
+					UpdatedAt: time.Now().Add(-preheatRetention - time.Minute),
 				}
 				f.preheater.mu.Unlock()
 
@@ -491,11 +485,7 @@ func TestPreheater_startUnit(t *testing.T) {
 				ref, err := registry.ParseReference(image.Ref)
 				assert.NoError(err)
 
-				job := &preheatJob{id: daemonID(mockID), image: image, ref: ref, credential: mockPreheatCredential}
-				assert.NoError(f.preheater.startUnit(t.Context(), cfg, job, dir))
-				assert.Nil(job.image)
-				assert.Nil(job.ref)
-				assert.Nil(job.credential)
+				assert.NoError(f.preheater.startUnit(t.Context(), cfg, daemonID(mockID), image, ref, mockPreheatCredential, dir))
 				assert.FileExists(filepath.Join(cfg.CacheDir(), mockBlobID+gc.BlobMetaSuffix))
 
 				rendered, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
@@ -536,8 +526,7 @@ func TestPreheater_startUnit(t *testing.T) {
 				ref, err := registry.ParseReference(image.Ref)
 				assert.NoError(err)
 
-				job := &preheatJob{id: daemonID(mockID), image: image, ref: ref, credential: mockPreheatToken}
-				assert.NoError(f.preheater.startUnit(t.Context(), cfg, job, dir))
+				assert.NoError(f.preheater.startUnit(t.Context(), cfg, daemonID(mockID), image, ref, mockPreheatToken, dir))
 				rendered, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
 				assert.NoError(err)
 				assert.Contains(string(rendered), "registry_token: token")
@@ -590,15 +579,12 @@ func TestFileSystem_StatPreheat(t *testing.T) {
 			chainID: mockChainID,
 			prepare: func(t *testing.T, f *fileSystem) {
 				createdAt := time.Now().Add(-2 * time.Hour)
-				f.preheater.jobs[daemonID(mockID)] = &preheatJob{
-					id: daemonID(mockID),
-					preheat: Preheat{
-						State:       PreheatStateFailed,
-						Blobs:       mockPreheatFailed.Blobs,
-						Description: mockPreheatFailed.Description,
-						CreatedAt:   createdAt,
-						UpdatedAt:   time.Now().Add(-time.Hour),
-					},
+				f.preheater.jobs[daemonID(mockID)] = &Preheat{
+					State:       PreheatStateFailed,
+					Blobs:       mockPreheatFailed.Blobs,
+					Description: mockPreheatFailed.Description,
+					CreatedAt:   createdAt,
+					UpdatedAt:   time.Now().Add(-time.Hour),
 				}
 			},
 			expect: func(t *testing.T, preheat *Preheat, err error) {
@@ -613,13 +599,10 @@ func TestFileSystem_StatPreheat(t *testing.T) {
 			name:    "finished preheat that expired",
 			chainID: mockChainID,
 			prepare: func(t *testing.T, f *fileSystem) {
-				f.preheater.jobs[daemonID(mockID)] = &preheatJob{
-					id: daemonID(mockID),
-					preheat: Preheat{
-						State:     PreheatStateSucceeded,
-						CreatedAt: time.Now().Add(-preheatRetention - time.Hour),
-						UpdatedAt: time.Now().Add(-preheatRetention - time.Minute),
-					},
+				f.preheater.jobs[daemonID(mockID)] = &Preheat{
+					State:     PreheatStateSucceeded,
+					CreatedAt: time.Now().Add(-preheatRetention - time.Hour),
+					UpdatedAt: time.Now().Add(-preheatRetention - time.Minute),
 				}
 			},
 			expect: func(t *testing.T, preheat *Preheat, err error) {
@@ -632,13 +615,10 @@ func TestFileSystem_StatPreheat(t *testing.T) {
 			chainID: mockChainID,
 			prepare: func(t *testing.T, f *fileSystem) {
 				now := time.Now()
-				f.preheater.jobs[daemonID(mockID)] = &preheatJob{
-					id: daemonID(mockID),
-					preheat: Preheat{
-						State:     PreheatStatePending,
-						CreatedAt: now,
-						UpdatedAt: now,
-					},
+				f.preheater.jobs[daemonID(mockID)] = &Preheat{
+					State:     PreheatStatePending,
+					CreatedAt: now,
+					UpdatedAt: now,
 				}
 			},
 			expect: func(t *testing.T, preheat *Preheat, err error) {
@@ -654,13 +634,10 @@ func TestFileSystem_StatPreheat(t *testing.T) {
 			chainID: mockChainID,
 			prepare: func(t *testing.T, f *fileSystem) {
 				now := time.Now()
-				f.preheater.jobs[daemonID(mockID)] = &preheatJob{
-					id: daemonID(mockID),
-					preheat: Preheat{
-						State:     PreheatStateRunning,
-						CreatedAt: now,
-						UpdatedAt: now,
-					},
+				f.preheater.jobs[daemonID(mockID)] = &Preheat{
+					State:     PreheatStateRunning,
+					CreatedAt: now,
+					UpdatedAt: now,
 				}
 			},
 			expect: func(t *testing.T, preheat *Preheat, err error) {
@@ -677,13 +654,10 @@ func TestFileSystem_StatPreheat(t *testing.T) {
 				dir := f.cfg.Load().PreheatRuntimeDir(mockID)
 				assert.NoError(t, os.MkdirAll(dir, 0o700))
 				assert.NoError(t, writeMockPreheatState(dir, mockPreheatRunning))
-				f.preheater.jobs[daemonID(mockID)] = &preheatJob{
-					id: daemonID(mockID),
-					preheat: Preheat{
-						State:     PreheatStateRunning,
-						CreatedAt: time.Now().Add(-time.Minute),
-						UpdatedAt: time.Now().Add(-time.Minute),
-					},
+				f.preheater.jobs[daemonID(mockID)] = &Preheat{
+					State:     PreheatStateRunning,
+					CreatedAt: time.Now().Add(-time.Minute),
+					UpdatedAt: time.Now().Add(-time.Minute),
 				}
 			},
 			expect: func(t *testing.T, preheat *Preheat, err error) {
@@ -700,13 +674,10 @@ func TestFileSystem_StatPreheat(t *testing.T) {
 				dir := f.cfg.Load().PreheatRuntimeDir(mockID)
 				assert.NoError(t, os.MkdirAll(dir, 0o700))
 				assert.NoError(t, os.WriteFile(filepath.Join(dir, preheatStateFile), []byte("foo"), 0o600))
-				f.preheater.jobs[daemonID(mockID)] = &preheatJob{
-					id: daemonID(mockID),
-					preheat: Preheat{
-						State:     PreheatStateRunning,
-						CreatedAt: time.Now(),
-						UpdatedAt: time.Now(),
-					},
+				f.preheater.jobs[daemonID(mockID)] = &Preheat{
+					State:     PreheatStateRunning,
+					CreatedAt: time.Now(),
+					UpdatedAt: time.Now(),
 				}
 			},
 			expect: func(t *testing.T, preheat *Preheat, err error) {

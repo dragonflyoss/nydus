@@ -151,7 +151,7 @@ type fileSystem struct {
 	unresponsiveDaemons map[daemonID]struct{}
 
 	// preheater runs and tracks image preheats.
-	preheater *preheater
+	*preheater
 
 	// cgroupLimitsMu serializes applyCgroupLimits, so the limits of the latest
 	// config are the ones applied last.
