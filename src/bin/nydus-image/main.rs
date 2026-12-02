@@ -31,11 +31,11 @@ use nix::unistd::{getegid, geteuid};
 use nydus::{get_build_time_info, setup_logging};
 use nydus_api::{BuildTimeInfo, ConfigV2, LocalFsConfig};
 use nydus_builder::{
-    attributes::Attributes, generate_prefetch_file_info, parse_chunk_dict_arg,
-    update_ctx_from_bootstrap, ArtifactStorage, BlobCacheGenerator, BlobCompactor, BlobManager,
-    BootstrapManager, BuildContext, BuildOutput, Builder, ChunkdictBlobInfo, ChunkdictChunkInfo,
-    ConversionType, DirectoryBuilder, Feature, Features, Generator, HashChunkDict, Merger,
-    OptimizePrefetch, Prefetch, PrefetchPolicy, StargzBuilder, TarballBuilder, Tree, WhiteoutSpec,
+    generate_prefetch_file_info, parse_chunk_dict_arg, update_ctx_from_bootstrap, ArtifactStorage,
+    BlobCacheGenerator, BlobCompactor, BlobManager, BootstrapManager, BuildContext, BuildOutput,
+    Builder, ChunkdictBlobInfo, ChunkdictChunkInfo, ConversionType, DirectoryBuilder, Feature,
+    Features, Generator, HashChunkDict, Merger, OptimizePrefetch, Prefetch, PrefetchPolicy,
+    StargzBuilder, TarballBuilder, Tree, WhiteoutSpec,
 };
 
 use nydus_rafs::metadata::{MergeError, RafsSuper, RafsSuperConfig, RafsVersion};
@@ -51,6 +51,7 @@ use nydus_utils::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::attributes::parse_attributes;
 use crate::unpack::{OCIUnpacker, Unpacker};
 use crate::validator::Validator;
 use nydus_rafs::metadata::layout::v5::{RafsV5BlobTable, RafsV5ExtBlobTable};
@@ -63,6 +64,7 @@ use nydus_service::ServiceArgs;
 #[cfg(target_os = "linux")]
 use std::str::FromStr;
 
+mod attributes;
 mod deduplicate;
 mod inspect;
 mod stat;
@@ -1250,7 +1252,7 @@ impl Command {
 
         let attributes = matches
             .get_one::<PathBuf>("attributes")
-            .map(Attributes::from)
+            .map(parse_attributes)
             .transpose()?
             .unwrap_or_default();
         let external_blob_storage = matches

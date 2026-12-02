@@ -2213,7 +2213,6 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.21.7",
- "gix-attributes",
  "hex",
  "indexmap",
  "libc",
@@ -2275,6 +2274,7 @@ dependencies = [
  "clap",
  "flexi_logger",
  "fuse-backend-rs",
+ "gix-attributes",
  "hex",
  "http-body-util",
  "hyper",
