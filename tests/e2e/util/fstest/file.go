@@ -118,6 +118,8 @@ func SameRangeCold(src, mnt string, off, n int64) error {
 	return sameRange(src, mnt, off, n, true)
 }
 
+// sameRange checks that mnt holds the bytes of src in [off, off+n), evicting
+// that range of mnt from the page cache first when cold is set.
 func sameRange(src, mnt string, off, n int64, cold bool) error {
 	want, err := ReadAt(src, off, n)
 	if err != nil {

@@ -137,5 +137,6 @@ func sourceHash(t testing.TB) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	return key
 }

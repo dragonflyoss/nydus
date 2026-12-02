@@ -20,7 +20,8 @@ import (
 )
 
 const (
-	semanticLayout = "zstd-4k"
+	semanticLayout       = "zstd-4k"
+	nativeSemanticLayout = "erofs-lz4"
 
 	faultInLimit    = 8 << 20
 	unprivilegedUID = 65534
@@ -65,7 +66,9 @@ var semanticCases = []testCase{
 	{name: "WriteRejection", test: testWriteRejection},
 	{name: "Mmap", test: testMmap},
 	{name: "ZeroCopy", test: testZeroCopy},
-	{name: "DirectIO", test: testDirectIO},
+	{name: "DirectIO", test: testDirectIO, applies: func(m *mounted) bool {
+		return m.directIO(m.Path(directIOFile))
+	}},
 	{name: "Concurrency", test: testConcurrency},
 	{name: "Attributes", test: testAttributes},
 }
@@ -80,16 +83,28 @@ var dataCases = []testCase{
 }
 
 var ownCases = []struct {
-	name string
-	test func(t *testing.T, a mount.Adapter)
+	name       string
+	test       func(t *testing.T, a mount.Adapter)
+	daemonOnly bool
 }{
-	{name: "BackendFailure", test: testBackendFailure},
-	{name: "FileHandle", test: testFileHandle},
+	{name: "BackendFailure", test: testBackendFailure, daemonOnly: true},
+	{name: "Lifecycle", test: testLifecycle},
+	{name: "FileHandle", test: testFileHandle, daemonOnly: true},
 }
 
 func semanticImage(t *testing.T) fixture.Image {
 	t.Helper()
 	return fixture.Build(t, fixture.Stress, fixture.MustLayout(t, semanticLayout))
+}
+
+func semanticImageFor(t *testing.T, a mount.Adapter) fixture.Image {
+	t.Helper()
+	layout := semanticLayout
+	if mount.TraitsOf(a).Daemonless {
+		layout = nativeSemanticLayout
+	}
+
+	return fixture.Build(t, fixture.Stress, fixture.MustLayout(t, layout))
 }
 
 func testAdapter(t *testing.T, a mount.Adapter) {
@@ -109,18 +124,15 @@ func testAdapter(t *testing.T, a mount.Adapter) {
 		})
 	}
 
-	t.Run("Lifecycle", func(t *testing.T) {
-		t.Parallel()
-		testLifecycle(t, a)
-	})
-
-	if !daemonless {
-		for _, c := range ownCases {
-			t.Run(c.name, func(t *testing.T) {
-				t.Parallel()
-				c.test(t, a)
-			})
+	for _, c := range ownCases {
+		if c.daemonOnly && daemonless {
+			continue
 		}
+
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			c.test(t, a)
+		})
 	}
 
 	for _, name := range fixture.Matrix {

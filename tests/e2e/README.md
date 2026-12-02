@@ -274,9 +274,9 @@ kubernetes' `test/e2e/framework/*`:
 | `env`         | Binaries under test, preconditions (`Require*`), `NYDUS_E2E_*` knobs.     |
 | `corpus`      | Source tree generators.                                                   |
 | `fixture`     | Named corpora and GA layouts, built once and cached across test binaries. |
-| `mount`       | Daemons, the FUSE/fileio adapters, configs, the apiserver client.         |
-| `fstest`      | The judges: tree diff, manifest trees, extents, tar views, dirents.       |
-| `erofs`       | EROFS device table and fsck.erofs.                                        |
+| `mount`       | Daemons, the FUSE/fileio/kernel adapters, overlayfs helper, configs, the apiserver client. |
+| `fstest`      | The judges: tree diff, manifest trees, extents, tar views, dirents, direct/async I/O.      |
+| `erofs`       | EROFS superblock/inode/device-table inspection and fsck.erofs.                             |
 | `registry`    | In-process OCI registry behind a fault-injecting proxy.                   |
 | `proc`        | fd/thread/RSS/mount sampling for leak checks.                             |
 

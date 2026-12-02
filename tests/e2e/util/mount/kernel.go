@@ -14,8 +14,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const erofsBlockSize = 4096
-
 // Kernel mounts a native image with the kernel EROFS driver alone, over
 // read-only loop devices of the bootstrap and its blobs: no nydus process
 // serves the mount, so what it reads is what the builder wrote.
@@ -55,22 +53,25 @@ func MustHaveEROFS(t testing.TB, layout fixture.Layout) {
 	env.MustHaveRoot(t)
 
 	// A vendor kernel may carry both features under an older version.
-	if !env.Bool(t, "NYDUS_E2E_EROFS_BACKPORTED", false) {
+	backported := env.Bool(t, "NYDUS_E2E_EROFS_BACKPORTED", false)
+	if !backported {
 		env.MustHaveKernel(t, 5, 16, "EROFS chunk-based files on extra devices")
-
-		if layout.Compressor() == "erofs-lz4" {
-			env.MustHaveKernel(t, 6, 1, "EROFS LZ4 fragments")
-		}
 	}
 
-	if layout.Compressor() == "erofs-zstd" {
+	switch layout.Compressor() {
+	case "erofs-lz4":
+		if !backported {
+			env.MustHaveKernel(t, 6, 1, "EROFS LZ4 fragments")
+		}
+
+	case "erofs-zstd":
 		env.MustHaveKernel(t, 6, 10, "EROFS zstd")
 	}
 
 	env.MustHaveFilesystem(t, "erofs")
 	env.LookPath(t, "losetup")
 
-	if os.Getpagesize() != erofsBlockSize {
+	if os.Getpagesize() != erofs.BlockSize {
 		env.Skipf(t, "EROFS images use 4KiB blocks, the page size is %d", os.Getpagesize())
 	}
 }
@@ -114,9 +115,13 @@ func TryEROFS(t testing.TB, mnt, bootstrap string, devices []string) error {
 		opts = append(opts, "device="+attach(path))
 	}
 
+	if err := unix.Mount(primary, mnt, "erofs", unix.MS_RDONLY, strings.Join(opts, ",")); err != nil {
+		return err
+	}
+
 	t.Cleanup(func() { Unmount(mnt) })
 
-	return unix.Mount(primary, mnt, "erofs", unix.MS_RDONLY, strings.Join(opts, ","))
+	return nil
 }
 
 // DeviceFiles returns the files in dir backing the extra devices of

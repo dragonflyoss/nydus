@@ -9,26 +9,32 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"golang.org/x/sys/unix"
+
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/erofs"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
-	"github.com/stretchr/testify/assert"
-	"golang.org/x/sys/unix"
 )
 
-const readTimeout = 30 * time.Second
+const (
+	corruptReadTimeout  = 30 * time.Second
+	corruptReadAttempts = 2
+	corruptVictimFile   = "victim"
+)
 
 func TestCorruptImage(t *testing.T) {
 	t.Parallel()
 	layout := fixture.MustLayout(t, "erofs-lz4")
 	mount.MustHaveEROFS(t, layout)
+
 	dir := env.WorkDir(t)
 	src := filepath.Join(dir, "source")
 	if !assert.NoError(t, os.MkdirAll(src, 0o755)) {
 		t.FailNow()
 	}
-	if !assert.NoError(t, os.WriteFile(filepath.Join(src, "victim"), bytes.Repeat([]byte("nydus erofs lz4 "), 1<<16), 0o644)) {
+	if !assert.NoError(t, os.WriteFile(filepath.Join(src, corruptVictimFile), bytes.Repeat([]byte("nydus erofs lz4 "), 1<<16), 0o644)) {
 		t.FailNow()
 	}
 
@@ -39,56 +45,86 @@ func TestCorruptImage(t *testing.T) {
 	}
 
 	var victim unix.Stat_t
-	if !assert.NoError(t, unix.Stat(filepath.Join(mountEROFS(t, pristine.Bootstrap, pristine.Blobs), "victim"), &victim)) {
+	if !assert.NoError(t, unix.Stat(filepath.Join(mountEROFS(t, pristine.Bootstrap, pristine.Blobs), corruptVictimFile), &victim)) {
 		t.FailNow()
 	}
 
-	index, err := erofs.LclusterIndexOff(bootstrap, victim.Ino, 1)
+	lclusterOff, err := erofs.LclusterIndexOff(bootstrap, victim.Ino, 1)
 	if !assert.NoError(t, err) {
 		t.FailNow()
 	}
 
-	for _, tc := range []struct {
+	tests := []struct {
 		name string
 		blob bool
 		off  int64
-		n    int
+		size int
 	}{
-		{"RootInode", false, erofs.InodeOff(bootstrap, erofs.RootNid(bootstrap)), 32},
-		{"LclusterIndex", false, index, 8},
-		{"CompressedData", true, 0, 4096},
-	} {
+		{
+			name: "RootInode",
+			off:  erofs.InodeOff(bootstrap, erofs.RootNID(bootstrap)),
+			size: erofs.InodeSlotSize,
+		},
+		{
+			name: "LclusterIndex",
+			off:  lclusterOff,
+			size: erofs.LclusterIndexSize,
+		},
+		{
+			name: "CompressedData",
+			blob: true,
+			off:  0,
+			size: erofs.BlockSize,
+		},
+	}
+
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			img := fixture.Copy(t, pristine)
 
-			path := img.Bootstrap
+			target := img.Bootstrap
 			if tc.blob {
-				path = img.Blob(t)
+				target = img.Blob(t)
 			}
 
-			f, err := os.OpenFile(path, os.O_WRONLY, 0)
-			if !assert.NoError(t, err) {
-				t.FailNow()
-			}
-
-			_, err = f.WriteAt(bytes.Repeat([]byte{0xff}, tc.n), tc.off)
-			if !assert.NoError(t, err) || !assert.NoError(t, f.Close()) {
-				t.FailNow()
-			}
+			overwriteBytes(t, target, tc.off, tc.size, 0xff)
 
 			mnt := filepath.Join(env.WorkDir(t), "mnt")
-			if mount.TryEROFS(t, mnt, img.Bootstrap, img.Blobs) != nil {
+			if err := mount.TryEROFS(t, mnt, img.Bootstrap, img.Blobs); err != nil {
+				t.Logf("mount rejected damaged image: %v", err)
 				return
 			}
 
-			for range 2 {
-				ctx, cancel := context.WithTimeout(t.Context(), readTimeout)
-				err := exec.CommandContext(ctx, "cat", filepath.Join(mnt, "victim")).Run()
-
+			for range corruptReadAttempts {
+				ctx, cancel := context.WithTimeout(t.Context(), corruptReadTimeout)
+				err := exec.CommandContext(ctx, "cat", filepath.Join(mnt, corruptVictimFile)).Run()
+				ctxErr := ctx.Err()
 				cancel()
-				assert.EqualError(t, err, "exit status 1")
+
+				if !assert.NoError(t, ctxErr) {
+					t.FailNow()
+				}
+
+				var exitErr *exec.ExitError
+				if assert.ErrorAs(t, err, &exitErr) {
+					assert.Equal(t, 1, exitErr.ExitCode())
+				}
 			}
 		})
+	}
+}
+
+func overwriteBytes(t testing.TB, path string, off int64, size int, fill byte) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
+	_, writeErr := f.WriteAt(bytes.Repeat([]byte{fill}, size), off)
+	closeErr := f.Close()
+	if !assert.NoError(t, writeErr) || !assert.NoError(t, closeErr) {
+		t.FailNow()
 	}
 }

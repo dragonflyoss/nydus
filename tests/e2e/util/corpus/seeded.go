@@ -66,12 +66,18 @@ func (c *seeded) Text(n int) []byte {
 // longer than a block from anywhere in its 64KiB window, its own start
 // included: a read of part of a pcluster starts and stops inside either.
 func (c *seeded) Matches(n int) []byte {
-	var b []byte
+	b := make([]byte, 0, n)
 	for len(b) < n {
-		b = append(b, c.Random(1+c.rng.Intn(8<<10))...)
-		at := len(b) - 1 - c.rng.Intn(min(len(b), 65535))
+		lit := c.Random(1 + c.rng.Intn(8<<10))
+		b = append(b, lit[:min(len(lit), n-len(b))]...)
+		if len(b) >= n {
+			break
+		}
 
-		for range 4096 + c.rng.Intn(28<<10) {
+		at := len(b) - 1 - c.rng.Intn(min(len(b), 65535))
+		matchLen := min(4096+c.rng.Intn(28<<10), n-len(b))
+
+		for range matchLen {
 			b = append(b, b[at])
 			at++
 		}
@@ -221,6 +227,7 @@ func seededData(t testing.TB, c *seeded) {
 
 	c.CreateFile(t, "data/content/barely_compressible", barely)
 	c.CreateFile(t, "data/content/long_matches", c.Matches(4<<20))
+
 	// Zero blocks inside data chunks, so no chunk is a hole.
 	mixed := make([]byte, 1<<20)
 	for off := 0; off < len(mixed); off += 8192 {

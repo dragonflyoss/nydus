@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 	"github.com/stretchr/testify/assert"
@@ -16,11 +15,7 @@ import (
 
 func testLifecycle(t *testing.T, a mount.Adapter) {
 	traits := mount.TraitsOf(a)
-	layout := semanticLayout
-	if traits.Daemonless {
-		layout = "erofs-lz4"
-	}
-	img := fixture.Build(t, fixture.Stress, fixture.MustLayout(t, layout))
+	img := semanticImageFor(t, a)
 
 	t.Run("RemountStability", func(t *testing.T) {
 		t.Parallel()
@@ -120,13 +115,14 @@ func testLifecycle(t *testing.T, a mount.Adapter) {
 			t.FailNow()
 		}
 
-		assert.Equal(t, want, buf[:n])
+		assert.True(t, bytes.Equal(want, buf[:n]))
 		open = false
 		assert.NoError(t, unix.Close(fd))
 
 		if traits.Daemonless {
 			return
 		}
+
 		if !traits.OwnsMount {
 			assert.True(t, m.Daemon.Alive())
 		}
@@ -218,6 +214,7 @@ func testLifecycle(t *testing.T, a mount.Adapter) {
 		if traits.Daemonless {
 			return
 		}
+
 		m.Daemon.Signal(unix.SIGTERM)
 
 		if !assert.True(t, m.Daemon.WaitExit(exitTimeout)) {
