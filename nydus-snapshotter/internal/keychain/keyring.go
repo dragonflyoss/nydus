@@ -122,11 +122,7 @@ type registryKey string
 // to docker.io, so a docker.io image matches the https://index.docker.io/v1/
 // key as kubelet's default registry fallback does.
 func newRegistryKey(host, path string) registryKey {
-	switch host {
-	case "index.docker.io", "registry-1.docker.io":
-		host = registry.DockerHubHost
-	}
-
+	host = registry.NormalizeHost(host)
 	if path == "" || path == "/" {
 		return registryKey(host)
 	}

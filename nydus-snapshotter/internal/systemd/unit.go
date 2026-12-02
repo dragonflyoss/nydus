@@ -16,6 +16,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const (
+	// usecPerPercent is the CPU time per second of 1% of one CPU: 10ms.
+	usecPerPercent = 10_000
+)
+
 // Resources are cgroup limits of a unit; 0 means no limit.
 type Resources struct {
 	// MemoryMax is memory.max in bytes.
@@ -24,9 +29,9 @@ type Resources struct {
 	// MemoryHigh is memory.high in bytes.
 	MemoryHigh uint64
 
-	// CPUQuotaPerSecUSec is CPU time in microseconds per second, a multiple
-	// of 10000, 1% of a CPU: an older systemd keeps whole percents only.
-	CPUQuotaPerSecUSec uint64
+	// CPUs is the CPU limit in cores, rounded to systemd's 10ms (1% of one
+	// CPU) granularity: an older systemd keeps whole percents only.
+	CPUs float64
 }
 
 // properties returns the cgroup properties. No limit is sent as
@@ -35,11 +40,16 @@ type Resources struct {
 // Memory accounting is always on, so MemoryCurrent has a value whatever
 // DefaultMemoryAccounting the host sets.
 func (r *Resources) properties() []systemddbus.Property {
+	var cpuQuota uint64
+	if r.CPUs > 0 {
+		cpuQuota = uint64(math.Round(r.CPUs*100)) * usecPerPercent
+	}
+
 	return []systemddbus.Property{
 		newProp("MemoryAccounting", true),
 		newProp("MemoryMax", cmp.Or(r.MemoryMax, math.MaxUint64)),
 		newProp("MemoryHigh", cmp.Or(r.MemoryHigh, math.MaxUint64)),
-		newProp("CPUQuotaPerSecUSec", cmp.Or(r.CPUQuotaPerSecUSec, math.MaxUint64)),
+		newProp("CPUQuotaPerSecUSec", cmp.Or(cpuQuota, math.MaxUint64)),
 	}
 }
 

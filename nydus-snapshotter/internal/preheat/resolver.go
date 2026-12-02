@@ -11,6 +11,7 @@ package preheat
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
@@ -28,6 +29,9 @@ type Resolver interface {
 	// into a namespace: its normalized reference and the bootstrap layer
 	// this snapshotter unpacked.
 	Resolve(ctx context.Context, namespace, ref string) (*fs.Image, error)
+
+	// Close closes the containerd connection.
+	Close() error
 }
 
 // resolver asks containerd for the layers of an image and the snapshotter for
@@ -41,6 +45,12 @@ type resolver struct {
 
 	// snapshotter finds the bootstrap layer.
 	snapshotter snapshot.Snapshotter
+
+	// mu guards client.
+	mu sync.Mutex
+
+	// client is the shared containerd client, nil until first use.
+	client *containerd.Client
 }
 
 // NewResolver returns a resolver asking the containerd at addr.
@@ -57,13 +67,10 @@ func (r *resolver) Resolve(ctx context.Context, namespace, ref string) (*fs.Imag
 		return nil, fmt.Errorf("%v: %w", err, errdefs.ErrInvalidArgument) //nolint:errorlint // the cause is named, only the class is wrapped
 	}
 
-	// A preheat is rare, so the connection lives for one request, as the
-	// installer's check of containerd does.
-	client, err := containerd.New(r.addr)
+	client, err := r.containerdClient()
 	if err != nil {
-		return nil, fmt.Errorf("connect to containerd at %s: %v: %w", r.addr, err, errdefs.ErrUnavailable) //nolint:errorlint // the cause is named, only the class is wrapped
+		return nil, err
 	}
-	defer client.Close()
 
 	// The namespace is set on the context: the client's default is skipped
 	// when the incoming request carries a namespace, which is not forwarded
@@ -96,4 +103,38 @@ func (r *resolver) Resolve(ctx context.Context, namespace, ref string) (*fs.Imag
 	nydusImage.Ref = named.Name
 
 	return nydusImage, nil
+}
+
+// Close closes the containerd connection.
+func (r *resolver) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.client == nil {
+		return nil
+	}
+
+	err := r.client.Close()
+	r.client = nil
+	return err
+}
+
+// containerdClient returns the shared containerd client, connecting on first
+// use. The underlying gRPC connection is safe for concurrent calls and
+// reconnects across containerd restarts.
+func (r *resolver) containerdClient() (*containerd.Client, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.client != nil {
+		return r.client, nil
+	}
+
+	client, err := containerd.New(r.addr)
+	if err != nil {
+		return nil, fmt.Errorf("connect to containerd at %s: %v: %w", r.addr, err, errdefs.ErrUnavailable) //nolint:errorlint // the cause is named, only the class is wrapped
+	}
+
+	r.client = client
+	return client, nil
 }

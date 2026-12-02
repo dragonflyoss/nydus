@@ -8,13 +8,11 @@ package snapshot
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/errdefs"
 
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
 	nydusfs "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs"
 )
 
@@ -92,11 +90,12 @@ func (l labels) prefetchScope() (string, error) {
 		return "", nil
 	}
 
-	if !slices.Contains(config.PrefetchScopes, scope) {
-		return "", fmt.Errorf("label %s=%q, want one of %s: %w", labelNydusPrefetch, scope, strings.Join(config.PrefetchScopes, ", "), errdefs.ErrInvalidArgument)
+	switch scope {
+	case "none", "ondemand", "all", "auto":
+		return scope, nil
+	default:
+		return "", fmt.Errorf("label %s=%q, want one of none, ondemand, all, auto: %w", labelNydusPrefetch, scope, errdefs.ErrInvalidArgument)
 	}
-
-	return scope, nil
 }
 
 // rootPair returns the host uid and gid container root maps to under the

@@ -155,17 +155,17 @@ func (mr *MockSystemdMockRecorder) SetResources(ctx, name, resources any) *gomoc
 }
 
 // StartSlice mocks base method.
-func (m *MockSystemd) StartSlice(ctx context.Context, name, description string, resources systemd.Resources) error {
+func (m *MockSystemd) StartSlice(ctx context.Context, name string, resources systemd.Resources) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "StartSlice", ctx, name, description, resources)
+	ret := m.ctrl.Call(m, "StartSlice", ctx, name, resources)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // StartSlice indicates an expected call of StartSlice.
-func (mr *MockSystemdMockRecorder) StartSlice(ctx, name, description, resources any) *gomock.Call {
+func (mr *MockSystemdMockRecorder) StartSlice(ctx, name, resources any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartSlice", reflect.TypeOf((*MockSystemd)(nil).StartSlice), ctx, name, description, resources)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartSlice", reflect.TypeOf((*MockSystemd)(nil).StartSlice), ctx, name, resources)
 }
 
 // StartTransientUnit mocks base method.

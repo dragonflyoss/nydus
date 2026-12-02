@@ -469,7 +469,7 @@ lives in [dragonflyoss/api](https://github.com/dragonflyoss/api)
 
 | RPC | What it does |
 | --- | --- |
-| `PreheatImage` | Resolves an image containerd has pulled and queues its preheat. A pending or running preheat of the same image keeps going and no second one is started. |
+| `PreheatImage` | Resolves an image containerd has pulled and starts its preheat. A pending or running preheat of the same image keeps going and no second one is started; once `max_concurrent_images` are active, further requests return `ResourceExhausted`. |
 | `StatImage` | Resolves the image and returns the state of its preheat and of every blob of the image. |
 
 Both name the image and return no ID, as `PreheatImage` and `StatImage` of
@@ -482,7 +482,7 @@ client ─ PreheatImage(image, namespace, basic_auth | bearer_token)
    ▼
 snapshotter ── containerd: reference ─▶ image ─▶ diff IDs ─▶ chain IDs
    │           snapshots:  chain IDs ─▶ committed bootstrap layer
-   │           queue:      pending until one of max_concurrent_images slots is free
+   │           limit:      at most max_concurrent_images active at once (else ResourceExhausted)
    ▼
 systemd ────── nydusd-preheat-<chainID>.service, Type=exec, in the daemons' slice
    │           nydus preheat --bootstrap … --config … --state-file …
@@ -519,16 +519,19 @@ registry or Dragonfly ─▶ the shared blob cache
   `StatImage` lists its layers with `is_finished`; like it, the answer has
   no totals, which a client adds up. The list comes from the `state.json`
   the process rewrites, refer to [Preheat](nydus.md#preheat).
-- **Restart.** Nothing is persisted. A running process outlives the
-  snapshotter and is recovered when it starts; a pending preheat is
-  lost, and a result is kept for 24 hours or until the node reboots.
+- **Restart.** Preheat state is kept in memory only. When the snapshotter
+  starts, it stops any preheat units a previous run left behind and removes
+  their runtime directories; a client can call `PreheatImage` again to fetch
+  only the blobs not yet in the cache. A finished result is kept in memory
+  for 24 hours.
 - **Cache GC.** No rule is added: a blob being downloaded holds its prefetch
   lock, and a preheated blob ages from its download like any other.
 
 Errors: `InvalidArgument` (no credential or a bad reference),
 `NotFound` (containerd has no such image, or the image has no preheat: it
 was never preheated or its result expired),
-`FailedPrecondition` (not a nydus image this snapshotter unpacked) and
+`FailedPrecondition` (not a nydus image this snapshotter unpacked),
+`ResourceExhausted` (`max_concurrent_images` preheats are already active) and
 `Unavailable` (containerd cannot be reached).
 
 ### Cache GC
@@ -651,7 +654,7 @@ containerd:
   addr: /run/containerd/containerd.sock
 
 registry:
-  # containerd certs.d directory of <host>/hosts.toml and docker-style certificates.
+  # containerd certs.d directory of <host>/hosts.toml.
   config_path: /etc/nydus-snapshotter/certs.d
 
 keychain:
@@ -688,7 +691,7 @@ gc:
 # A preheat downloads every blob of an image containerd has pulled, started
 # over the gRPC socket by PreheatImage.
 preheat:
-  # Images preheated at once, the rest wait. Each one downloads
+  # Maximum images preheated at once; further requests return ResourceExhausted. Each one downloads
   # nydusd.config.prefetch.concurrent_blob_count blobs at once.
   max_concurrent_images: 1
 
@@ -848,7 +851,7 @@ snapshotter (`/etc/nydus`, `/run/containerd-nydus`, `/var/lib/containerd-nydus`)
 | `/run/nydus-snapshotter/nydusd/<chainID>.sock` | Daemon API | nydusd → snapshotter |
 | `/run/nydus-snapshotter/nydusd/<chainID>/{config.yaml,ca.pem}` | Rendered daemon config (holds the credential) | snapshotter → nydusd |
 | `/run/nydus-snapshotter/preheat/<chainID>/config.yaml` | Rendered preheat config (holds the credential), removed when the process exits | snapshotter → nydus preheat |
-| `/run/nydus-snapshotter/preheat/<chainID>/{preheat.json,state.json}` | Preheat record; progress and result | snapshotter; nydus preheat → snapshotter |
+| `/run/nydus-snapshotter/preheat/<chainID>/state.json` | Preheat progress and result, removed when the process exits | nydus preheat → snapshotter |
 | `/var/lib/nydus-snapshotter/metadata.db` | Snapshot metastore (bbolt) | snapshotter |
 | `/var/lib/nydus-snapshotter/nydusd.db` | Daemons and blobs (bbolt) | snapshotter |
 | `/var/lib/nydus-snapshotter/snapshots/<id>/{fs,work}` | Overlay upper and work dirs; bootstrap `fs/image/` | snapshotter, containerd |
@@ -1159,9 +1162,9 @@ nydus-snapshotter/                  module github.com/dragonflyoss/nydus/nydus-s
 │   ├── main.go                     cmd.Execute()
 │   └── cmd/{root.go,install.go,uninstall.go}  serve; install (DaemonSet entrypoint); uninstall (post-delete hook)
 ├── internal/
-│   ├── config/                     config.go (Config, New, Parse, Load, Reload, Validate), constants.go, types.go, watch.go (Watch); testdata/
+│   ├── config/                     config.go (Config, New, Parse, Load, Reload, Watch, Validate), nydus.go (NydusConfig, NewNydusConfig, Validate, Save), constants.go; testdata/
 │   ├── snapshot/                   snapshots.Snapshotter on core/snapshots/storage: snapshot.go, mount.go, label.go, blobs.go, image.go, release.go
-│   ├── fs/                         FileSystem (fs.go), daemon.go, limits.go, pusher.go, preheat.go, render.go, bootstrap.go, gather.go, Driver and fuse
+│   ├── fs/                         FileSystem (fs.go), daemon.go, limits.go, pusher.go, preheat.go, bootstrap.go, gather.go, driver/
 │   ├── preheat/                    NydusSnapshotter gRPC service (service.go), image resolver over containerd (resolver.go)
 │   ├── systemd/                    Systemd (systemd.go), units and slices (unit.go) over systemd's D-Bus API (dbus.go)
 │   ├── nydusd/                     nydus daemon API client
@@ -1317,7 +1320,7 @@ keeps the first definition read, so one daemon never costs the scrape.
 - Preheat: CRI `PullImage` and dfdaemon (one node-level socket, the
   request names the image); Dragonfly's Scheduler `PreheatImage` and
   `StatImage` (the two calls, both by image and without an ID, the first
-  answering `Empty` once the work is queued); containerd `client/image.go`
+  answering `Empty` once the preheat is started); containerd `client/image.go`
   `IsUnpacked` (reference to chain ID) and `images.Dispatch` (the first
   failure cancels the rest); kubelet `serializeImagePulls` and containerd
   `max_concurrent_downloads` (the limit and its name); client-go

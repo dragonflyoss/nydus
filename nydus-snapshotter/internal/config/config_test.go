@@ -7,11 +7,14 @@
 package config
 
 import (
+	"context"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alecthomas/units"
@@ -76,16 +79,16 @@ func TestConfig_Load(t *testing.T) {
 				assert.Equal("app=cr-credential", cfg.Keychain.KubeSecret.LabelSelector)
 				assert.Equal(20*time.Second, cfg.Nydusd.MountTimeout)
 				assert.Equal("/run/nydus-other", cfg.Nydusd.Config.RuntimeDir)
-				assert.Equal(NydusdStorageConfig{Dir: "/data/nydus-cache", SkipVerifyChecksums: true, FetchSize: 4 << 20}, cfg.Nydusd.Config.Storage)
+				assert.Equal(NydusStorageConfig{Dir: "/data/nydus-cache", SkipVerifyChecksums: true, FetchSize: 4 << 20}, cfg.Nydusd.Config.Storage)
 				assert.Equal("/data/nydus-cache", cfg.CacheDir())
-				assert.Equal(NydusdPrefetchConfig{ConcurrentBlobCount: 4, RequestTimeout: 2 * time.Hour, RetryInterval: 3 * time.Hour, Scope: "ondemand"}, cfg.Nydusd.Config.Prefetch)
+				assert.Equal(NydusPrefetchConfig{ConcurrentBlobCount: 4, RequestTimeout: 2 * time.Hour, RetryInterval: 3 * time.Hour, Scope: "ondemand"}, cfg.Nydusd.Config.Prefetch)
 				assert.Equal("debug", cfg.Nydusd.Log.Level)
 				assert.Equal(time.Minute, cfg.Nydusd.WatchdogTimeout)
 				assert.Equal("http://dragonfly-scheduler.dragonfly-system.svc:8002", cfg.Nydusd.Config.Backend.Config.Dragonfly.SchedulerEndpoint)
 				assert.Equal(30*time.Second, cfg.Nydusd.Config.Backend.Config.Dragonfly.RequestTimeout)
 				assert.Equal(5*time.Second, cfg.Nydusd.Config.Backend.Config.Dragonfly.RequestReadTimeout)
-				assert.Equal(NydusdHTTPConfig{RequestTimeout: 2 * time.Minute, RequestReadTimeout: 10 * time.Second, MaxRetries: 5, Proxy: NydusdProxyConfig{Addr: "http://127.0.0.1:65001"}}, cfg.Nydusd.Config.Backend.Config.HTTP)
-				assert.Equal(NydusdFallbackConfig{RequestTimeout: 45 * time.Second, RequestReadTimeout: 4 * time.Second, MaxRetries: 2, RateLimit: 2}, cfg.Nydusd.Config.Backend.Config.Fallback)
+				assert.Equal(NydusHTTPConfig{RequestTimeout: 2 * time.Minute, RequestReadTimeout: 10 * time.Second, MaxRetries: 5, Proxy: NydusProxyConfig{Addr: "http://127.0.0.1:65001"}}, cfg.Nydusd.Config.Backend.Config.HTTP)
+				assert.Equal(NydusFallbackConfig{RequestTimeout: 45 * time.Second, RequestReadTimeout: 4 * time.Second, MaxRetries: 2, RateLimit: 2}, cfg.Nydusd.Config.Backend.Config.Fallback)
 				assert.Equal(8*units.GiB, cfg.Cgroup.MemoryMax)
 				assert.Equal(4.0, cfg.Cgroup.CPUs)
 				assert.Equal(units.GiB, cfg.Cgroup.Daemon.MemoryHigh)
@@ -399,22 +402,6 @@ func TestConfig_Validate(t *testing.T) {
 			},
 		},
 		{
-			name:   "grpc socket over sun_path",
-			mutate: func(cfg *Config) { cfg.GRPC.Addr = "/run/" + strings.Repeat("x", 110) + ".sock" },
-			expect: func(t *testing.T, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "grpc.addr ")
-			},
-		},
-		{
-			name:   "daemon api socket over sun_path",
-			mutate: func(cfg *Config) { cfg.RuntimeDir = "/run/" + strings.Repeat("x", 40) },
-			expect: func(t *testing.T, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "runtime_dir ")
-			},
-		},
-		{
 			name:   "invalid log level",
 			mutate: func(cfg *Config) { cfg.Log.Level = "verbose" },
 			expect: func(t *testing.T, err error) {
@@ -455,27 +442,19 @@ func TestConfig_Validate(t *testing.T) {
 			},
 		},
 		{
-			name:   "invalid daemon log level",
-			mutate: func(cfg *Config) { cfg.Nydusd.Log.Level = "verbose" },
+			name:   "non-positive mount timeout",
+			mutate: func(cfg *Config) { cfg.Nydusd.MountTimeout = 0 },
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "invalid nydusd.log.level")
+				assert.EqualError(err, "nydusd.mount_timeout must be positive")
 			},
 		},
 		{
-			name:   "mount timeout under a second",
-			mutate: func(cfg *Config) { cfg.Nydusd.MountTimeout = time.Nanosecond },
+			name:   "negative watchdog timeout",
+			mutate: func(cfg *Config) { cfg.Nydusd.WatchdogTimeout = -time.Second },
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "nydusd.mount_timeout must be at least 1s")
-			},
-		},
-		{
-			name:   "watchdog timeout a daemon cannot keep",
-			mutate: func(cfg *Config) { cfg.Nydusd.WatchdogTimeout = time.Second },
-			expect: func(t *testing.T, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "nydusd.watchdog_timeout must be 0 or at least 10s")
+				assert.EqualError(err, "nydusd.watchdog_timeout must not be negative")
 			},
 		},
 		{
@@ -552,7 +531,7 @@ func TestConfig_Validate(t *testing.T) {
 		},
 		{
 			name:   "dragonfly without a scheduler is not checked",
-			mutate: func(cfg *Config) { cfg.Nydusd.Config.Backend.Config.Dragonfly = NydusdDragonflyConfig{} },
+			mutate: func(cfg *Config) { cfg.Nydusd.Config.Backend.Config.Dragonfly = NydusDragonflyConfig{} },
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
@@ -569,13 +548,13 @@ func TestConfig_Validate(t *testing.T) {
 			},
 		},
 		{
-			name: "dragonfly retries over the limit",
+			name: "dragonfly retries that are negative",
 			mutate: func(cfg *Config) {
-				cfg.Nydusd.Config.Backend.Config.Dragonfly.SchedulerEndpoint, cfg.Nydusd.Config.Backend.Config.Dragonfly.MaxRetries = mockSchedulerEndpoint, 4
+				cfg.Nydusd.Config.Backend.Config.Dragonfly.SchedulerEndpoint, cfg.Nydusd.Config.Backend.Config.Dragonfly.MaxRetries = mockSchedulerEndpoint, -1
 			},
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "nydusd.config.backend.config.dragonfly.max_retries must be within [0, 3]")
+				assert.EqualError(err, "nydusd.config.backend.config.dragonfly.max_retries must not be negative")
 			},
 		},
 		{
@@ -639,30 +618,6 @@ func TestConfig_Validate(t *testing.T) {
 			},
 		},
 		{
-			name:   "slice without suffix",
-			mutate: func(cfg *Config) { cfg.Cgroup.Slice = "nydus" },
-			expect: func(t *testing.T, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "invalid cgroup.slice")
-			},
-		},
-		{
-			name:   "slice with a path separator",
-			mutate: func(cfg *Config) { cfg.Cgroup.Slice = "a/b.slice" },
-			expect: func(t *testing.T, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "invalid cgroup.slice")
-			},
-		},
-		{
-			name:   "slice without a name",
-			mutate: func(cfg *Config) { cfg.Cgroup.Slice = ".slice" },
-			expect: func(t *testing.T, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "invalid cgroup.slice")
-			},
-		},
-		{
 			name:   "negative cgroup memory max",
 			mutate: func(cfg *Config) { cfg.Cgroup.MemoryMax = -units.GiB },
 			expect: func(t *testing.T, err error) {
@@ -699,15 +654,7 @@ func TestConfig_Validate(t *testing.T) {
 			mutate: func(cfg *Config) { cfg.Cgroup.CPUs = -1 },
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
-				assert.EqualError(err, "cgroup.cpus must be 0 or at least 0.01")
-			},
-		},
-		{
-			name:   "cpus below granularity",
-			mutate: func(cfg *Config) { cfg.Cgroup.Daemon.CPUs = 0.005 },
-			expect: func(t *testing.T, err error) {
-				assert := assert.New(t)
-				assert.EqualError(err, "cgroup.daemon.cpus must be 0 or at least 0.01")
+				assert.EqualError(err, "cgroup.cpus must not be negative")
 			},
 		},
 		{
@@ -715,7 +662,7 @@ func TestConfig_Validate(t *testing.T) {
 			mutate: func(cfg *Config) { cfg.Cgroup.CPUs = math.NaN() },
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
-				assert.EqualError(err, "cgroup.cpus must be 0 or at least 0.01")
+				assert.EqualError(err, "cgroup.cpus must not be negative")
 			},
 		},
 		{
@@ -844,6 +791,95 @@ func TestConfig_Paths(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.expect(t, New())
+		})
+	}
+}
+
+func TestConfig_Watch(t *testing.T) {
+	tests := []struct {
+		name   string
+		update string
+		err    error
+		expect func(t *testing.T, reloaded []*Config)
+	}{
+		{
+			name:   "reload a changed config",
+			update: "cgroup:\n  memory_max: \"4GiB\"\n",
+			expect: func(t *testing.T, reloaded []*Config) {
+				assert := assert.New(t)
+				assert.Len(reloaded, 1)
+				assert.Equal(4*units.GiB, reloaded[0].Cgroup.MemoryMax)
+			},
+		},
+		{
+			name:   "pass a config that fails to apply once",
+			update: "cgroup:\n  memory_max: \"4GiB\"\n",
+			err:    errors.New("foo"),
+			expect: func(t *testing.T, reloaded []*Config) {
+				assert := assert.New(t)
+				assert.Len(reloaded, 1)
+				assert.Equal(4*units.GiB, reloaded[0].Cgroup.MemoryMax)
+			},
+		},
+		{
+			name:   "keep the running config on an invalid change",
+			update: "cgroup:\n  memory_max: \"lots\"\n",
+			expect: func(t *testing.T, reloaded []*Config) {
+				assert := assert.New(t)
+				assert.Empty(reloaded)
+			},
+		},
+		{
+			name:   "leave a change that needs a restart to the restart",
+			update: "log:\n  level: debug\n",
+			expect: func(t *testing.T, reloaded []*Config) {
+				assert := assert.New(t)
+				assert.Empty(reloaded)
+			},
+		},
+		{
+			name:   "ignore a rewrite of the running config",
+			update: "log:\n  level: info\n",
+			expect: func(t *testing.T, reloaded []*Config) {
+				assert := assert.New(t)
+				assert.Empty(reloaded)
+			},
+		},
+		{
+			name: "keep the running config while the file is missing",
+			expect: func(t *testing.T, reloaded []*Config) {
+				assert := assert.New(t)
+				assert.Empty(reloaded)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			assert.NoError(t, os.WriteFile(path, nil, 0o644))
+			cfg := New()
+			assert.NoError(t, cfg.Load(path))
+			if tc.update == "" {
+				assert.NoError(t, os.Remove(path))
+			} else {
+				assert.NoError(t, os.WriteFile(path, []byte(tc.update), 0o644))
+			}
+
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				var reloaded []*Config
+				go cfg.Watch(ctx, func(_ context.Context, cfg *Config) error {
+					reloaded = append(reloaded, cfg)
+					return tc.err
+				})
+
+				time.Sleep(30 * time.Second)
+				synctest.Wait()
+				cancel()
+				synctest.Wait()
+				tc.expect(t, reloaded)
+			})
 		})
 	}
 }

@@ -64,7 +64,7 @@ func TestService_PreheatImage(t *testing.T) {
 		expect func(t *testing.T, err error)
 	}{
 		{
-			name: "queue a preheat read with a basic credential",
+			name: "start a preheat read with a basic credential",
 			req:  mockBasicRequest,
 			mock: func(mr *mocks.MockResolverMockRecorder, mf *fsmocks.MockFileSystemMockRecorder) {
 				mr.Resolve(gomock.Any(), "k8s.io", mockImageRef).Return(mockImage, nil).Times(1)
@@ -76,7 +76,7 @@ func TestService_PreheatImage(t *testing.T) {
 			},
 		},
 		{
-			name: "queue a preheat read with a bearer token in a namespace",
+			name: "start a preheat read with a bearer token in a namespace",
 			req: &nydussnapshotterv1.PreheatImageRequest{
 				Image:     mockImageRef,
 				Namespace: &mockNamespace,
@@ -179,7 +179,19 @@ func TestService_PreheatImage(t *testing.T) {
 			},
 		},
 		{
-			name: "preheat that cannot be queued",
+			name: "max concurrent preheats reached",
+			req:  mockBasicRequest,
+			mock: func(mr *mocks.MockResolverMockRecorder, mf *fsmocks.MockFileSystemMockRecorder) {
+				mr.Resolve(gomock.Any(), "k8s.io", mockImageRef).Return(mockImage, nil).Times(1)
+				mf.Preheat(gomock.Any(), mockImage, gomock.Any()).Return(fmt.Errorf("at most 1 images may preheat at once: %w", errdefs.ErrResourceExhausted)).Times(1)
+			},
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.Equal(codes.ResourceExhausted, status.Code(err))
+			},
+		},
+		{
+			name: "preheat that cannot be started",
 			req:  mockBasicRequest,
 			mock: func(mr *mocks.MockResolverMockRecorder, mf *fsmocks.MockFileSystemMockRecorder) {
 				mr.Resolve(gomock.Any(), "k8s.io", mockImageRef).Return(mockImage, nil).Times(1)

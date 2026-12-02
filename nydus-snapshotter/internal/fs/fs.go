@@ -28,6 +28,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs/driver"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kmutex"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
@@ -52,9 +53,6 @@ const (
 	// daemonConcurrency bounds the daemons released, probed or scraped at
 	// once.
 	daemonConcurrency = 8
-
-	// sliceDescription describes the daemon slice in systemctl.
-	sliceDescription = "nydus daemons"
 )
 
 // Image identifies the nydus image a container rootfs is built on.
@@ -102,9 +100,11 @@ type FileSystem interface {
 	// changed credential to the daemons reading with it.
 	Run(ctx context.Context)
 
-	// Preheat queues the preheat of the image, read with the credential. A
+	// Preheat starts the preheat of the image, read with the credential. A
 	// pending or running preheat of the same image is left as it is and the
-	// credential is not used; a finished one is replaced.
+	// credential is not used; a finished one is replaced. When
+	// max_concurrent_images preheats are already active, it returns
+	// errdefs.ErrResourceExhausted.
 	Preheat(ctx context.Context, image *Image, credential *PreheatCredential) error
 
 	// StatPreheat returns the preheat of the image of a chain ID.
@@ -130,68 +130,67 @@ type fileSystem struct {
 	hosts *registry.Hosts
 
 	// driver mounts images.
-	driver driver
+	driver driver.Driver
 
 	// newClient returns a client of a daemon API socket.
 	newClient func(socket string) nydusd.Client
 
-	// locker serializes the start and release of one image.
-	locker kmutex.KeyedLocker
+	// daemonLocker serializes the start and release of one image.
+	daemonLocker kmutex.KeyedLocker
 
-	// startLock is held from linking a daemon's blob metas into the cache
-	// until its record protects them, so cache GC never evicts a blob the
-	// daemon is about to use.
-	startLock sync.Locker
+	// gcLock is held from linking a daemon's blob metas into the cache until
+	// its record protects them, so cache GC never evicts a blob the daemon is
+	// about to use.
+	gcLock sync.Locker
 
-	// blobsMu serializes the updates of blobs, which the daemons and the
-	// preheats of several images share: each one gets, changes and puts them.
-	blobsMu sync.Mutex
+	// unresponsiveDaemonsMu guards unresponsiveDaemons.
+	unresponsiveDaemonsMu sync.Mutex
 
-	// unresponsive holds the daemons that failed their last health check,
-	// reported once.
-	unresponsive sync.Map
+	// unresponsiveDaemons holds the daemons that failed their last health
+	// check, reported once.
+	unresponsiveDaemons map[daemonID]struct{}
 
-	// preheats holds the pending and running preheats.
-	preheats *preheatQueue
+	// preheater runs and tracks image preheats.
+	preheater *preheater
 
-	// limitsMu serializes applyCgroupLimits, so the limits of the latest config
-	// are the ones applied last.
-	limitsMu sync.Mutex
+	// cgroupLimitsMu serializes applyCgroupLimits, so the limits of the latest
+	// config are the ones applied last.
+	cgroupLimitsMu sync.Mutex
 
-	// limitsDeferred reports limits Release still has to apply: a
+	// cgroupLimitsDeferred reports limits Release still has to apply: a
 	// slice memory.max deferred until usage drops, or limits that failed.
-	limitsDeferred atomic.Bool
+	cgroupLimitsDeferred atomic.Bool
 }
 
 // New returns the Nydus v3 file system. It starts the daemon slice with its
-// limits, applies the daemon limits to the daemons already running and
-// recovers the preheats a previous run left.
-func New(ctx context.Context, cfg *config.Config, systemd systemd.Systemd, store store.Store, keychain keychain.Keychain, startLock sync.Locker) (FileSystem, error) {
-	driver, err := newDriver(cfg.Nydusd.Driver)
-	if err != nil {
-		return nil, err
-	}
-
+// limits, applies the daemon limits to the daemons already running and cleans
+// up any preheats a previous run left behind.
+func New(ctx context.Context, cfg *config.Config, systemd systemd.Systemd, store store.Store, keychain keychain.Keychain, gcLock sync.Locker) (FileSystem, error) {
 	for _, dir := range []string{cfg.CacheDir(), cfg.DaemonRootsDir(), cfg.DaemonRuntimesDir(), cfg.PreheatRuntimesDir()} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("create %s: %w", dir, err)
 		}
 	}
 
+	drv, err := driver.New(cfg.Nydusd.Driver)
+	if err != nil {
+		return nil, err
+	}
+
 	fs := &fileSystem{
-		systemd:   systemd,
-		store:     store,
-		keychain:  keychain,
-		hosts:     registry.NewHosts(cfg.Registry.ConfigPath),
-		driver:    driver,
-		newClient: nydusd.NewClient,
-		locker:    kmutex.New(),
-		startLock: startLock,
-		preheats:  newPreheatQueue(cfg.Preheat.MaxConcurrentImages),
+		systemd:      systemd,
+		store:        store,
+		keychain:     keychain,
+		hosts:        registry.NewHosts(cfg.Registry.ConfigPath),
+		driver:       drv,
+		newClient:    nydusd.NewClient,
+		daemonLocker: kmutex.New(),
+		gcLock:       gcLock,
 	}
 	fs.cfg.Store(cfg)
+	fs.preheater = newPreheater(fs, cfg.Preheat.MaxConcurrentImages)
 
-	deferred, err := fs.startDaemonSlice(ctx, cfg)
+	deferred, err := fs.limitSlice(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -201,10 +200,10 @@ func New(ctx context.Context, cfg *config.Config, systemd systemd.Systemd, store
 		log.G(ctx).WithError(err).Warn("apply daemon limits, retrying on release")
 		deferred = true
 	}
-	fs.limitsDeferred.Store(deferred)
+	fs.cgroupLimitsDeferred.Store(deferred)
 
-	// Preheats that outlived a restart are watched once Run starts.
-	fs.recoverPreheats(ctx)
+	// Stop any preheat units a previous run left behind and remove their files.
+	fs.preheater.cleanup(ctx)
 
 	return fs, nil
 }
@@ -221,10 +220,10 @@ func (f *fileSystem) Mount(ctx context.Context, image *Image) (string, error) {
 	// Prepare and View.
 	ctx, cancel := context.WithTimeout(ctx, f.mountTimeout(f.cfg.Load()))
 	defer cancel()
-	if err := f.locker.Lock(ctx, string(id)); err != nil {
+	if err := f.daemonLocker.Lock(ctx, string(id)); err != nil {
 		return "", fmt.Errorf("lock daemon %s: %w", id.Unit(), err)
 	}
-	defer f.locker.Unlock(string(id))
+	defer f.daemonLocker.Unlock(string(id))
 
 	cfg := f.cfg.Load()
 	daemon := f.daemon(cfg, id)
@@ -259,7 +258,11 @@ func (f *fileSystem) Mount(ctx context.Context, image *Image) (string, error) {
 
 	// A reload that listed the units before this one started missed it.
 	if latest := f.cfg.Load(); latest != cfg {
-		if err := f.systemd.SetResources(ctx, daemon.record.Unit, f.daemonResources(latest)); err != nil {
+		resources := systemd.Resources{
+			MemoryHigh: uint64(latest.Cgroup.Daemon.MemoryHigh),
+			CPUs:       latest.Cgroup.Daemon.CPUs,
+		}
+		if err := f.systemd.SetResources(ctx, daemon.record.Unit, resources); err != nil {
 			log.G(ctx).WithError(err).WithField("unit", daemon.record.Unit).Warn("apply reloaded daemon limits")
 		}
 	}
@@ -272,21 +275,30 @@ func (f *fileSystem) Mount(ctx context.Context, image *Image) (string, error) {
 func (f *fileSystem) Release(ctx context.Context, used UsedFunc) error {
 	// Retry deferred limits: usage may have dropped below a memory.max, and
 	// what failed may work now.
-	if f.limitsDeferred.Load() {
+	if f.cgroupLimitsDeferred.Load() {
 		if err := f.applyCgroupLimits(ctx); err != nil {
 			log.G(ctx).WithError(err).Warn("apply deferred limits")
 		}
 	}
 
 	cfg := f.cfg.Load()
-	units, err := f.daemonUnits(ctx, cfg)
+	daemons, err := f.daemonUnits(ctx, cfg)
 	if err != nil {
 		return err
 	}
 
-	ids, err := f.daemonIDs(units)
+	// Include recorded daemons whose systemd unit is already gone, e.g. after
+	// a reboot or exit, so their files and records are still cleaned up.
+	records, err := f.store.ListDaemons()
 	if err != nil {
 		return err
+	}
+	for _, record := range records {
+		if id, err := daemonIDFromChainID(record.ChainID); err == nil {
+			if _, exists := daemons[id]; !exists {
+				daemons[id] = systemd.ActiveStateInactive
+			}
+		}
 	}
 
 	// Mark the images in use with one walk; only the other daemons are
@@ -300,8 +312,7 @@ func (f *fileSystem) Release(ctx context.Context, used UsedFunc) error {
 	// other is a candidate.
 	var candidates, active []daemonID
 	running := 0
-	for _, id := range ids {
-		state := units[id]
+	for id, state := range daemons {
 		if state.Running() {
 			running++
 		}
@@ -379,17 +390,13 @@ func (f *fileSystem) probeDaemons(ctx context.Context, cfg *config.Config, ids [
 		f.probeDaemon(ctx, f.daemon(cfg, ids[i]))
 	})
 
-	unresponsive := 0
-	f.unresponsive.Range(func(id, _ any) bool {
-		if slices.Contains(ids, id.(daemonID)) {
-			unresponsive++
-		} else {
-			f.unresponsive.Delete(id)
-		}
+	f.unresponsiveDaemonsMu.Lock()
+	defer f.unresponsiveDaemonsMu.Unlock()
 
-		return true
+	maps.DeleteFunc(f.unresponsiveDaemons, func(id daemonID, _ struct{}) bool {
+		return !slices.Contains(ids, id)
 	})
-	metrics.UnresponsiveDaemons.Set(float64(unresponsive))
+	metrics.UnresponsiveDaemons.Set(float64(len(f.unresponsiveDaemons)))
 }
 
 // probeDaemon checks that the mount of a daemon is in place and its API
@@ -406,24 +413,55 @@ func (f *fileSystem) probeDaemon(ctx context.Context, daemon *nydusDaemon) {
 
 	logger := log.G(ctx).WithField("unit", daemon.record.Unit)
 	if err != nil {
-		if _, reported := f.unresponsive.LoadOrStore(daemon.id, struct{}{}); !reported {
+		if f.markUnresponsiveDaemon(daemon.id) {
 			logger.WithError(err).Warn("daemon does not answer, its containers may hang")
 		}
 
 		return
 	}
 
-	if _, reported := f.unresponsive.LoadAndDelete(daemon.id); reported {
+	if f.clearUnresponsiveDaemon(daemon.id) {
 		logger.Info("daemon answers again")
 	}
 }
 
+// markUnresponsiveDaemon records a daemon as unresponsive and reports whether
+// it was newly marked.
+func (f *fileSystem) markUnresponsiveDaemon(id daemonID) bool {
+	f.unresponsiveDaemonsMu.Lock()
+	defer f.unresponsiveDaemonsMu.Unlock()
+
+	if _, reported := f.unresponsiveDaemons[id]; reported {
+		return false
+	}
+
+	if f.unresponsiveDaemons == nil {
+		f.unresponsiveDaemons = make(map[daemonID]struct{})
+	}
+	f.unresponsiveDaemons[id] = struct{}{}
+	return true
+}
+
+// clearUnresponsiveDaemon clears a daemon's unresponsive mark and reports
+// whether it was previously marked.
+func (f *fileSystem) clearUnresponsiveDaemon(id daemonID) bool {
+	f.unresponsiveDaemonsMu.Lock()
+	defer f.unresponsiveDaemonsMu.Unlock()
+
+	if _, reported := f.unresponsiveDaemons[id]; !reported {
+		return false
+	}
+
+	delete(f.unresponsiveDaemons, id)
+	return true
+}
+
 // releaseDaemon stops the daemon of an image when the image is unused.
 func (f *fileSystem) releaseDaemon(ctx context.Context, cfg *config.Config, id daemonID, used UsedFunc) error {
-	if err := f.locker.Lock(ctx, string(id)); err != nil {
+	if err := f.daemonLocker.Lock(ctx, string(id)); err != nil {
 		return err
 	}
-	defer f.locker.Unlock(string(id))
+	defer f.daemonLocker.Unlock(string(id))
 
 	// Count users under the lock, so a container prepared meanwhile keeps
 	// its daemon.
@@ -480,26 +518,6 @@ func (f *fileSystem) recordDaemonFailure(ctx context.Context, daemon *nydusDaemo
 	metrics.DaemonUnexpectedExitsTotal.Inc()
 	log.G(ctx).WithField("unit", record.Unit).Warn("daemon exited while in use, its containers must be recreated")
 	return nil
-}
-
-// daemonIDs returns the IDs of every daemon something is left of: a unit,
-// the source of truth, or a record, which covers a daemon that already
-// exited.
-func (f *fileSystem) daemonIDs(units map[daemonID]systemd.ActiveState) ([]daemonID, error) {
-	records, err := f.store.ListDaemons()
-	if err != nil {
-		return nil, err
-	}
-
-	ids := slices.Collect(maps.Keys(units))
-	for _, record := range records {
-		if id, err := daemonIDFromChainID(record.ChainID); err == nil {
-			ids = append(ids, id)
-		}
-	}
-
-	slices.Sort(ids)
-	return slices.Compact(ids), nil
 }
 
 // daemonUnits returns the active state of the daemon units of the slice by

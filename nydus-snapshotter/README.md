@@ -80,7 +80,7 @@ and Python bindings live in
 
 - `PreheatImage` takes the image reference, the containerd namespace
   (`k8s.io` when empty) and a registry credential, a username and a password
-  or a bearer token, and queues the preheat. The credential is used by that
+  or a bearer token, and starts the preheat. The credential is used by that
   preheat only.
 - `StatImage` takes the image reference and the namespace and returns the
   state of the image's preheat (`PENDING`, `RUNNING`, `SUCCEEDED` or

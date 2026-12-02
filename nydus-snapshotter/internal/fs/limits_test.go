@@ -10,7 +10,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +17,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
+	drivermocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs/driver/mocks"
 	keychainmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kmutex"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd"
@@ -40,14 +40,14 @@ func TestFileSystem_Reload(t *testing.T) {
 			usage: 1 << 30,
 			mock: func(m *systemdmocks.MockSystemdMockRecorder, usage uint64) {
 				m.MemoryCurrent(gomock.Any(), config.DefaultCgroupSlice).Return(usage, nil).Times(1)
-				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, sliceDescription, systemd.Resources{MemoryMax: 4 << 30, CPUQuotaPerSecUSec: 2_000_000}).Return(nil).Times(1)
+				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, systemd.Resources{MemoryMax: 4 << 30, CPUs: 2}).Return(nil).Times(1)
 				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
 				m.SetResources(gomock.Any(), mockUnit, systemd.Resources{MemoryHigh: 1 << 30}).Return(nil).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				assert.False(f.limitsDeferred.Load())
+				assert.False(f.cgroupLimitsDeferred.Load())
 			},
 		},
 		{
@@ -55,14 +55,14 @@ func TestFileSystem_Reload(t *testing.T) {
 			usage: 1 << 30,
 			mock: func(m *systemdmocks.MockSystemdMockRecorder, usage uint64) {
 				m.MemoryCurrent(gomock.Any(), config.DefaultCgroupSlice).Return(usage, nil).Times(1)
-				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, sliceDescription, gomock.Any()).Return(nil).Times(1)
+				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, gomock.Any()).Return(nil).Times(1)
 				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
 				m.SetResources(gomock.Any(), mockUnit, gomock.Any()).Return(errors.New("foo")).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, err error) {
 				assert := assert.New(t)
 				assert.EqualError(err, "foo")
-				assert.True(f.limitsDeferred.Load())
+				assert.True(f.cgroupLimitsDeferred.Load())
 			},
 		},
 		{
@@ -73,7 +73,7 @@ func TestFileSystem_Reload(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, err error) {
 				assert := assert.New(t)
 				assert.EqualError(err, "foo")
-				assert.True(f.limitsDeferred.Load())
+				assert.True(f.cgroupLimitsDeferred.Load())
 			},
 		},
 		{
@@ -81,12 +81,12 @@ func TestFileSystem_Reload(t *testing.T) {
 			usage: 1 << 30,
 			mock: func(m *systemdmocks.MockSystemdMockRecorder, usage uint64) {
 				m.MemoryCurrent(gomock.Any(), config.DefaultCgroupSlice).Return(usage, nil).Times(1)
-				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, sliceDescription, gomock.Any()).Return(errors.New("foo")).Times(1)
+				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, gomock.Any()).Return(errors.New("foo")).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, err error) {
 				assert := assert.New(t)
 				assert.EqualError(err, "foo")
-				assert.True(f.limitsDeferred.Load())
+				assert.True(f.cgroupLimitsDeferred.Load())
 			},
 		},
 		{
@@ -94,13 +94,13 @@ func TestFileSystem_Reload(t *testing.T) {
 			usage: 1 << 30,
 			mock: func(m *systemdmocks.MockSystemdMockRecorder, usage uint64) {
 				m.MemoryCurrent(gomock.Any(), config.DefaultCgroupSlice).Return(usage, nil).Times(1)
-				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, sliceDescription, gomock.Any()).Return(nil).Times(1)
+				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, gomock.Any()).Return(nil).Times(1)
 				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(nil, errors.New("foo")).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, err error) {
 				assert := assert.New(t)
 				assert.EqualError(err, "foo")
-				assert.True(f.limitsDeferred.Load())
+				assert.True(f.cgroupLimitsDeferred.Load())
 			},
 		},
 		{
@@ -108,14 +108,14 @@ func TestFileSystem_Reload(t *testing.T) {
 			usage: 1 << 30,
 			mock: func(m *systemdmocks.MockSystemdMockRecorder, usage uint64) {
 				m.MemoryCurrent(gomock.Any(), config.DefaultCgroupSlice).Return(usage, nil).Times(1)
-				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, sliceDescription, gomock.Any()).Return(nil).Times(1)
+				m.StartSlice(gomock.Any(), config.DefaultCgroupSlice, gomock.Any()).Return(nil).Times(1)
 				m.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive, "nydusd-helper.service": systemd.ActiveStateActive}, nil).Times(1)
 				m.SetResources(gomock.Any(), mockUnit, gomock.Any()).Return(nil).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				assert.False(f.limitsDeferred.Load())
+				assert.False(f.cgroupLimitsDeferred.Load())
 			},
 		},
 		{
@@ -128,7 +128,7 @@ func TestFileSystem_Reload(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				assert.True(f.limitsDeferred.Load())
+				assert.True(f.cgroupLimitsDeferred.Load())
 			},
 		},
 	}
@@ -156,15 +156,13 @@ func TestFileSystem_Reload(t *testing.T) {
 			t.Cleanup(func() { s.Close() })
 
 			f := &fileSystem{
-				systemd:   mockSystemd,
-				store:     s,
-				keychain:  keychainmocks.NewMockKeychain(ctl),
-				hosts:     registry.NewHosts(""),
-				driver:    NewMockDriver(ctl),
-				newClient: func(string) nydusd.Client { return nydusdmocks.NewMockClient(ctl) },
-				locker:    kmutex.New(),
-				startLock: &sync.Mutex{},
-				preheats:  newPreheatQueue(cfg.Preheat.MaxConcurrentImages),
+				systemd:      mockSystemd,
+				store:        s,
+				keychain:     keychainmocks.NewMockKeychain(ctl),
+				hosts:        registry.NewHosts(""),
+				driver:       drivermocks.NewMockDriver(ctl),
+				newClient:    func(string) nydusd.Client { return nydusdmocks.NewMockClient(ctl) },
+				daemonLocker: kmutex.New(),
 			}
 			f.cfg.Store(cfg)
 
@@ -173,51 +171,6 @@ func TestFileSystem_Reload(t *testing.T) {
 			next.Cgroup.CPUs = 2
 			next.Cgroup.Daemon.MemoryHigh = 1 << 30
 			tc.expect(t, f, f.Reload(t.Context(), &next))
-		})
-	}
-}
-
-func TestCPUQuotaPerSecUSec(t *testing.T) {
-	tests := []struct {
-		name   string
-		cpus   float64
-		expect uint64
-	}{
-		{
-			name:   "no limit",
-			cpus:   0,
-			expect: 0,
-		},
-		{
-			name:   "minimum granularity",
-			cpus:   0.01,
-			expect: 10_000,
-		},
-		{
-			name:   "one CPU",
-			cpus:   1,
-			expect: 1_000_000,
-		},
-		{
-			name:   "fractional CPU without float drift",
-			cpus:   1.1,
-			expect: 1_100_000,
-		},
-		{
-			name:   "one and a half CPUs",
-			cpus:   1.5,
-			expect: 1_500_000,
-		},
-		{
-			name:   "four CPUs",
-			cpus:   4,
-			expect: 4_000_000,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.expect, cpuQuotaPerSecUSec(tc.cpus))
 		})
 	}
 }

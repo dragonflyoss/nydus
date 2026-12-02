@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-package fs
+package driver
 
 import (
 	"errors"
@@ -28,31 +28,30 @@ func (*fuseDriver) Name() string {
 }
 
 // Args returns the daemon's arguments after the nydus binary.
-func (*fuseDriver) Args(daemon *nydusDaemon) []string {
-	record := daemon.record
+func (*fuseDriver) Args(opts Options) []string {
 	return []string{
 		"fuse",
-		"--bootstrap", record.BootstrapPath,
-		"--config", daemon.configPath,
-		"--mountpoint", record.Mountpoint,
-		"--apiserver", "unix://" + record.SocketPath,
-		"--log-level", daemon.logLevel,
+		"--bootstrap", opts.BootstrapPath,
+		"--config", opts.ConfigPath,
+		"--mountpoint", opts.Mountpoint,
+		"--apiserver", "unix://" + opts.SocketPath,
+		"--log-level", opts.LogLevel,
 		"--log-journald",
-		"--fsname", "nydus-" + daemon.id.Short(),
+		"--fsname", opts.FSName,
 	}
 }
 
-// Mounted reports whether the daemon's mount is in place. mountinfo lists
+// Mounted reports whether mountpoint is mounted with FUSE. mountinfo lists
 // resolved paths, so the mountpoint's parent is resolved first; never the
 // mountpoint itself, whose lstat fails or hangs on a dead FUSE server.
-func (*fuseDriver) Mounted(daemon *nydusDaemon) (bool, error) {
-	parent, err := filepath.EvalSymlinks(filepath.Dir(daemon.record.Mountpoint))
+func (*fuseDriver) Mounted(mountpoint string) (bool, error) {
+	parent, err := filepath.EvalSymlinks(filepath.Dir(mountpoint))
 	if err != nil {
 		return false, fmt.Errorf("resolve mountpoint: %w", err)
 	}
 
-	mountpoint := filepath.Join(parent, filepath.Base(daemon.record.Mountpoint))
-	mounts, err := mountinfo.GetMounts(mountinfo.SingleEntryFilter(mountpoint))
+	resolved := filepath.Join(parent, filepath.Base(mountpoint))
+	mounts, err := mountinfo.GetMounts(mountinfo.SingleEntryFilter(resolved))
 	if err != nil {
 		return false, fmt.Errorf("read mountinfo: %w", err)
 	}
@@ -66,19 +65,19 @@ func (*fuseDriver) Mounted(daemon *nydusDaemon) (bool, error) {
 	return false, nil
 }
 
-// Unmount detaches what the daemon's mount left behind once the daemon
-// stopped, a stale mount included; an absent mount is not an error. A lazy
-// detach never blocks on a dead FUSE server.
-func (*fuseDriver) Unmount(daemon *nydusDaemon) error {
+// Unmount detaches what a mount left behind once the daemon stopped, a stale
+// mount included; an absent mount is not an error. A lazy detach never blocks
+// on a dead FUSE server.
+func (*fuseDriver) Unmount(mountpoint string) error {
 	// Detach every stacked mount, until none is left.
 	for {
-		err := unix.Unmount(daemon.record.Mountpoint, unix.MNT_DETACH)
+		err := unix.Unmount(mountpoint, unix.MNT_DETACH)
 		if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOENT) {
 			return nil
 		}
 
 		if err != nil {
-			return fmt.Errorf("unmount %s: %w", daemon.record.Mountpoint, err)
+			return fmt.Errorf("unmount %s: %w", mountpoint, err)
 		}
 	}
 }

@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -23,6 +22,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
+	drivermocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs/driver/mocks"
 	keychainmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kmutex"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
@@ -542,17 +542,16 @@ func TestFileSystem_Run(t *testing.T) {
 			t.Cleanup(func() { s.Close() })
 
 			f := &fileSystem{
-				systemd:   systemdmocks.NewMockSystemd(ctl),
-				store:     s,
-				keychain:  keychain,
-				hosts:     registry.NewHosts(""),
-				driver:    NewMockDriver(ctl),
-				newClient: func(string) nydusd.Client { return client },
-				locker:    kmutex.New(),
-				startLock: &sync.Mutex{},
-				preheats:  newPreheatQueue(cfg.Preheat.MaxConcurrentImages),
+				systemd:      systemdmocks.NewMockSystemd(ctl),
+				store:        s,
+				keychain:     keychain,
+				hosts:        registry.NewHosts(""),
+				driver:       drivermocks.NewMockDriver(ctl),
+				newClient:    func(string) nydusd.Client { return client },
+				daemonLocker: kmutex.New(),
 			}
 			f.cfg.Store(cfg)
+			f.preheater = newPreheater(f, cfg.Preheat.MaxConcurrentImages)
 
 			record := *mockRecord
 			assert.NoError(t, f.store.PutDaemon(&record))

@@ -12,20 +12,19 @@ package config
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/alecthomas/units"
+	"github.com/containerd/log"
 	"github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/labels"
@@ -117,7 +116,7 @@ type KeychainConfig struct {
 	DockerConfig KeychainDockerConfig `yaml:"docker_config"`
 
 	// KubeSecret is the Kubernetes secret source, optional.
-	KubeSecret KeychainKubeSecret `yaml:"kube_secret"`
+	KubeSecret KeychainKubeSecretConfig `yaml:"kube_secret"`
 }
 
 // KeychainDockerConfig is the docker config.json source config.
@@ -126,8 +125,8 @@ type KeychainDockerConfig struct {
 	Path string `yaml:"path"`
 }
 
-// KeychainKubeSecret is the Kubernetes secret source config.
-type KeychainKubeSecret struct {
+// KeychainKubeSecretConfig is the Kubernetes secret source config.
+type KeychainKubeSecretConfig struct {
 	// Enable turns on the secret informer.
 	Enable bool `yaml:"enable"`
 
@@ -150,6 +149,8 @@ type CgroupConfig struct {
 	MemoryHigh units.Base2Bytes `yaml:"memory_high"`
 
 	// CPUs is the total CPU limit of all daemons in cores, 0 for no limit.
+	// systemd enforces CPUQuota on a 10ms (0.01 CPU) granularity; smaller
+	// non-zero values round down to 0 (unlimited).
 	CPUs float64 `yaml:"cpus"`
 
 	// Daemon is the per-daemon budget.
@@ -162,6 +163,8 @@ type CgroupDaemonConfig struct {
 	MemoryHigh units.Base2Bytes `yaml:"memory_high"`
 
 	// CPUs is the per-daemon CPU limit in cores, 0 for no limit.
+	// systemd enforces CPUQuota on a 10ms (0.01 CPU) granularity; smaller
+	// non-zero values round down to 0 (unlimited).
 	CPUs float64 `yaml:"cpus"`
 }
 
@@ -194,8 +197,8 @@ type GCPolicyConfig struct {
 // of an image containerd has pulled, refer to the Preheat section of
 // docs/snapshotter.md.
 type PreheatConfig struct {
-	// MaxConcurrentImages is the number of images preheated at once, the rest
-	// wait.
+	// MaxConcurrentImages is the maximum number of images preheated at once;
+	// further requests fail with ResourceExhausted.
 	MaxConcurrentImages int `yaml:"max_concurrent_images"`
 }
 
@@ -252,7 +255,7 @@ type NydusdConfig struct {
 	WatchdogTimeout time.Duration `yaml:"watchdog_timeout"`
 
 	// Config is the config of each daemon.
-	Config NydusdDaemonConfig `yaml:"config"`
+	Config NydusConfig `yaml:"config"`
 }
 
 // NydusdLogConfig is the logging config of a daemon, laid out as the
@@ -262,138 +265,6 @@ type NydusdLogConfig struct {
 	// Level is the log level of a daemon: trace, debug, info, warn or
 	// error.
 	Level string `yaml:"level"`
-}
-
-// NydusdDaemonConfig is what the daemons' configs share. It mirrors
-// nydus-config key for key; the rest of a daemon's config comes from its
-// image and certs.d.
-type NydusdDaemonConfig struct {
-	// RuntimeDir is the runtime directory the daemons share.
-	RuntimeDir string `yaml:"runtime_dir"`
-
-	// Backend mirrors nydus-config's backend section.
-	Backend NydusdBackendConfig `yaml:"backend"`
-
-	// Storage mirrors nydus-config's storage section.
-	Storage NydusdStorageConfig `yaml:"storage"`
-
-	// Prefetch mirrors nydus-config's prefetch section.
-	Prefetch NydusdPrefetchConfig `yaml:"prefetch"`
-}
-
-// NydusdStorageConfig mirrors nydus-config's storage section.
-type NydusdStorageConfig struct {
-	// Dir is the blob cache directory the daemons share, empty for
-	// <root_dir>/cache.
-	Dir string `yaml:"dir"`
-
-	// SkipVerifyChecksums skips the crc32c check of decoded chunk groups.
-	SkipVerifyChecksums bool `yaml:"skip_verify_checksums"`
-
-	// FetchSize is the compressed bytes one on-demand read covers, 0 for the
-	// missed chunk group alone.
-	FetchSize uint64 `yaml:"fetch_size"`
-}
-
-// NydusdPrefetchConfig mirrors nydus-config's prefetch section.
-type NydusdPrefetchConfig struct {
-	// ConcurrentBlobCount is the number of blobs prefetched at once.
-	ConcurrentBlobCount int `yaml:"concurrent_blob_count"`
-
-	// RequestTimeout is the timeout of prefetching one whole blob.
-	RequestTimeout time.Duration `yaml:"request_timeout"`
-
-	// RetryInterval is the wait before a failed prefetch read is sent once
-	// more, drawn between it and twice it.
-	RetryInterval time.Duration `yaml:"retry_interval"`
-
-	// Scope is the default prefetch scope, overridden per image by the
-	// nydus-prefetch label.
-	Scope string `yaml:"scope"`
-}
-
-// NydusdBackendConfig mirrors nydus-config's backend section, whose type is
-// always registry.
-type NydusdBackendConfig struct {
-	// Config is the registry backend config.
-	Config NydusdRegistryConfig `yaml:"config"`
-}
-
-// NydusdRegistryConfig mirrors the keys of nydus-config's backend.config
-// that all daemons share; addr, repository, auth and http.tls come from the
-// image and certs.d.
-type NydusdRegistryConfig struct {
-	// HTTP is merged into backend.config.http.
-	HTTP NydusdHTTPConfig `yaml:"http"`
-
-	// Dragonfly is copied into backend.config.dragonfly when set.
-	Dragonfly NydusdDragonflyConfig `yaml:"dragonfly"`
-
-	// Fallback is merged into backend.config.fallback.
-	Fallback NydusdFallbackConfig `yaml:"fallback"`
-}
-
-// NydusdHTTPConfig is the HTTP client config of a daemon's requests to the
-// origin registry, which mirrors nydus-config's backend.config.http.
-type NydusdHTTPConfig struct {
-	// RequestTimeout is the timeout of a request, its body included.
-	RequestTimeout time.Duration `yaml:"request_timeout"`
-
-	// RequestReadTimeout is the longest wait for the connection, the
-	// response and each part of its body.
-	RequestReadTimeout time.Duration `yaml:"request_read_timeout"`
-
-	// MaxRetries is the retry count of a request; 0 is rendered, so it never
-	// falls back to nydus's default.
-	MaxRetries int `yaml:"max_retries"`
-
-	// Proxy is the HTTP forward proxy of the requests.
-	Proxy NydusdProxyConfig `yaml:"proxy"`
-}
-
-// NydusdProxyConfig mirrors nydus-config's backend.config.http.proxy.
-type NydusdProxyConfig struct {
-	// Addr is the proxy address with its scheme, empty to connect to the
-	// origin.
-	Addr string `yaml:"addr"`
-}
-
-// NydusdDragonflyConfig is the Dragonfly config of a daemon, which mirrors
-// nydus-config's backend.config.dragonfly.
-type NydusdDragonflyConfig struct {
-	// SchedulerEndpoint is the Dragonfly scheduler address, empty to disable.
-	SchedulerEndpoint string `yaml:"scheduler_endpoint"`
-
-	// RequestTimeout is the timeout of each attempt of a request through
-	// seed peers, its body included.
-	RequestTimeout time.Duration `yaml:"request_timeout"`
-
-	// RequestReadTimeout is the longest an on-demand read waits for a seed
-	// peer before it goes to the origin.
-	RequestReadTimeout time.Duration `yaml:"request_read_timeout"`
-
-	// MaxRetries is the retry count of an on-demand read; 0 is rendered, so
-	// it never falls back to nydus's default.
-	MaxRetries int `yaml:"max_retries"`
-}
-
-// NydusdFallbackConfig is the origin fallback config of a daemon: the client
-// an on-demand read falls back to when Dragonfly or the proxy cannot serve
-// it. It mirrors nydus-config's backend.config.fallback.
-type NydusdFallbackConfig struct {
-	// RequestTimeout is the timeout of a request, its body included.
-	RequestTimeout time.Duration `yaml:"request_timeout"`
-
-	// RequestReadTimeout is the longest wait for the connection, the
-	// response and each part of its body.
-	RequestReadTimeout time.Duration `yaml:"request_read_timeout"`
-
-	// MaxRetries is the retry count of a request; 0 is rendered, so it never
-	// falls back to nydus's default.
-	MaxRetries int `yaml:"max_retries"`
-
-	// RateLimit is the rate of the origin requests in requests per second.
-	RateLimit int `yaml:"rate_limit"`
 }
 
 // New returns a config holding the defaults.
@@ -417,7 +288,7 @@ func New() *Config {
 			ConfigPath: DefaultRegistryConfigPath,
 		},
 		Keychain: KeychainConfig{
-			KubeSecret: KeychainKubeSecret{
+			KubeSecret: KeychainKubeSecretConfig{
 				Kubeconfig: DefaultAuthKubeconfig,
 			},
 		},
@@ -454,21 +325,21 @@ func New() *Config {
 			},
 			MountTimeout:    DefaultNydusdMountTimeout,
 			WatchdogTimeout: DefaultNydusdWatchdogTimeout,
-			Config: NydusdDaemonConfig{
+			Config: NydusConfig{
 				RuntimeDir: DefaultNydusdRuntimeDir,
-				Backend: NydusdBackendConfig{
-					Config: NydusdRegistryConfig{
-						HTTP: NydusdHTTPConfig{
+				Backend: NydusBackendConfig{
+					Config: NydusRegistryConfig{
+						HTTP: NydusHTTPConfig{
 							RequestTimeout:     DefaultNydusdHTTPRequestTimeout,
 							RequestReadTimeout: DefaultNydusdHTTPRequestReadTimeout,
 							MaxRetries:         DefaultNydusdHTTPMaxRetries,
 						},
-						Dragonfly: NydusdDragonflyConfig{
+						Dragonfly: NydusDragonflyConfig{
 							RequestTimeout:     DefaultNydusdDragonflyRequestTimeout,
 							RequestReadTimeout: DefaultNydusdDragonflyRequestReadTimeout,
 							MaxRetries:         DefaultNydusdDragonflyMaxRetries,
 						},
-						Fallback: NydusdFallbackConfig{
+						Fallback: NydusFallbackConfig{
 							RequestTimeout:     DefaultNydusdFallbackRequestTimeout,
 							RequestReadTimeout: DefaultNydusdFallbackRequestReadTimeout,
 							MaxRetries:         DefaultNydusdFallbackMaxRetries,
@@ -476,10 +347,10 @@ func New() *Config {
 						},
 					},
 				},
-				Storage: NydusdStorageConfig{
+				Storage: NydusStorageConfig{
 					FetchSize: DefaultNydusdStorageFetchSize,
 				},
-				Prefetch: NydusdPrefetchConfig{
+				Prefetch: NydusPrefetchConfig{
 					ConcurrentBlobCount: DefaultNydusdPrefetchConcurrentBlobCount,
 					RequestTimeout:      DefaultNydusdPrefetchRequestTimeout,
 					RetryInterval:       DefaultNydusdPrefetchRetryInterval,
@@ -490,13 +361,14 @@ func New() *Config {
 	}
 }
 
-// Parse decodes a YAML config strictly over c and validates the result. An
-// empty document keeps c as it is, and a config that fails leaves c half
-// decoded.
+// Parse decodes a YAML config strictly over the defaults and validates the
+// result into c. An empty document sets c to the defaults, and a config that
+// fails leaves c as it was.
 func (c *Config) Parse(data []byte) error {
+	cfg := New()
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
-	if err := decoder.Decode(c); err != nil && !errors.Is(err, io.EOF) {
+	if err := decoder.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
 		return fmt.Errorf("decode config: %w", err)
 	}
 
@@ -505,10 +377,15 @@ func (c *Config) Parse(data []byte) error {
 		return errors.New("decode config: more than one YAML document")
 	}
 
-	return c.Validate()
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+
+	*c = *cfg
+	return nil
 }
 
-// Validate config parameters.
+// Validate validates the config.
 func (c *Config) Validate() error {
 	if !filepath.IsAbs(c.RootDir) {
 		return fmt.Errorf("root_dir must be an absolute path, got %q", c.RootDir)
@@ -518,16 +395,8 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("runtime_dir must be an absolute path, got %q", c.RuntimeDir)
 	}
 
-	if socket := c.DaemonSocketPath(strings.Repeat("0", daemonIDLength)); len(socket) > maxSocketPath {
-		return fmt.Errorf("runtime_dir %q makes the daemon API socket %d bytes long, over the %d byte limit", c.RuntimeDir, len(socket), maxSocketPath)
-	}
-
 	if !filepath.IsAbs(c.GRPC.Addr) {
 		return fmt.Errorf("grpc.addr must be an absolute path, got %q", c.GRPC.Addr)
-	}
-
-	if len(c.GRPC.Addr) > maxSocketPath {
-		return fmt.Errorf("grpc.addr %q is %d bytes long, over the %d byte limit", c.GRPC.Addr, len(c.GRPC.Addr), maxSocketPath)
 	}
 
 	if _, err := logrus.ParseLevel(c.Log.Level); err != nil {
@@ -544,30 +413,20 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("containerd.addr must be an absolute path, got %q", c.Containerd.Addr)
 	}
 
-	if c.Registry.ConfigPath != "" {
-		if !filepath.IsAbs(c.Registry.ConfigPath) {
-			return fmt.Errorf("registry.config_path must be an absolute path, got %q", c.Registry.ConfigPath)
-		}
+	if c.Registry.ConfigPath != "" && !filepath.IsAbs(c.Registry.ConfigPath) {
+		return fmt.Errorf("registry.config_path must be an absolute path, got %q", c.Registry.ConfigPath)
 	}
 
-	if c.Keychain.DockerConfig.Path != "" {
-		if !filepath.IsAbs(c.Keychain.DockerConfig.Path) {
-			return fmt.Errorf("keychain.docker_config.path must be an absolute path, got %q", c.Keychain.DockerConfig.Path)
-		}
+	if c.Keychain.DockerConfig.Path != "" && !filepath.IsAbs(c.Keychain.DockerConfig.Path) {
+		return fmt.Errorf("keychain.docker_config.path must be an absolute path, got %q", c.Keychain.DockerConfig.Path)
 	}
 
-	if c.Keychain.KubeSecret.Kubeconfig != "" {
-		if !filepath.IsAbs(c.Keychain.KubeSecret.Kubeconfig) {
-			return fmt.Errorf("keychain.kube_secret.kubeconfig must be an absolute path, got %q", c.Keychain.KubeSecret.Kubeconfig)
-		}
+	if c.Keychain.KubeSecret.Kubeconfig != "" && !filepath.IsAbs(c.Keychain.KubeSecret.Kubeconfig) {
+		return fmt.Errorf("keychain.kube_secret.kubeconfig must be an absolute path, got %q", c.Keychain.KubeSecret.Kubeconfig)
 	}
 
 	if _, err := labels.Parse(c.Keychain.KubeSecret.LabelSelector); err != nil {
 		return fmt.Errorf("invalid keychain.kube_secret.label_selector: %w", err)
-	}
-
-	if !sliceRegexp.MatchString(c.Cgroup.Slice) {
-		return fmt.Errorf("invalid cgroup.slice %q", c.Cgroup.Slice)
 	}
 
 	if c.Cgroup.MemoryMax < 0 {
@@ -578,16 +437,24 @@ func (c *Config) Validate() error {
 		return errors.New("cgroup.memory_high must not be negative")
 	}
 
-	if err := validateCPUs("cgroup.cpus", c.Cgroup.CPUs); err != nil {
-		return err
+	if math.IsNaN(c.Cgroup.CPUs) || c.Cgroup.CPUs < 0 {
+		return errors.New("cgroup.cpus must not be negative")
+	}
+
+	if math.IsInf(c.Cgroup.CPUs, 0) || c.Cgroup.CPUs*1_000_000 >= math.MaxUint64 {
+		return errors.New("cgroup.cpus is out of range")
 	}
 
 	if c.Cgroup.Daemon.MemoryHigh < 0 {
 		return errors.New("cgroup.daemon.memory_high must not be negative")
 	}
 
-	if err := validateCPUs("cgroup.daemon.cpus", c.Cgroup.Daemon.CPUs); err != nil {
-		return err
+	if math.IsNaN(c.Cgroup.Daemon.CPUs) || c.Cgroup.Daemon.CPUs < 0 {
+		return errors.New("cgroup.daemon.cpus must not be negative")
+	}
+
+	if math.IsInf(c.Cgroup.Daemon.CPUs, 0) || c.Cgroup.Daemon.CPUs*1_000_000 >= math.MaxUint64 {
+		return errors.New("cgroup.daemon.cpus is out of range")
 	}
 
 	if c.GC.Interval <= 0 {
@@ -622,10 +489,8 @@ func (c *Config) Validate() error {
 		return errors.New("installer.sync_interval must be positive")
 	}
 
-	if c.Installer.Registries.Enable {
-		if c.Registry.ConfigPath == "" {
-			return errors.New("registry.config_path must not be empty with installer.registries.enable, which installs certs.d there")
-		}
+	if c.Installer.Registries.Enable && c.Registry.ConfigPath == "" {
+		return errors.New("registry.config_path must not be empty with installer.registries.enable, which installs certs.d there")
 	}
 
 	if c.Nydusd.Driver != DriverFUSE {
@@ -636,111 +501,15 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("nydusd.binary must be an absolute path, got %q", c.Nydusd.Binary)
 	}
 
-	if !slices.Contains(nydusdLogLevels, c.Nydusd.Log.Level) {
-		return fmt.Errorf("invalid nydusd.log.level %q, want one of %s", c.Nydusd.Log.Level, strings.Join(nydusdLogLevels, ", "))
+	if c.Nydusd.MountTimeout <= 0 {
+		return errors.New("nydusd.mount_timeout must be positive")
 	}
 
-	if c.Nydusd.MountTimeout < minMountTimeout {
-		return fmt.Errorf("nydusd.mount_timeout must be at least %s", minMountTimeout)
+	if c.Nydusd.WatchdogTimeout < 0 {
+		return errors.New("nydusd.watchdog_timeout must not be negative")
 	}
 
-	if c.Nydusd.WatchdogTimeout != 0 {
-		if c.Nydusd.WatchdogTimeout < minWatchdogTimeout {
-			return fmt.Errorf("nydusd.watchdog_timeout must be 0 or at least %s", minWatchdogTimeout)
-		}
-	}
-
-	if !filepath.IsAbs(c.Nydusd.Config.RuntimeDir) {
-		return fmt.Errorf("nydusd.config.runtime_dir must be an absolute path, got %q", c.Nydusd.Config.RuntimeDir)
-	}
-
-	if c.Nydusd.Config.Backend.Config.HTTP.RequestTimeout <= 0 {
-		return errors.New("nydusd.config.backend.config.http.request_timeout must be positive")
-	}
-
-	if c.Nydusd.Config.Backend.Config.HTTP.RequestReadTimeout <= 0 {
-		return errors.New("nydusd.config.backend.config.http.request_read_timeout must be positive")
-	}
-
-	if c.Nydusd.Config.Backend.Config.HTTP.MaxRetries < 0 {
-		return errors.New("nydusd.config.backend.config.http.max_retries must not be negative")
-	}
-
-	// The address may carry the proxy's credentials, so it is never echoed.
-	if c.Nydusd.Config.Backend.Config.HTTP.Proxy.Addr != "" {
-		parsedURL, err := url.Parse(c.Nydusd.Config.Backend.Config.HTTP.Proxy.Addr)
-		if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
-			return errors.New("nydusd.config.backend.config.http.proxy.addr must be a URL with a scheme and a host")
-		}
-	}
-
-	// Dragonfly counts only with a scheduler endpoint.
-	if c.Nydusd.Config.Backend.Config.Dragonfly.SchedulerEndpoint != "" {
-		if c.Nydusd.Config.Backend.Config.Dragonfly.RequestTimeout <= 0 {
-			return errors.New("nydusd.config.backend.config.dragonfly.request_timeout must be positive")
-		}
-
-		if c.Nydusd.Config.Backend.Config.Dragonfly.RequestReadTimeout <= 0 {
-			return errors.New("nydusd.config.backend.config.dragonfly.request_read_timeout must be positive")
-		}
-
-		if c.Nydusd.Config.Backend.Config.Dragonfly.MaxRetries < 0 || c.Nydusd.Config.Backend.Config.Dragonfly.MaxRetries > maxDragonflyRetries {
-			return fmt.Errorf("nydusd.config.backend.config.dragonfly.max_retries must be within [0, %d]", maxDragonflyRetries)
-		}
-	}
-
-	if c.Nydusd.Config.Backend.Config.Fallback.RequestTimeout <= 0 {
-		return errors.New("nydusd.config.backend.config.fallback.request_timeout must be positive")
-	}
-
-	if c.Nydusd.Config.Backend.Config.Fallback.RequestReadTimeout <= 0 {
-		return errors.New("nydusd.config.backend.config.fallback.request_read_timeout must be positive")
-	}
-
-	if c.Nydusd.Config.Backend.Config.Fallback.MaxRetries < 0 {
-		return errors.New("nydusd.config.backend.config.fallback.max_retries must not be negative")
-	}
-
-	if c.Nydusd.Config.Backend.Config.Fallback.RateLimit < 1 {
-		return errors.New("nydusd.config.backend.config.fallback.rate_limit must be at least 1")
-	}
-
-	if c.Nydusd.Config.Storage.Dir != "" {
-		if !filepath.IsAbs(c.Nydusd.Config.Storage.Dir) {
-			return fmt.Errorf("nydusd.config.storage.dir must be an absolute path, got %q", c.Nydusd.Config.Storage.Dir)
-		}
-	}
-
-	if c.Nydusd.Config.Prefetch.ConcurrentBlobCount < 1 {
-		return errors.New("nydusd.config.prefetch.concurrent_blob_count must be at least 1")
-	}
-
-	if c.Nydusd.Config.Prefetch.RequestTimeout <= 0 {
-		return errors.New("nydusd.config.prefetch.request_timeout must be positive")
-	}
-
-	if c.Nydusd.Config.Prefetch.RetryInterval < 0 {
-		return errors.New("nydusd.config.prefetch.retry_interval must not be negative")
-	}
-
-	if !slices.Contains(PrefetchScopes, c.Nydusd.Config.Prefetch.Scope) {
-		return fmt.Errorf("invalid nydusd.config.prefetch.scope %q, want one of %s", c.Nydusd.Config.Prefetch.Scope, strings.Join(PrefetchScopes, ", "))
-	}
-
-	return nil
-}
-
-// validateCPUs validates a CPU limit in cores, where 0 means no limit.
-func validateCPUs(name string, cpus float64) error {
-	if math.IsNaN(cpus) || cpus < 0 || (cpus != 0 && cpus < minCPUs) {
-		return fmt.Errorf("%s must be 0 or at least %g", name, minCPUs)
-	}
-
-	if math.IsInf(cpus, 0) || cpus*1_000_000 >= math.MaxUint64 {
-		return fmt.Errorf("%s is out of range", name)
-	}
-
-	return nil
+	return c.Nydusd.Config.Validate()
 }
 
 // Load reads the config at path into c: the file decoded strictly over the
@@ -751,14 +520,11 @@ func (c *Config) Load(path string) error {
 		return fmt.Errorf("read config: %w", err)
 	}
 
-	cfg := New()
-	if err := cfg.Parse(data); err != nil {
+	if err := c.Parse(data); err != nil {
 		return fmt.Errorf("load config %s: %w", path, err)
 	}
 
-	*c = *cfg
 	c.path = path
-
 	return nil
 }
 
@@ -784,7 +550,7 @@ func (c *Config) Reload() (cfg *Config, changed, restartOnly bool, err error) {
 		return c, false, false, nil
 	}
 
-	next := New()
+	next := &Config{}
 	if err := next.Parse(data); err != nil {
 		return nil, false, false, fmt.Errorf("load config %s: %w", c.path, err)
 	}
@@ -797,8 +563,47 @@ func (c *Config) Reload() (cfg *Config, changed, restartOnly bool, err error) {
 	reloaded.Nydusd.Config = next.Nydusd.Config
 	reloaded.Nydusd.Config.RuntimeDir = c.Nydusd.Config.RuntimeDir
 	reloaded.Nydusd.Config.Storage.Dir = c.Nydusd.Config.Storage.Dir
-
 	return &reloaded, !reflect.DeepEqual(&reloaded, c), !reflect.DeepEqual(&reloaded, next), nil
+}
+
+// Watch polls the file c was loaded from and calls onChange with every
+// reloaded config that differs from the running one, until ctx is done. A file
+// that fails to load keeps the running config, and a config onChange fails to
+// apply is logged and not passed again. Polling survives the symlink swap of a
+// ConfigMap update, which fsnotify watches miss.
+func (c *Config) Watch(ctx context.Context, onChange func(context.Context, *Config) error) {
+	const watchInterval = 10 * time.Second
+	ticker := time.NewTicker(watchInterval)
+	defer ticker.Stop()
+
+	cfg := c
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		reloaded, changed, restartOnly, err := cfg.Reload()
+		if err != nil {
+			log.G(ctx).WithError(err).Warn("reload config, keeping the running one")
+			continue
+		}
+
+		if restartOnly {
+			log.G(ctx).Warn("config changes outside cgroup and nydusd.config apply after a restart")
+		}
+
+		if !changed {
+			continue
+		}
+
+		cfg = reloaded
+		log.G(ctx).Info("config changed, reloading")
+		if err := onChange(ctx, reloaded); err != nil {
+			log.G(ctx).WithError(err).Error("apply reloaded config")
+		}
+	}
 }
 
 // Path returns the file the config was loaded from, empty for a config that

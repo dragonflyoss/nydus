@@ -105,7 +105,7 @@ type Systemd interface {
 
 	// StartSlice starts a transient slice with its resources, or applies
 	// them to a slice of that name that already exists.
-	StartSlice(ctx context.Context, name, description string, resources Resources) error
+	StartSlice(ctx context.Context, name string, resources Resources) error
 
 	// SetResources applies cgroup limits to a loaded unit at runtime.
 	SetResources(ctx context.Context, name string, resources Resources) error
@@ -304,12 +304,8 @@ func (s *systemd) ListUnits(ctx context.Context, slice, pattern string) (map[str
 
 // StartSlice starts a transient slice with its resources, or applies them to
 // a slice of that name that already exists.
-func (s *systemd) StartSlice(ctx context.Context, name, description string, resources Resources) error {
-	properties := append([]systemddbus.Property{
-		systemddbus.PropDescription(description),
-	}, resources.properties()...)
-
-	err := s.startTransientUnitJob(ctx, name, properties)
+func (s *systemd) StartSlice(ctx context.Context, name string, resources Resources) error {
+	err := s.startTransientUnitJob(ctx, name, resources.properties())
 	if dbusUnitExists.is(err) {
 		return s.SetResources(ctx, name, resources)
 	}

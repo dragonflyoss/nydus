@@ -52,7 +52,7 @@ type Keychain interface {
 // provider.
 type keychain struct {
 	// cfg is the kube_secret config.
-	cfg config.KeychainKubeSecret
+	cfg config.KeychainKubeSecretConfig
 
 	// kubeClient returns the API client once the kubeconfig loads.
 	kubeClient func(ctx context.Context) (kubernetes.Interface, error)

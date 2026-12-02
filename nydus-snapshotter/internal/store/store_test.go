@@ -158,6 +158,38 @@ func TestStore_Blobs(t *testing.T) {
 			},
 		},
 		{
+			name: "update creates missing and modifies existing blobs atomically",
+			expect: func(t *testing.T, s Store) {
+				assert := assert.New(t)
+				assert.NoError(s.PutBlobs([]*Blob{mockBlob}))
+				assert.NoError(s.UpdateBlobs([]string{mockBlob.ID, "b"}, func(blob *Blob) {
+					blob.UsageCount++
+					blob.UpdatedAt = mockTime.Add(time.Hour)
+				}))
+
+				existing, err := s.GetBlob(mockBlob.ID)
+				assert.NoError(err)
+				assert.Equal(mockBlob.UsageCount+1, existing.UsageCount)
+				assert.Equal(mockBlob.CreatedAt, existing.CreatedAt)
+				assert.Equal(mockTime.Add(time.Hour), existing.UpdatedAt)
+
+				created, err := s.GetBlob("b")
+				assert.NoError(err)
+				assert.Equal(uint64(1), created.UsageCount)
+				assert.WithinDuration(time.Now(), created.CreatedAt, time.Minute)
+				assert.Equal(mockTime.Add(time.Hour), created.UpdatedAt)
+			},
+		},
+		{
+			name: "update empty ids is a no-op",
+			expect: func(t *testing.T, s Store) {
+				assert := assert.New(t)
+				assert.NoError(s.UpdateBlobs(nil, func(blob *Blob) {
+					t.Fatal("should not be called")
+				}))
+			},
+		},
+		{
 			name: "blob that is a bucket",
 			expect: func(t *testing.T, s Store) {
 				assert := assert.New(t)

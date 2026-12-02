@@ -33,7 +33,7 @@ const (
 // socket next to containerd's snapshots service, refer to the Preheat section
 // of docs/snapshotter.md.
 //
-//	PreheatImage ─▶ resolve the image ─▶ queue ─▶ nydus preheat downloads
+//	PreheatImage ─▶ resolve the image ─▶ start ─▶ nydus preheat downloads
 //	StatImage    ─▶ resolve the image ─▶ state of its preheat and of its blobs
 type Service struct {
 	// UnimplementedNydusSnapshotterServer answers an RPC a newer API adds
@@ -52,7 +52,7 @@ func NewService(resolver Resolver, fileSystem fs.FileSystem) *Service {
 	return &Service{resolver: resolver, fileSystem: fileSystem}
 }
 
-// PreheatImage resolves an image containerd has pulled and queues its
+// PreheatImage resolves an image containerd has pulled and starts its
 // preheat. The credential of the request is used by this preheat only; no
 // error names it.
 func (s *Service) PreheatImage(ctx context.Context, req *nydussnapshotterv1.PreheatImageRequest) (*emptypb.Empty, error) {

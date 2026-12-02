@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +20,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
+	drivermocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs/driver/mocks"
 	keychainmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kmutex"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd"
@@ -174,7 +174,7 @@ func TestFileSystem_Gather(t *testing.T) {
 				store:    s,
 				keychain: keychainmocks.NewMockKeychain(ctl),
 				hosts:    registry.NewHosts(""),
-				driver:   NewMockDriver(ctl),
+				driver:   drivermocks.NewMockDriver(ctl),
 				newClient: func(socket string) nydusd.Client {
 					if socket == mockOtherRecord.SocketPath {
 						return other
@@ -182,9 +182,7 @@ func TestFileSystem_Gather(t *testing.T) {
 
 					return client
 				},
-				locker:    kmutex.New(),
-				startLock: &sync.Mutex{},
-				preheats:  newPreheatQueue(cfg.Preheat.MaxConcurrentImages),
+				daemonLocker: kmutex.New(),
 			}
 			f.cfg.Store(cfg)
 

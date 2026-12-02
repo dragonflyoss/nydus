@@ -77,6 +77,9 @@ type Server struct {
 	// gc evicts unused blobs from the cache.
 	gc gc.GC
 
+	// resolver resolves preheat image references via containerd.
+	resolver preheat.Resolver
+
 	// grpcServer serves the snapshotter to containerd.
 	grpcServer *grpc.Server
 
@@ -166,8 +169,8 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 		grpc.WaitForHandlers(true),
 	)
 	snapshotsapi.RegisterSnapshotsServer(server.grpcServer, snapshotservice.FromSnapshotter(server.snapshotter))
-	resolver := preheat.NewResolver(cfg.Containerd.Addr, server.snapshotter)
-	nydussnapshotterv1.RegisterNydusSnapshotterServer(server.grpcServer, preheat.NewService(resolver, server.fileSystem))
+	server.resolver = preheat.NewResolver(cfg.Containerd.Addr, server.snapshotter)
+	nydussnapshotterv1.RegisterNydusSnapshotterServer(server.grpcServer, preheat.NewService(server.resolver, server.fileSystem))
 	grpc_health_v1.RegisterHealthServer(server.grpcServer, server.healthServer)
 
 	// Initialize the context of the background workers.
@@ -266,6 +269,13 @@ func (s *Server) Stop() {
 	// Stop the store.
 	if err := s.store.Close(); err != nil {
 		log.L.WithError(err).Warn("close store")
+	}
+
+	// Stop the preheat resolver connection.
+	if s.resolver != nil {
+		if err := s.resolver.Close(); err != nil {
+			log.L.WithError(err).Warn("close preheat resolver")
+		}
 	}
 
 	// Stop the systemd connection.

@@ -120,12 +120,33 @@ func TestResources_properties(t *testing.T) {
 		},
 		{
 			name:      "limits pass through",
-			resources: &Resources{MemoryMax: 8 << 30, MemoryHigh: 6 << 30, CPUQuotaPerSecUSec: 4_000_000},
+			resources: &Resources{MemoryMax: 8 << 30, MemoryHigh: 6 << 30, CPUs: 4},
 			expect: func(t *testing.T, properties map[string]any) {
 				assert := assert.New(t)
 				assert.Equal(uint64(8<<30), properties["MemoryMax"])
 				assert.Equal(uint64(6<<30), properties["MemoryHigh"])
 				assert.Equal(uint64(4_000_000), properties["CPUQuotaPerSecUSec"])
+			},
+		},
+		{
+			name:      "minimum cpu granularity",
+			resources: &Resources{CPUs: 0.01},
+			expect: func(t *testing.T, properties map[string]any) {
+				assert.Equal(t, uint64(10_000), properties["CPUQuotaPerSecUSec"])
+			},
+		},
+		{
+			name:      "fractional cpu without float drift",
+			resources: &Resources{CPUs: 1.1},
+			expect: func(t *testing.T, properties map[string]any) {
+				assert.Equal(t, uint64(1_100_000), properties["CPUQuotaPerSecUSec"])
+			},
+		},
+		{
+			name:      "one and a half cpus",
+			resources: &Resources{CPUs: 1.5},
+			expect: func(t *testing.T, properties map[string]any) {
+				assert.Equal(t, uint64(1_500_000), properties["CPUQuotaPerSecUSec"])
 			},
 		},
 	}

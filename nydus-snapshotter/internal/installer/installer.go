@@ -60,7 +60,7 @@ const (
 	// It is at a path no config change can move, so the next install finds
 	// it, and on tmpfs because a reboot starts the service from the new files
 	// anyway.
-	restartRequiredFile = "/run/nydus-snapshotter/restart-required"
+	restartRequiredFile = config.DefaultRuntimeDir + "/restart-required"
 )
 
 // Installer installs the snapshotter onto the host from the DaemonSet Pod.

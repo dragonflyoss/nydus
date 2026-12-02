@@ -229,7 +229,7 @@ server = "https://docker.io"
 			},
 		},
 		{
-			name: "empty hosts.toml falls back to docker certs",
+			name: "empty hosts.toml uses defaults",
 			host: "registry.example.com",
 			files: map[string]string{
 				"registry.example.com/hosts.toml": "",
@@ -238,20 +238,7 @@ server = "https://docker.io"
 			expect: func(t *testing.T, root string, endpoint *Endpoint, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				assert.Equal([]string{filepath.Join(root, "registry.example.com", "ca.crt")}, endpoint.CACerts)
-			},
-		},
-		{
-			name: "docker certs skip directories and keys",
-			host: "registry.example.com",
-			files: map[string]string{
-				"registry.example.com/old.crt/keep": "",
-				"registry.example.com/client.key":   "",
-			},
-			expect: func(t *testing.T, root string, endpoint *Endpoint, err error) {
-				assert := assert.New(t)
-				assert.NoError(err)
-				assert.Empty(endpoint.CACerts)
+				assert.Equal(&Endpoint{Addr: "https://registry.example.com"}, endpoint)
 			},
 		},
 		{
@@ -265,7 +252,7 @@ server = "https://docker.io"
 			},
 		},
 		{
-			name: "docker certs without hosts.toml",
+			name: "host dir without hosts.toml uses defaults",
 			host: "registry.example.com",
 			files: map[string]string{
 				"registry.example.com/ca.crt": "",
@@ -273,7 +260,7 @@ server = "https://docker.io"
 			expect: func(t *testing.T, root string, endpoint *Endpoint, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				assert.Equal([]string{filepath.Join(root, "registry.example.com", "ca.crt")}, endpoint.CACerts)
+				assert.Equal(&Endpoint{Addr: "https://registry.example.com"}, endpoint)
 			},
 		},
 		{
@@ -316,17 +303,6 @@ server = "https://docker.io"
 			host: "registry.example.com",
 			files: map[string]string{
 				"registry.example.com/hosts.toml": `client = [["client.cert", "client.key"]]`,
-			},
-			expect: func(t *testing.T, root string, endpoint *Endpoint, err error) {
-				assert := assert.New(t)
-				assert.ErrorIs(err, errdefs.ErrNotImplemented)
-			},
-		},
-		{
-			name: "docker client certificate rejected",
-			host: "registry.example.com",
-			files: map[string]string{
-				"registry.example.com/client.cert": "",
 			},
 			expect: func(t *testing.T, root string, endpoint *Endpoint, err error) {
 				assert := assert.New(t)
@@ -436,6 +412,41 @@ server = "https://docker.io"
 
 			endpoint, err := NewHosts(configPath).Resolve(tc.host)
 			tc.expect(t, root, endpoint, err)
+		})
+	}
+}
+
+func TestNormalizeHost(t *testing.T) {
+	tests := []struct {
+		name   string
+		host   string
+		expect string
+	}{
+		{
+			name:   "docker hub canonical host",
+			host:   "docker.io",
+			expect: "docker.io",
+		},
+		{
+			name:   "docker hub legacy index host",
+			host:   "index.docker.io",
+			expect: "docker.io",
+		},
+		{
+			name:   "docker hub registry host",
+			host:   "registry-1.docker.io",
+			expect: "docker.io",
+		},
+		{
+			name:   "other registry host",
+			host:   "ghcr.io",
+			expect: "ghcr.io",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expect, NormalizeHost(tc.host))
 		})
 	}
 }

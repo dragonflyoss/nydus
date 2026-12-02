@@ -7,7 +7,6 @@
 package config
 
 import (
-	"regexp"
 	"time"
 
 	"github.com/alecthomas/units"
@@ -17,32 +16,6 @@ import (
 const (
 	// DriverFUSE is the FUSE mount driver.
 	DriverFUSE = "fuse"
-)
-
-const (
-	// maxSocketPath is the length limit of a unix socket path (sun_path).
-	maxSocketPath = 107
-
-	// daemonIDLength is the length of a daemon ID, the hex of a sha256 chain
-	// ID.
-	daemonIDLength = 64
-
-	// maxDragonflyRetries is the retry limit nydus accepts for Dragonfly
-	// reads, refer to the Registry backend section of docs/nydus.md.
-	maxDragonflyRetries = 3
-
-	// minMountTimeout is the shortest mount timeout: systemd counts a unit's
-	// stop timeout in microseconds and reads zero as none.
-	minMountTimeout = time.Second
-
-	// minWatchdogTimeout is the shortest watchdog timeout: a daemon sends a
-	// keep-alive every half of it, and a shorter one would have systemd kill
-	// a healthy daemon over a scheduling delay.
-	minWatchdogTimeout = 10 * time.Second
-
-	// minCPUs is the smallest non-zero CPU limit: systemd enforces CPUQuota on
-	// a 10ms (1% of one CPU) granularity.
-	minCPUs = 0.01
 )
 
 const (
@@ -212,15 +185,4 @@ const (
 	// DefaultInstallerSyncInterval is how often the installer syncs, well
 	// within the hour a projected token lives.
 	DefaultInstallerSyncInterval = time.Minute
-)
-
-var (
-	// PrefetchScopes are the prefetch scopes nydusd accepts.
-	PrefetchScopes = []string{"none", "ondemand", "all", "auto"}
-
-	// nydusdLogLevels are the log levels nydusd accepts.
-	nydusdLogLevels = []string{"trace", "debug", "info", "warn", "error"}
-
-	// sliceRegexp matches a slice unit name.
-	sliceRegexp = regexp.MustCompile(`^[0-9A-Za-z:_\\-][0-9A-Za-z:_.\\-]*\.slice$`)
 )

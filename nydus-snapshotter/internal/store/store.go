@@ -134,6 +134,10 @@ type Store interface {
 	// PutBlobs creates or replaces blobs, all in one transaction.
 	PutBlobs(blobs []*Blob) error
 
+	// UpdateBlobs loads the blobs of ids (creating missing records with
+	// CreatedAt set), applies fn to each, and persists them in one transaction.
+	UpdateBlobs(ids []string, fn func(blob *Blob)) error
+
 	// GetBlob returns the blob of an ID, errdefs.ErrNotFound when missing.
 	GetBlob(id string) (*Blob, error)
 
@@ -265,6 +269,42 @@ func (s *store) PutBlobs(blobs []*Blob) error {
 		bucket := s.bucket(tx, bucketKeyBlobs)
 		for _, blob := range blobs {
 			value, err := json.Marshal(blob)
+			if err != nil {
+				return fmt.Errorf("encode blob %s: %w", blob.ID, err)
+			}
+
+			if err := bucket.Put([]byte(blob.ID), value); err != nil {
+				return fmt.Errorf("put blob %s: %w", blob.ID, err)
+			}
+		}
+
+		return nil
+	})
+}
+
+// UpdateBlobs loads the blobs of ids (creating missing records with CreatedAt
+// set), applies fn to each, and persists them in one transaction.
+func (s *store) UpdateBlobs(ids []string, fn func(blob *Blob)) error {
+	if len(ids) == 0 {
+		return nil
+	}
+
+	now := time.Now().UTC()
+	return s.db.Update(func(tx *bolt.Tx) error {
+		bucket := s.bucket(tx, bucketKeyBlobs)
+		for _, id := range ids {
+			var blob Blob
+			if raw := bucket.Get([]byte(id)); raw != nil {
+				if err := json.Unmarshal(raw, &blob); err != nil {
+					return fmt.Errorf("decode blob %s: %w", id, err)
+				}
+			} else {
+				blob = Blob{ID: id, CreatedAt: now}
+			}
+
+			fn(&blob)
+
+			value, err := json.Marshal(&blob)
 			if err != nil {
 				return fmt.Errorf("encode blob %s: %w", blob.ID, err)
 			}

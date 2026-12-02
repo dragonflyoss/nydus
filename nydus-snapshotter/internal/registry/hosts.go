@@ -23,8 +23,12 @@ import (
 )
 
 const (
-	// DockerHubHost is the host image references name Docker Hub by.
-	DockerHubHost = "docker.io"
+	// dockerHubHost is the host image references name Docker Hub by.
+	dockerHubHost = "docker.io"
+
+	// dockerHubIndexHost is the legacy Docker Hub index host used in docker
+	// configs.
+	dockerHubIndexHost = "index.docker.io"
 
 	// dockerHubRegistryHost is the registry host serving Docker Hub.
 	dockerHubRegistryHost = "registry-1.docker.io"
@@ -38,6 +42,17 @@ const (
 	// HostsFile is the name of the host config file in a host directory.
 	HostsFile = "hosts.toml"
 )
+
+// NormalizeHost returns the canonical registry host name, mapping Docker Hub's
+// legacy index and registry hosts to dockerHubHost.
+func NormalizeHost(host string) string {
+	switch host {
+	case dockerHubIndexHost, dockerHubRegistryHost:
+		return dockerHubHost
+	default:
+		return host
+	}
+}
 
 // Endpoint is the registry endpoint config a nydus daemon can express.
 type Endpoint struct {
@@ -96,30 +111,6 @@ func (e *Endpoint) Apply(data []byte, dir string) error {
 		}
 
 		e.CACerts = append(e.CACerts, ca)
-	}
-
-	return nil
-}
-
-// loadCertFiles applies docker-style *.crt files of a host directory without
-// hosts.toml, as containerd's loadCertFiles does.
-func (e *Endpoint) loadCertFiles(dir string) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return fmt.Errorf("read host dir %s: %w", dir, err)
-	}
-
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-
-		switch filepath.Ext(entry.Name()) {
-		case ".crt":
-			e.CACerts = append(e.CACerts, filepath.Join(dir, entry.Name()))
-		case ".cert":
-			return fmt.Errorf("%s: client certificates are not supported by nydus: %w", filepath.Join(dir, entry.Name()), errdefs.ErrNotImplemented)
-		}
 	}
 
 	return nil
@@ -184,7 +175,7 @@ func (f *hostFileConfig) addr() (string, error) {
 	// containerd reaches Docker Hub through the [host] table its docs put
 	// beside this server; a daemon reads from the server alone.
 	host := parsedURL.Host
-	if host == DockerHubHost {
+	if host == dockerHubHost {
 		host = dockerHubRegistryHost
 	}
 
@@ -247,18 +238,12 @@ func (h *Hosts) Resolve(host string) (*Endpoint, error) {
 
 	hostsPath := filepath.Join(dir, HostsFile)
 	data, err := os.ReadFile(hostsPath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("read %s: %w", hostsPath, err)
+	if errors.Is(err, os.ErrNotExist) {
+		return endpoint, nil
 	}
 
-	// An absent or empty hosts.toml falls back to docker-style certificate
-	// files, as containerd's loadHostDir does.
-	if len(data) == 0 {
-		if err := endpoint.loadCertFiles(dir); err != nil {
-			return nil, err
-		}
-
-		return endpoint, nil
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", hostsPath, err)
 	}
 
 	if err := endpoint.Apply(data, dir); err != nil {
@@ -280,7 +265,7 @@ func (h *Hosts) hostDir(host string) (string, error) {
 
 // defaultEndpoint returns containerd's default endpoint of host.
 func (h *Hosts) defaultEndpoint(host string) *Endpoint {
-	if host == DockerHubHost {
+	if host == dockerHubHost {
 		return &Endpoint{Addr: dockerHubAddr}
 	}
 

@@ -14,11 +14,13 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/containerd/continuity"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 	"k8s.io/apimachinery/pkg/util/wait"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs/driver"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/registry"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd"
@@ -38,7 +40,7 @@ const (
 	limitNOFILE = 1048576
 )
 
-// nydusDaemon is what a driver needs to know about the daemon it mounts for.
+// nydusDaemon holds the paths and identity of a daemon serving an image.
 type nydusDaemon struct {
 	// record is the daemon's record.
 	record *store.Daemon
@@ -105,16 +107,11 @@ func (f *fileSystem) reuseDaemon(ctx context.Context, daemon *nydusDaemon, image
 // startDaemon prepares the daemon's files, renders its config and starts its
 // unit, whose startDaemon job ends once the daemon reports ready.
 func (f *fileSystem) startDaemon(ctx context.Context, cfg *config.Config, daemon *nydusDaemon, ref *registry.Reference, image *Image) error {
-	// Hold off cache GC until the record protects the blobs; a running
-	// daemon's blobs are protected by its record alone.
-	f.startLock.Lock()
-	err := f.prepareDaemon(cfg, daemon, ref, image)
-	f.startLock.Unlock()
-	if err != nil {
+	if err := f.prepareDaemon(cfg, daemon, ref, image); err != nil {
 		return err
 	}
 
-	if err := f.renderDaemonConfig(ctx, cfg, daemon, ref, image.PrefetchScope); err != nil {
+	if err := f.writeDaemonConfig(ctx, cfg, daemon, ref, image.PrefetchScope); err != nil {
 		return err
 	}
 
@@ -153,7 +150,7 @@ func (f *fileSystem) startDaemon(ctx context.Context, cfg *config.Config, daemon
 // prepareDaemon cleans up what a dead daemon left behind, links the bootstrap,
 // seeds the cache and records the daemon.
 func (f *fileSystem) prepareDaemon(cfg *config.Config, daemon *nydusDaemon, ref *registry.Reference, image *Image) error {
-	if err := f.driver.Unmount(daemon); err != nil {
+	if err := f.driver.Unmount(daemon.record.Mountpoint); err != nil {
 		return err
 	}
 
@@ -178,6 +175,13 @@ func (f *fileSystem) prepareDaemon(cfg *config.Config, daemon *nydusDaemon, ref 
 		return err
 	}
 
+	// Hold off cache GC until the record protects the blobs; a running
+	// daemon's blobs are protected by its record alone.
+	if f.gcLock != nil {
+		f.gcLock.Lock()
+		defer f.gcLock.Unlock()
+	}
+
 	if err := layer.seedCache(cfg.CacheDir(), daemon.record.Blobs); err != nil {
 		return err
 	}
@@ -191,6 +195,77 @@ func (f *fileSystem) prepareDaemon(cfg *config.Config, daemon *nydusDaemon, ref 
 	return nil
 }
 
+// writeDaemonConfig resolves the registry endpoint and credential of ref and
+// writes the daemon's nydus config into its runtime dir.
+func (f *fileSystem) writeDaemonConfig(ctx context.Context, cfg *config.Config, daemon *nydusDaemon, ref *registry.Reference, prefetchScope string) error {
+	endpoint, err := f.hosts.Resolve(ref.Registry)
+	if err != nil {
+		return err
+	}
+
+	credential, err := f.keychain.Resolve(ctx, ref)
+	if err != nil {
+		return fmt.Errorf("resolve credential of %s: %w", ref.Name, err)
+	}
+
+	nydusConfig := config.NewNydusConfig(cfg)
+	nydusConfig.Backend.Config.Auth = credential
+	if prefetchScope != "" {
+		nydusConfig.Prefetch.Scope = prefetchScope
+	}
+
+	return f.writeNydusConfig(nydusConfig, ref, endpoint, daemon.runtimeDir, daemon.configPath)
+}
+
+// writeNydusConfig fills in the image's registry endpoint and TLS settings,
+// bundling multiple CA certificates into dir when needed, and saves the config
+// to path.
+func (f *fileSystem) writeNydusConfig(nydusConfig *config.NydusConfig, ref *registry.Reference, endpoint *registry.Endpoint, dir, path string) error {
+	caCert, err := f.caBundle(endpoint.CACerts, dir)
+	if err != nil {
+		return err
+	}
+
+	nydusConfig.Backend.Config.Addr = endpoint.Addr
+	nydusConfig.Backend.Config.Repository = ref.Repository
+	if endpoint.SkipVerify || caCert != "" {
+		nydusConfig.Backend.Config.HTTP.TLS = &config.NydusTLSConfig{
+			SkipVerify: endpoint.SkipVerify,
+			CACert:     caCert,
+		}
+	}
+
+	return nydusConfig.Save(path)
+}
+
+// caBundle returns the one CA file nydus trusts: none, the only one, or a
+// bundle of several written into dir.
+func (f *fileSystem) caBundle(caCerts []string, dir string) (string, error) {
+	switch len(caCerts) {
+	case 0:
+		return "", nil
+	case 1:
+		return caCerts[0], nil
+	}
+
+	var bundle []byte
+	for _, caCert := range caCerts {
+		pem, err := os.ReadFile(caCert)
+		if err != nil {
+			return "", fmt.Errorf("read ca %s: %w", caCert, err)
+		}
+
+		bundle = append(append(bundle, pem...), '\n')
+	}
+
+	path := filepath.Join(dir, "ca.pem")
+	if err := continuity.AtomicWriteFile(path, bundle, 0o644); err != nil {
+		return "", err
+	}
+
+	return path, nil
+}
+
 // daemonUnit returns the transient unit running a daemon.
 func (f *fileSystem) daemonUnit(cfg *config.Config, daemon *nydusDaemon, ref *registry.Reference) (*systemd.Unit, error) {
 	// Resolve the version the binary links to, so the unit names the binary
@@ -201,10 +276,17 @@ func (f *fileSystem) daemonUnit(cfg *config.Config, daemon *nydusDaemon, ref *re
 	}
 
 	return &systemd.Unit{
-		Name:             daemon.record.Unit,
-		Description:      "nydus daemon of " + ref.Name,
-		Slice:            cfg.Cgroup.Slice,
-		ExecStart:        append([]string{binary}, f.driver.Args(daemon)...),
+		Name:        daemon.record.Unit,
+		Description: "nydus daemon of " + ref.Name,
+		Slice:       cfg.Cgroup.Slice,
+		ExecStart: append([]string{binary}, f.driver.Args(driver.Options{
+			BootstrapPath: daemon.record.BootstrapPath,
+			ConfigPath:    daemon.configPath,
+			Mountpoint:    daemon.record.Mountpoint,
+			SocketPath:    daemon.record.SocketPath,
+			LogLevel:      daemon.logLevel,
+			FSName:        "nydus-" + daemon.id.Short(),
+		})...),
 		Before:           []string{"containerd.service", "kubelet.service"},
 		Notify:           true,
 		TimeoutStart:     cfg.Nydusd.MountTimeout,
@@ -214,14 +296,17 @@ func (f *fileSystem) daemonUnit(cfg *config.Config, daemon *nydusDaemon, ref *re
 		LimitNOFILE:      limitNOFILE,
 		SyslogIdentifier: "nydusd",
 		LogExtraFields:   []string{"NYDUS_CHAIN_ID=" + daemon.record.ChainID},
-		Resources:        f.daemonResources(cfg),
+		Resources: systemd.Resources{
+			MemoryHigh: uint64(cfg.Cgroup.Daemon.MemoryHigh),
+			CPUs:       cfg.Cgroup.Daemon.CPUs,
+		},
 	}, nil
 }
 
 // checkDaemonReady returns nil when the daemon's mount is in place and its
 // API answers.
 func (f *fileSystem) checkDaemonReady(ctx context.Context, daemon *nydusDaemon) error {
-	mounted, err := f.driver.Mounted(daemon)
+	mounted, err := f.driver.Mounted(daemon.record.Mountpoint)
 	if err != nil {
 		return err
 	}
@@ -320,7 +405,7 @@ func (f *fileSystem) stopDaemon(ctx context.Context, daemon *nydusDaemon) error 
 		return err
 	}
 
-	if err := f.driver.Unmount(daemon); err != nil {
+	if err := f.driver.Unmount(daemon.record.Mountpoint); err != nil {
 		return err
 	}
 
@@ -350,7 +435,7 @@ func (f *fileSystem) stopDaemon(ctx context.Context, daemon *nydusDaemon) error 
 // more use, and now as the time they were last used.
 func (f *fileSystem) recordBlobUsage(ids []string) error {
 	now := time.Now().UTC()
-	return f.updateBlobs(ids, func(blob *store.Blob) {
+	return f.store.UpdateBlobs(ids, func(blob *store.Blob) {
 		blob.UsageCount++
 		blob.UpdatedAt = now
 	})
@@ -359,32 +444,7 @@ func (f *fileSystem) recordBlobUsage(ids []string) error {
 // touchBlobs records now as the time the blobs were last used.
 func (f *fileSystem) touchBlobs(ids []string) error {
 	now := time.Now().UTC()
-	return f.updateBlobs(ids, func(blob *store.Blob) {
+	return f.store.UpdateBlobs(ids, func(blob *store.Blob) {
 		blob.UpdatedAt = now
 	})
-}
-
-// updateBlobs loads the blobs of ids (creating missing records), applies
-// update to each under blobsMu, and persists them in one transaction.
-func (f *fileSystem) updateBlobs(ids []string, update func(blob *store.Blob)) error {
-	f.blobsMu.Lock()
-	defer f.blobsMu.Unlock()
-
-	now := time.Now().UTC()
-	blobs := make([]*store.Blob, 0, len(ids))
-	for _, id := range ids {
-		blob, err := f.store.GetBlob(id)
-		if err != nil {
-			if !errdefs.IsNotFound(err) {
-				return err
-			}
-
-			blob = &store.Blob{ID: id, CreatedAt: now}
-		}
-
-		update(blob)
-		blobs = append(blobs, blob)
-	}
-
-	return f.store.PutBlobs(blobs)
 }

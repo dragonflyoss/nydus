@@ -12,23 +12,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
-	"github.com/containerd/continuity"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 	"github.com/opencontainers/go-digest"
-	"golang.org/x/sync/semaphore"
 	"k8s.io/apimachinery/pkg/util/wait"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kmutex"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/registry"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store"
@@ -39,7 +34,7 @@ import (
 type PreheatState string
 
 const (
-	// PreheatStatePending is a preheat waiting for a slot.
+	// PreheatStatePending is a preheat whose unit is starting.
 	PreheatStatePending PreheatState = "pending"
 
 	// PreheatStateRunning is a preheat downloading the blobs of the image.
@@ -54,14 +49,12 @@ const (
 	PreheatStateFailed PreheatState = "failed"
 )
 
+// finished reports whether the state is terminal.
+func (s PreheatState) finished() bool {
+	return s == PreheatStateSucceeded || s == PreheatStateFailed
+}
+
 const (
-	// preheatRecordFile is what the snapshotter keeps of a preheat.
-	preheatRecordFile = "preheat.json"
-
-	// preheatConfigFile is the rendered config of a preheat process. It holds
-	// the credential and is removed once the process exits.
-	preheatConfigFile = "config.yaml"
-
 	// preheatStateFile is the state a preheat process rewrites.
 	preheatStateFile = "state.json"
 
@@ -86,13 +79,14 @@ type PreheatCredential struct {
 	BearerToken string
 }
 
-// renderOptions returns the credential as the options of a nydus config.
-func (c *PreheatCredential) renderOptions() renderOptions {
+// apply sets the credential on a nydus config.
+func (c *PreheatCredential) apply(cfg *config.NydusConfig) {
 	if c.BearerToken != "" {
-		return renderOptions{registryToken: c.BearerToken}
+		cfg.Backend.Config.RegistryToken = c.BearerToken
+		return
 	}
 
-	return renderOptions{auth: base64.StdEncoding.EncodeToString([]byte(c.Username + ":" + c.Password))}
+	cfg.Backend.Config.Auth = base64.StdEncoding.EncodeToString([]byte(c.Username + ":" + c.Password))
 }
 
 // PreheatBlob is a blob of the image of a preheat.
@@ -123,21 +117,11 @@ type Preheat struct {
 	// Description is the reason of a failure. It never holds the credential.
 	Description string
 
-	// CreatedAt is when the preheat was queued.
+	// CreatedAt is when the preheat was started.
 	CreatedAt time.Time
 
 	// UpdatedAt is when the preheat last changed.
 	UpdatedAt time.Time
-}
-
-// preheatRecord is what the snapshotter keeps of a preheat in its directory.
-type preheatRecord struct {
-	// Image is the image reference, which tells whoever reads the file on
-	// the node what the directory of a chain ID preheats.
-	Image string `json:"image"`
-
-	// CreatedAt is when the preheat was queued.
-	CreatedAt time.Time `json:"created_at"`
 }
 
 // preheatProgress is the state file a preheat process rewrites while it runs
@@ -156,266 +140,215 @@ type preheatProgress struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-// finished reports whether the process wrote its result.
-func (p *preheatProgress) finished() bool {
-	return p.State == PreheatStateSucceeded || p.State == PreheatStateFailed
-}
-
-// expired reports whether the result is older than preheatRetention.
-func (p *preheatProgress) expired() bool {
-	return p.finished() && time.Since(p.UpdatedAt) > preheatRetention
-}
-
-// preheatJob is a pending or running preheat.
+// preheatJob holds the state of one image's preheat in memory.
 type preheatJob struct {
 	// id identifies the image.
 	id daemonID
 
-	// image is the image to preheat; nil for a preheat whose unit outlived a
-	// restart of the snapshotter.
+	// image is the image to preheat, cleared once the unit starts.
 	image *Image
 
-	// credential is what the blobs are read with, dropped once the config is
+	// ref is the parsed image reference, cleared once the unit starts.
+	ref *registry.Reference
+
+	// credential is what the blobs are read with, cleared once the config is
 	// rendered.
 	credential *PreheatCredential
 
-	// running reports whether the unit was started.
-	running atomic.Bool
+	// preheat is the current state and result, guarded by preheater.mu.
+	preheat Preheat
 }
 
-// preheatQueue holds the pending and running preheats.
-type preheatQueue struct {
-	// locker serializes queuing a preheat of an image with expiring the
-	// previous one.
-	locker kmutex.KeyedLocker
+// expired reports whether a finished preheat is older than preheatRetention.
+func (j *preheatJob) expired() bool {
+	return j.preheat.State.finished() && time.Since(j.preheat.UpdatedAt) > preheatRetention
+}
 
-	// slots bounds the preheats running at once. Waiters are served in order.
-	slots *semaphore.Weighted
+// Preheat starts the preheat of the image, read with the credential. A
+// pending or running preheat of the same image is left as it is and the
+// credential is not used; a finished one is replaced. When
+// max_concurrent_images preheats are already active, it returns
+// errdefs.ErrResourceExhausted.
+//
+//	Preheat ─▶ pending ─▶ running ─▶ succeeded or failed, kept 24h
+//	             │ start     │ nydusd-preheat-<id>.service exits
+func (f *fileSystem) Preheat(ctx context.Context, image *Image, credential *PreheatCredential) error {
+	return f.preheater.preheat(ctx, image, credential)
+}
 
-	// queued hands a new preheat to Run, which owns its goroutine.
-	queued chan *preheatJob
+// StatPreheat returns the preheat of the image of a chain ID.
+func (f *fileSystem) StatPreheat(chainID string) (*Preheat, error) {
+	return f.preheater.stat(chainID)
+}
 
-	// mu guards jobs.
+// preheater runs up to maxConcurrent image preheats at once.
+type preheater struct {
+	// fs provides config, systemd, store, hosts and config rendering.
+	fs *fileSystem
+
+	// maxConcurrent is the maximum number of images preheated at once.
+	maxConcurrent int
+
+	// ctx bounds active preheat goroutines until run exits.
+	ctx context.Context
+
+	// cancel cancels ctx when run exits.
+	cancel context.CancelFunc
+
+	// wg waits for active preheat goroutines when run exits.
+	wg sync.WaitGroup
+
+	// mu guards stopped and jobs.
 	mu sync.Mutex
 
-	// jobs holds them by image.
+	// stopped reports whether run has started shutting down.
+	stopped bool
+
+	// jobs holds every active and retained finished preheat by image.
 	jobs map[daemonID]*preheatJob
 }
 
-// newPreheatQueue returns an empty queue running maxConcurrent preheats at
+// newPreheater returns a preheater running at most maxConcurrent preheats at
 // once.
-func newPreheatQueue(maxConcurrent int) *preheatQueue {
-	return &preheatQueue{
-		locker: kmutex.New(),
-		slots:  semaphore.NewWeighted(int64(maxConcurrent)),
-		queued: make(chan *preheatJob),
-		jobs:   make(map[daemonID]*preheatJob),
+func newPreheater(fs *fileSystem, maxConcurrent int) *preheater {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &preheater{
+		fs:            fs,
+		maxConcurrent: max(1, maxConcurrent),
+		ctx:           ctx,
+		cancel:        cancel,
+		jobs:          make(map[daemonID]*preheatJob),
 	}
 }
 
-// add stores a new job of the image and returns it.
-func (q *preheatQueue) add(id daemonID, image *Image, credential *PreheatCredential) *preheatJob {
-	job := &preheatJob{id: id, image: image, credential: credential}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.jobs[id] = job
-
-	return job
-}
-
-// load returns the job of an image, nil when it has none.
-func (q *preheatQueue) load(id daemonID) *preheatJob {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
-	return q.jobs[id]
-}
-
-// remove forgets a job.
-func (q *preheatQueue) remove(job *preheatJob) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.jobs[job.id] == job {
-		delete(q.jobs, job.id)
+// preheat starts a preheat of image unless one is already active, rejecting
+// new images with errdefs.ErrResourceExhausted once maxConcurrent are active.
+func (p *preheater) preheat(ctx context.Context, image *Image, credential *PreheatCredential) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-}
 
-// Preheat queues the preheat of the image, read with the credential. A
-// pending or running preheat of the same image is left as it is and the
-// credential is not used; a finished one is replaced.
-//
-//	Preheat ─▶ pending ─▶ running ─▶ succeeded or failed, kept 24h
-//	             │ a slot    │ nydusd-preheat-<id>.service exits
-func (f *fileSystem) Preheat(ctx context.Context, image *Image, credential *PreheatCredential) error {
 	id, err := daemonIDFromChainID(image.ChainID)
 	if err != nil {
 		return err
 	}
 
-	// Expired preheats go first: each is removed under its own lock, and
-	// holding two locks at once could deadlock with another request.
-	cfg := f.cfg.Load()
-	f.expirePreheats(ctx, cfg)
-	if err := f.preheats.locker.Lock(ctx, string(id)); err != nil {
-		return fmt.Errorf("lock preheat %s: %w", id.PreheatUnit(), err)
-	}
-	defer f.preheats.locker.Unlock(string(id))
-
-	if f.preheats.load(id) != nil {
-		return nil
-	}
-
-	return f.queuePreheat(ctx, cfg, id, image, credential)
-}
-
-// StatPreheat returns the preheat of the image of a chain ID.
-func (f *fileSystem) StatPreheat(chainID string) (*Preheat, error) {
-	id, err := daemonIDFromChainID(chainID)
-	if err != nil {
-		return nil, err
-	}
-
-	return f.statPreheat(f.cfg.Load(), id)
-}
-
-// queuePreheat replaces what is left of a finished preheat of the image with
-// a new record and hands a new job to Run.
-func (f *fileSystem) queuePreheat(ctx context.Context, cfg *config.Config, id daemonID, image *Image, credential *PreheatCredential) error {
 	ref, err := registry.ParseReference(image.Ref)
 	if err != nil {
 		return err
 	}
 
-	job := f.preheats.add(id, image, credential)
-	dir := cfg.PreheatRuntimeDir(string(id))
-	if err := f.recordPreheat(dir, &preheatRecord{Image: ref.Name, CreatedAt: time.Now()}); err != nil {
-		f.preheats.remove(job)
-		return err
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.stopped {
+		return fmt.Errorf("preheater is stopping: %w", errdefs.ErrUnavailable)
 	}
 
-	select {
-	case f.preheats.queued <- job:
+	active := 0
+	for existingID, existing := range p.jobs {
+		if existing.expired() {
+			delete(p.jobs, existingID)
+			continue
+		}
+
+		if !existing.preheat.State.finished() {
+			active++
+		}
+	}
+
+	if existing := p.jobs[id]; existing != nil && !existing.preheat.State.finished() {
 		return nil
-	case <-ctx.Done():
-		f.preheats.remove(job)
-		if err := os.RemoveAll(dir); err != nil {
-			log.G(ctx).WithError(err).WithField("path", dir).Warn("remove the directory of a preheat that was not queued")
-		}
-
-		return ctx.Err()
 	}
+
+	if active >= p.maxConcurrent {
+		return fmt.Errorf("at most %d images may preheat at once: %w", p.maxConcurrent, errdefs.ErrResourceExhausted)
+	}
+
+	now := time.Now()
+	job := &preheatJob{
+		id:         id,
+		image:      image,
+		ref:        ref,
+		credential: credential,
+		preheat: Preheat{
+			State:     PreheatStatePending,
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+	}
+	p.jobs[id] = job
+	p.wg.Go(func() { p.runJob(p.ctx, job) })
+	return nil
 }
 
-// recordPreheat empties the directory of a preheat and writes its record.
-func (f *fileSystem) recordPreheat(dir string, record *preheatRecord) error {
-	if err := os.RemoveAll(dir); err != nil {
-		return fmt.Errorf("remove %s: %w", dir, err)
-	}
-
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create %s: %w", dir, err)
-	}
-
-	return f.writePreheatFile(filepath.Join(dir, preheatRecordFile), record)
-}
-
-// statPreheat returns the preheat of an image from its directory.
-//
-//	preheat.json    image, created_at             written by the snapshotter
-//	state.json      progress, then the result     written by nydus preheat
-//	job             pending or running            in memory
-func (f *fileSystem) statPreheat(cfg *config.Config, id daemonID) (*Preheat, error) {
-	dir := cfg.PreheatRuntimeDir(string(id))
-	notFound := fmt.Errorf("preheat %s: %w", id.ChainID(), errdefs.ErrNotFound)
-	var record preheatRecord
-	if err := f.readPreheatFile(filepath.Join(dir, preheatRecordFile), &record); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, notFound
-		}
-
+// stat returns the state of the preheat of an image. A running preheat reads
+// its live blob progress from state.json; pending and finished preheats are
+// answered from memory.
+func (p *preheater) stat(chainID string) (*Preheat, error) {
+	id, err := daemonIDFromChainID(chainID)
+	if err != nil {
 		return nil, err
 	}
 
-	// A process that has not written yet has no progress to show.
+	preheat := p.load(id)
+	if preheat == nil {
+		return nil, fmt.Errorf("preheat %s: %w", id.ChainID(), errdefs.ErrNotFound)
+	}
+
+	if preheat.State != PreheatStateRunning {
+		return preheat, nil
+	}
+
+	path := filepath.Join(p.fs.cfg.Load().PreheatRuntimeDir(string(id)), preheatStateFile)
 	var progress preheatProgress
-	if err := f.readPreheatFile(filepath.Join(dir, preheatStateFile), &progress); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := p.readProgress(path, &progress); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// The process either has not written yet or just finished and had
+			// its directory removed; re-read memory to catch the transition.
+			if latest := p.load(id); latest != nil {
+				return latest, nil
+			}
+
+			return preheat, nil
+		}
+
 		return nil, err
 	}
 
-	preheat := &Preheat{
-		State:     PreheatStatePending,
-		Blobs:     progress.Blobs,
-		CreatedAt: record.CreatedAt,
-		UpdatedAt: record.CreatedAt,
-	}
+	preheat.Blobs = progress.Blobs
 	if !progress.UpdatedAt.IsZero() {
 		preheat.UpdatedAt = progress.UpdatedAt
-	}
-
-	// A result shows once the job is gone: by then the process has exited,
-	// its config is removed and the next preheat of the image starts anew.
-	job := f.preheats.load(id)
-	switch {
-	case job != nil:
-		if job.running.Load() {
-			preheat.State = PreheatStateRunning
-		}
-	case !progress.finished() || progress.expired():
-		// The preheat was pending when the snapshotter stopped, or has
-		// expired.
-		return nil, notFound
-	default:
-		preheat.State = progress.State
-		preheat.Description = progress.Description
 	}
 
 	return preheat, nil
 }
 
-// expirePreheats removes the directories of the preheats that finished
-// longer than preheatRetention ago, each under its lock, so a preheat of the
-// same image queued meanwhile keeps its new directory.
-func (f *fileSystem) expirePreheats(ctx context.Context, cfg *config.Config) {
-	entries, err := os.ReadDir(cfg.PreheatRuntimesDir())
-	if err != nil {
-		log.G(ctx).WithError(err).Warn("read preheat directories")
-		return
+// load returns a copy of the in-memory state of a preheat, or nil when absent
+// or expired.
+func (p *preheater) load(id daemonID) *Preheat {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	job := p.jobs[id]
+	if job == nil {
+		return nil
 	}
 
-	for _, entry := range entries {
-		id, ok := daemonIDFromHex(entry.Name())
-		if !ok {
-			continue
-		}
-
-		if err := f.preheats.locker.Lock(ctx, string(id)); err != nil {
-			continue
-		}
-
-		if f.preheats.load(id) == nil {
-			dir := cfg.PreheatRuntimeDir(string(id))
-			var progress preheatProgress
-			if err := f.readPreheatFile(filepath.Join(dir, preheatStateFile), &progress); err == nil && progress.expired() {
-				if err := os.RemoveAll(dir); err != nil {
-					log.G(ctx).WithError(err).WithField("path", dir).Warn("remove expired preheat")
-				}
-			}
-		}
-
-		f.preheats.locker.Unlock(string(id))
+	if job.expired() {
+		delete(p.jobs, id)
+		return nil
 	}
+
+	copied := job.preheat
+	copied.Blobs = slices.Clone(job.preheat.Blobs)
+	return &copied
 }
 
-// recoverPreheats sorts out what a previous run of the snapshotter left in
-// the preheat directories and records the jobs of the units still running.
-// It runs before the snapshotter serves, so no request sees half of it.
-//
-//	unit runs                      ─▶ job, watched until the unit exits
-//	no unit, state.json finished   ─▶ kept until it expires
-//	no unit, state.json running    ─▶ failed, the process left no result
-//	no unit, no state.json         ─▶ removed, it was pending
-func (f *fileSystem) recoverPreheats(ctx context.Context) {
-	cfg := f.cfg.Load()
+// cleanup stops any preheat units a previous run left behind and removes their
+// runtime directories, including any credentials left on tmpfs.
+func (p *preheater) cleanup(ctx context.Context) {
+	cfg := p.fs.cfg.Load()
 	entries, err := os.ReadDir(cfg.PreheatRuntimesDir())
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.G(ctx).WithError(err).Warn("read preheat directories")
@@ -425,94 +358,69 @@ func (f *fileSystem) recoverPreheats(ctx context.Context) {
 		return
 	}
 
-	units, err := f.systemd.ListUnits(ctx, cfg.Cgroup.Slice, preheatUnitPattern)
+	units, err := p.fs.systemd.ListUnits(ctx, cfg.Cgroup.Slice, preheatUnitPattern)
 	if err != nil {
-		// Nothing is removed while the units are unknown.
-		log.G(ctx).WithError(err).Warn("list preheat units, leaving the preheats of the previous run alone")
-		return
+		log.G(ctx).WithError(err).Warn("list stale preheat units")
+	}
+
+	for name, state := range units {
+		if state.Stopped() {
+			continue
+		}
+
+		if err := p.fs.systemd.StopUnit(ctx, name); err != nil {
+			log.G(ctx).WithError(err).WithField("unit", name).Warn("stop stale preheat unit")
+		}
 	}
 
 	for _, entry := range entries {
-		id, ok := daemonIDFromHex(entry.Name())
-		if !ok {
+		if _, ok := daemonIDFromHex(entry.Name()); !ok {
 			continue
 		}
 
-		if state, loaded := units[id.PreheatUnit()]; loaded && !state.Stopped() {
-			job := f.preheats.add(id, nil, nil)
-			job.running.Store(true)
-			continue
+		path := filepath.Join(cfg.PreheatRuntimesDir(), entry.Name())
+		if err := os.RemoveAll(path); err != nil {
+			log.G(ctx).WithError(err).WithField("path", path).Warn("remove stale preheat directory")
 		}
+	}
+}
 
-		dir := cfg.PreheatRuntimeDir(string(id))
-		var progress preheatProgress
-		if err := f.readPreheatFile(filepath.Join(dir, preheatStateFile), &progress); err != nil {
-			if err := os.RemoveAll(dir); err != nil {
-				log.G(ctx).WithError(err).WithField("path", dir).Warn("remove a preheat that never ran")
+// run stops accepting new preheats and waits for active ones to exit once ctx
+// is done.
+func (p *preheater) run(ctx context.Context) {
+	<-ctx.Done()
+
+	p.mu.Lock()
+	p.stopped = true
+	p.mu.Unlock()
+
+	p.cancel()
+	p.wg.Wait()
+}
+
+// runJob takes a preheat from pending to its result: it starts the unit, polls
+// until it exits and records the outcome.
+func (p *preheater) runJob(ctx context.Context, job *preheatJob) {
+	cfg := p.fs.cfg.Load()
+	dir := cfg.PreheatRuntimeDir(string(job.id))
+	if err := p.startUnit(ctx, cfg, job, dir); err != nil {
+		if ctx.Err() != nil {
+			if removeErr := os.RemoveAll(dir); removeErr != nil {
+				log.G(ctx).WithError(removeErr).WithField("path", dir).Error("remove preheat directory")
 			}
 
-			continue
-		}
-
-		// A result needs no more than its config removed, which the previous
-		// run may not have lived to do.
-		if progress.finished() {
-			f.removePreheatConfig(ctx, dir)
-			continue
-		}
-
-		f.finishPreheat(ctx, cfg, id, nil)
-	}
-
-	f.expirePreheats(ctx, cfg)
-}
-
-// runPreheats owns the goroutines of the preheats until ctx is done: the
-// recovered ones, then every queued one. The units keep running when the
-// snapshotter stops.
-func (f *fileSystem) runPreheats(ctx context.Context) {
-	var wg sync.WaitGroup
-	defer wg.Wait()
-
-	f.preheats.mu.Lock()
-	recovered := slices.Collect(maps.Values(f.preheats.jobs))
-	f.preheats.mu.Unlock()
-	for _, job := range recovered {
-		wg.Go(func() { f.runPreheat(ctx, job) })
-	}
-
-	for {
-		select {
-		case job := <-f.preheats.queued:
-			wg.Go(func() { f.runPreheat(ctx, job) })
-		case <-ctx.Done():
 			return
 		}
-	}
-}
 
-// runPreheat takes a preheat from pending to its result: it waits for a
-// slot, starts the unit and waits for it to exit. A preheat still running
-// when the snapshotter stops keeps running; the next run recovers it.
-func (f *fileSystem) runPreheat(ctx context.Context, job *preheatJob) {
-	defer f.preheats.remove(job)
-	if err := f.preheats.slots.Acquire(ctx, 1); err != nil {
+		p.finish(ctx, job, dir, err)
 		return
 	}
-	defer f.preheats.slots.Release(1)
 
-	cfg := f.cfg.Load()
+	p.mu.Lock()
+	job.preheat.State = PreheatStateRunning
+	p.mu.Unlock()
+
 	unit := job.id.PreheatUnit()
-	if job.image != nil {
-		if err := f.startPreheat(ctx, cfg, job); err != nil {
-			if ctx.Err() == nil {
-				f.finishPreheat(ctx, cfg, job.id, err)
-			}
-
-			return
-		}
-	}
-
 	metrics.RunningPreheats.Inc()
 	defer metrics.RunningPreheats.Dec()
 	log.G(ctx).WithField("unit", unit).Info("preheat is running")
@@ -520,21 +428,30 @@ func (f *fileSystem) runPreheat(ctx context.Context, job *preheatJob) {
 	// The poll fails only once the snapshotter stops. A failed check counts
 	// as still running: the connection to systemd is made again.
 	if err := wait.PollUntilContextCancel(ctx, preheatPollInterval, false, func(ctx context.Context) (bool, error) {
-		state, err := f.systemd.ActiveState(ctx, unit)
+		state, err := p.fs.systemd.ActiveState(ctx, unit)
 		return err == nil && state.Stopped(), nil
 	}); err != nil {
 		return
 	}
 
-	f.finishPreheat(ctx, cfg, job.id, nil)
+	p.finish(ctx, job, dir, nil)
 }
 
-// startPreheat seeds the cache, renders the config with the credential and
-// starts the unit of the preheat.
-func (f *fileSystem) startPreheat(ctx context.Context, cfg *config.Config, job *preheatJob) error {
-	ref, err := registry.ParseReference(job.image.Ref)
-	if err != nil {
-		return err
+// startUnit prepares the runtime dir, seeds the cache, renders the config with
+// the credential and starts the preheat unit.
+func (p *preheater) startUnit(ctx context.Context, cfg *config.Config, job *preheatJob, dir string) error {
+	defer func() {
+		job.image = nil
+		job.ref = nil
+		job.credential = nil
+	}()
+
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("remove %s: %w", dir, err)
+	}
+
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create %s: %w", dir, err)
 	}
 
 	layer := &bootstrapLayer{fsDir: job.image.BootstrapDir}
@@ -548,50 +465,55 @@ func (f *fileSystem) startPreheat(ctx context.Context, cfg *config.Config, job *
 		return err
 	}
 
-	if err := layer.seedCache(cfg.CacheDir(), blobs); err != nil {
+	if err := p.seedCache(cfg, layer, blobs); err != nil {
 		return err
 	}
 
-	endpoint, err := f.hosts.Resolve(ref.Registry)
+	endpoint, err := p.fs.hosts.Resolve(job.ref.Registry)
 	if err != nil {
 		return err
 	}
 
-	// The credential lives in the rendered config from here on.
-	opts := job.credential.renderOptions()
-	opts.prefetchScope = cfg.Nydusd.Config.Prefetch.Scope
-	job.credential = nil
-	dir := cfg.PreheatRuntimeDir(string(job.id))
-	if err := f.writeNydusConfig(cfg, ref, endpoint, dir, filepath.Join(dir, preheatConfigFile), opts); err != nil {
+	// The credential lives in the saved config from here on.
+	nydusConfig := config.NewNydusConfig(cfg)
+	job.credential.apply(nydusConfig)
+	if err := p.fs.writeNydusConfig(nydusConfig, job.ref, endpoint, dir, filepath.Join(dir, "config.yaml")); err != nil {
 		return err
 	}
 
-	unit, err := f.preheatUnit(cfg, job.id, ref, bootstrap)
+	unit, err := p.preheatUnit(cfg, job.id, job.ref, bootstrap, dir)
 	if err != nil {
 		return err
 	}
 
-	// The unit is Type=exec: its start job ends once the binary runs. One
-	// that already runs is the preheat of a previous run of the snapshotter
-	// that was not recovered when it started, and is watched as it is.
-	if err := f.systemd.StartTransientUnit(ctx, unit); err != nil && !errdefs.IsAlreadyExists(err) {
+	// The unit is Type=exec: its start job ends once the binary runs.
+	if err := p.fs.systemd.StartTransientUnit(ctx, unit); err != nil {
 		return fmt.Errorf("%w, see journalctl -u %s", err, unit.Name)
 	}
-	job.running.Store(true)
 
 	return nil
+}
+
+// seedCache links the layer's blob metas into the cache under gcLock so cache
+// GC does not race with seeding.
+func (p *preheater) seedCache(cfg *config.Config, layer *bootstrapLayer, blobs []string) error {
+	if p.fs.gcLock != nil {
+		p.fs.gcLock.Lock()
+		defer p.fs.gcLock.Unlock()
+	}
+
+	return layer.seedCache(cfg.CacheDir(), blobs)
 }
 
 // preheatUnit returns the transient unit running a preheat. It runs in the
 // daemons' slice with the limits of one daemon, and logs to the journal as a
 // daemon does.
-func (f *fileSystem) preheatUnit(cfg *config.Config, id daemonID, ref *registry.Reference, bootstrap string) (*systemd.Unit, error) {
+func (p *preheater) preheatUnit(cfg *config.Config, id daemonID, ref *registry.Reference, bootstrap, dir string) (*systemd.Unit, error) {
 	binary, err := filepath.EvalSymlinks(cfg.Nydusd.Binary)
 	if err != nil {
 		return nil, fmt.Errorf("resolve nydus binary: %w", err)
 	}
 
-	dir := cfg.PreheatRuntimeDir(string(id))
 	return &systemd.Unit{
 		Name:        id.PreheatUnit(),
 		Description: "nydus preheat of " + ref.Name,
@@ -599,7 +521,7 @@ func (f *fileSystem) preheatUnit(cfg *config.Config, id daemonID, ref *registry.
 		ExecStart: []string{
 			binary, "preheat",
 			"--bootstrap", bootstrap,
-			"--config", filepath.Join(dir, preheatConfigFile),
+			"--config", filepath.Join(dir, "config.yaml"),
 			"--state-file", filepath.Join(dir, preheatStateFile),
 			"--log-level", cfg.Nydusd.Log.Level,
 			"--log-journald",
@@ -608,36 +530,48 @@ func (f *fileSystem) preheatUnit(cfg *config.Config, id daemonID, ref *registry.
 		LimitNOFILE:      limitNOFILE,
 		SyslogIdentifier: "nydusd-preheat",
 		LogExtraFields:   []string{"NYDUS_CHAIN_ID=" + id.ChainID()},
-		Resources:        f.daemonResources(cfg),
+		Resources: systemd.Resources{
+			MemoryHigh: uint64(cfg.Cgroup.Daemon.MemoryHigh),
+			CPUs:       cfg.Cgroup.Daemon.CPUs,
+		},
 	}, nil
 }
 
-// finishPreheat closes a preheat whose process is gone: it removes the
-// config and records a failure when the process left no result.
-func (f *fileSystem) finishPreheat(ctx context.Context, cfg *config.Config, id daemonID, startErr error) {
-	logger := log.G(ctx).WithField("unit", id.PreheatUnit())
-	dir := cfg.PreheatRuntimeDir(string(id))
-	f.removePreheatConfig(ctx, dir)
-	path := filepath.Join(dir, preheatStateFile)
+// finish captures the final progress, removes the runtime dir (including its
+// credential), records blob metadata and exposes the terminal state in memory.
+func (p *preheater) finish(ctx context.Context, job *preheatJob, dir string, startErr error) {
+	unit := job.id.PreheatUnit()
+	logger := log.G(ctx).WithField("unit", unit)
+
 	var progress preheatProgress
-	if err := f.readPreheatFile(path, &progress); err != nil && !errors.Is(err, os.ErrNotExist) {
-		logger.WithError(err).Warn("read the state of a finished preheat")
+	if startErr == nil {
+		if err := p.readProgress(filepath.Join(dir, preheatStateFile), &progress); err != nil && !errors.Is(err, os.ErrNotExist) {
+			logger.WithError(err).Warn("read the state of a finished preheat")
+		}
 	}
 
-	if !progress.finished() {
+	if err := os.RemoveAll(dir); err != nil {
+		logger.WithError(err).WithField("path", dir).Error("remove the directory of a finished preheat, which holds its credential")
+	}
+
+	if !progress.State.finished() {
 		progress.State = PreheatStateFailed
 		progress.UpdatedAt = time.Now()
-		progress.Description = "preheat process exited without a result, see journalctl -u " + id.PreheatUnit()
+		progress.Description = "preheat process exited without a result, see journalctl -u " + unit
 		if startErr != nil {
 			progress.Description = "start preheat: " + startErr.Error()
 		}
-
-		if err := f.writePreheatFile(path, &progress); err != nil {
-			logger.WithError(err).Error("record the failure of a preheat")
-		}
 	}
 
-	f.recordPreheatBlobs(ctx, &progress)
+	p.recordBlobs(ctx, &progress)
+
+	p.mu.Lock()
+	job.preheat.State = progress.State
+	job.preheat.Blobs = progress.Blobs
+	job.preheat.Description = progress.Description
+	job.preheat.UpdatedAt = progress.UpdatedAt
+	p.mu.Unlock()
+
 	if progress.State == PreheatStateSucceeded {
 		metrics.PreheatsTotal.WithLabelValues(metrics.ResultSuccess).Inc()
 		logger.Info("preheat succeeded")
@@ -648,10 +582,9 @@ func (f *fileSystem) finishPreheat(ctx context.Context, cfg *config.Config, id d
 	logger.WithField("description", progress.Description).Warn("preheat failed")
 }
 
-// recordPreheatBlobs records what a finished preheat tells of its blobs:
-// their size, and when each was downloaded completely or left unfinished by
-// the failure.
-func (f *fileSystem) recordPreheatBlobs(ctx context.Context, progress *preheatProgress) {
+// recordBlobs records what a finished preheat tells of its blobs: their size,
+// and when each was downloaded completely or left unfinished by the failure.
+func (p *preheater) recordBlobs(ctx context.Context, progress *preheatProgress) {
 	preheated := make(map[string]PreheatBlob, len(progress.Blobs))
 	ids := make([]string, 0, len(progress.Blobs))
 	for _, blob := range progress.Blobs {
@@ -666,7 +599,7 @@ func (f *fileSystem) recordPreheatBlobs(ctx context.Context, progress *preheatPr
 	}
 
 	finishedAt := progress.UpdatedAt.UTC()
-	if err := f.updateBlobs(ids, func(blob *store.Blob) {
+	if err := p.fs.store.UpdateBlobs(ids, func(blob *store.Blob) {
 		blob.ContentLength = preheated[blob.ID].ContentLength
 		if preheated[blob.ID].IsFinished {
 			blob.PreheatedAt = finishedAt
@@ -683,36 +616,16 @@ func (f *fileSystem) recordPreheatBlobs(ctx context.Context, progress *preheatPr
 	}
 }
 
-// removePreheatConfig removes the rendered config of a preheat, which holds
-// its credential.
-func (f *fileSystem) removePreheatConfig(ctx context.Context, dir string) {
-	path := filepath.Join(dir, preheatConfigFile)
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.G(ctx).WithError(err).WithField("path", path).Error("remove the config of a finished preheat, which holds its credential")
-	}
-}
-
-// readPreheatFile decodes a JSON file of a preheat's directory.
-func (f *fileSystem) readPreheatFile(path string, value any) error {
+// readProgress decodes state.json written by nydus preheat.
+func (p *preheater) readProgress(path string, progress *preheatProgress) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
 
-	if err := json.Unmarshal(data, value); err != nil {
+	if err := json.Unmarshal(data, progress); err != nil {
 		return fmt.Errorf("decode %s: %w", path, err)
 	}
 
 	return nil
-}
-
-// writePreheatFile writes a JSON file of a preheat's directory, replacing
-// it atomically.
-func (f *fileSystem) writePreheatFile(path string, value any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return fmt.Errorf("encode %s: %w", path, err)
-	}
-
-	return continuity.AtomicWriteFile(path, data, 0o600)
 }

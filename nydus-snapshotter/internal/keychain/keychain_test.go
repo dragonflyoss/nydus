@@ -222,7 +222,7 @@ func TestKeychain_Synced(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			k := &keychain{cfg: config.KeychainKubeSecret{Enable: tc.enable}, dockerConfigProvider: newDockerConfigProvider("")}
+			k := &keychain{cfg: config.KeychainKubeSecretConfig{Enable: tc.enable}, dockerConfigProvider: newDockerConfigProvider("")}
 			if tc.secrets != nil {
 				k.kubeSecretProvider.Store(tc.secrets)
 			}
@@ -311,7 +311,7 @@ func TestKeychain_Run(t *testing.T) {
 			client := fake.NewClientset(mockSecret("a", "y", "1", "registry.example.com", "a"))
 			ctx, cancel := context.WithCancel(t.Context())
 			k := &keychain{
-				cfg:                  config.KeychainKubeSecret{Enable: true},
+				cfg:                  config.KeychainKubeSecretConfig{Enable: true},
 				kubeClient:           func(context.Context) (kubernetes.Interface, error) { return client, nil },
 				dockerConfigProvider: newDockerConfigProvider(filepath.Join(t.TempDir(), "config.json")),
 			}

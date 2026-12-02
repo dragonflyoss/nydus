@@ -22,7 +22,7 @@ containerd:
   addr: /run/containerd/containerd.sock
 
 registry:
-  # containerd certs.d directory of <host>/hosts.toml and docker-style certificates.
+  # containerd certs.d directory of <host>/hosts.toml.
   config_path: /etc/nydus-snapshotter/certs.d
 
 keychain:
@@ -59,7 +59,8 @@ gc:
 # A preheat downloads every blob of an image containerd has pulled, started
 # over the gRPC socket by PreheatImage.
 preheat:
-  # Images preheated at once, the rest wait. Each one downloads
+  # Maximum images preheated at once; further requests fail with
+  # ResourceExhausted. Each one downloads
   # nydusd.config.prefetch.concurrent_blob_count blobs at once.
   max_concurrent_images: 1
 

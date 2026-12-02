@@ -48,7 +48,7 @@ func (f *fileSystem) Run(ctx context.Context) {
 		wg.Go(func() { f.keychain.Run(ctx, pusher.enqueue) })
 	}
 
-	wg.Go(func() { f.runPreheats(ctx) })
+	wg.Go(func() { f.preheater.run(ctx) })
 	pusher.run(ctx)
 }
 

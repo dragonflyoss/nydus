@@ -650,15 +650,15 @@ func TestSystemd_StartSlice(t *testing.T) {
 			name: "start a slice and change its limits",
 			expect: func(t *testing.T, s Systemd, slice string) {
 				assert := assert.New(t)
-				assert.NoError(s.StartSlice(t.Context(), slice, "nydus-snapshotter unit test", Resources{MemoryHigh: 1 << 30}))
+				assert.NoError(s.StartSlice(t.Context(), slice, Resources{MemoryHigh: 1 << 30}))
 				_, err := s.MemoryCurrent(t.Context(), slice)
 				assert.NoError(err)
-				assert.NoError(s.StartSlice(t.Context(), slice, "nydus-snapshotter unit test", Resources{MemoryHigh: 2 << 30, CPUQuotaPerSecUSec: 500_000}))
+				assert.NoError(s.StartSlice(t.Context(), slice, Resources{MemoryHigh: 2 << 30, CPUs: 0.5}))
 				var high uint64
 				assert.NoError(s.(*systemd).unitProperty(t.Context(), slice, sliceInterface, "MemoryHigh", &high))
 				assert.Equal(uint64(2<<30), high)
 
-				assert.NoError(s.StartSlice(t.Context(), slice, "nydus-snapshotter unit test", Resources{}))
+				assert.NoError(s.StartSlice(t.Context(), slice, Resources{}))
 				assert.NoError(s.(*systemd).unitProperty(t.Context(), slice, sliceInterface, "MemoryHigh", &high))
 				assert.Equal(uint64(math.MaxUint64), high)
 			},
@@ -667,7 +667,7 @@ func TestSystemd_StartSlice(t *testing.T) {
 			name: "invalid slice name",
 			expect: func(t *testing.T, s Systemd, slice string) {
 				assert := assert.New(t)
-				assert.ErrorContains(s.StartSlice(t.Context(), "nydus test.slice", "nydus-snapshotter unit test", Resources{}), "start slice nydus test.slice")
+				assert.ErrorContains(s.StartSlice(t.Context(), "nydus test.slice", Resources{}), "start slice nydus test.slice")
 			},
 		},
 	}
