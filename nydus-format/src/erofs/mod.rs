@@ -38,6 +38,9 @@ pub const EROFS_SB_EXTSLOT_SIZE: usize = 16;
 /// On-disk blob id field size: blob ids are SHA-256 digests.
 pub const EROFS_BLOB_ID_SIZE: usize = SHA256_DIGEST_SIZE;
 
+/// On-disk filesystem UUID field size in [`ErofsSuperblock`].
+pub const EROFS_UUID_SIZE: usize = 16;
+
 /// The only block size this crate reads and writes.
 pub const EROFS_BLOCK_SIZE: u32 = 4096;
 

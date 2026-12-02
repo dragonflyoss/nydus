@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 
 use nydus_core::build::blob_chunk::{BlobLayout, BlobWriter};
 pub use nydus_core::build::blob_chunk::{DEFAULT_CHUNK_GROUP_MIN_SIZE, MAX_CHUNK_GROUP_MIN_SIZE};
-use nydus_core::build::bootstrap::render_bootstrap;
+use nydus_core::build::bootstrap::BootstrapBuilder;
 use nydus_core::build::inode::{build_tree, choose_epoch, set_root_prefetch_blobs_xattr};
 use nydus_core::build::{bootstrap, inode, HashingWriter};
 use nydus_error::{Context, Error, Result};
@@ -395,16 +395,12 @@ fn finish_z_image<W: Write>(
         &data_tag,
         Z_LAYER_BASE_BLKADDR,
     )?];
-    let uuid_bytes = [0u8; 16];
     bootstrap::fit_z_devices_past_bootstrap(&mut inodes, epoch, &mut device_slots)?;
-    let mut bootstrap = bootstrap::render_z_device_bootstrap(
-        &mut inodes,
-        epoch,
-        &uuid_bytes,
-        z_cfgs,
-        &device_slots,
-        packed_index,
-    )?;
+    let mut bootstrap = BootstrapBuilder::new(&mut inodes)
+        .epoch(epoch)
+        .device_slots(&device_slots)
+        .z_erofs(z_cfgs, packed_index)
+        .build()?;
     drop(inodes);
 
     let footer =
@@ -526,7 +522,6 @@ fn finish_image<W: Write>(
     inode::resolve_chunk_addrs(&mut inodes, &blob_writer)?;
     let epoch = choose_epoch(&inodes);
 
-    let uuid_bytes = [0u8; 16];
     let blob_blocks = blob_writer.total_block_count();
     let blob_id = match options.blob_id {
         Some(id) => id,
@@ -536,7 +531,10 @@ fn finish_image<W: Write>(
     };
     let device_slots = [ErofsDeviceSlot::with_blob_id(blob_blocks, &blob_id)?];
     set_root_prefetch_blobs_xattr(&mut inodes[0], &[1])?;
-    let bootstrap_bytes = render_bootstrap(&mut inodes, epoch, &device_slots, &uuid_bytes)?;
+    let bootstrap_bytes = BootstrapBuilder::new(&mut inodes)
+        .epoch(epoch)
+        .device_slots(&device_slots)
+        .build()?;
     // Nothing after rendering reads the inode tree (the standalone bootstrap
     // is patched from the rendered bytes), so free its tens of MiB before
     // final assembly.

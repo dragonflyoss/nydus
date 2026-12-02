@@ -6,7 +6,7 @@ use super::lifecycle::SessionRuntimeHandle;
 use super::transfer::FuseInitState;
 
 pub(in crate::fuse) fn empty_filesystem() -> crate::fuse::ErofsFs {
-    use nydus_core::build::bootstrap::render_bootstrap;
+    use nydus_core::build::bootstrap::BootstrapBuilder;
     use nydus_core::build::inode::{build_tree, resolve_chunk_addrs};
     use nydus_format::erofs::EROFS_BLOCK_SIZE;
 
@@ -22,7 +22,7 @@ pub(in crate::fuse) fn empty_filesystem() -> crate::fuse::ErofsFs {
     let bootstrap = dir.path().join("bootstrap");
     std::fs::write(
         &bootstrap,
-        render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap(),
+        BootstrapBuilder::new(&mut inodes).build().unwrap(),
     )
     .unwrap();
     let reader = nydus_core::ErofsReader::open_metadata_only(&bootstrap).unwrap();

@@ -16,7 +16,7 @@ use crate::build::blob_chunk::{
     is_zero, validate_chunk_group_min_size, validate_chunk_size, BlobLayout, BlobWriter,
     DEFAULT_CHUNK_GROUP_MIN_SIZE,
 };
-use crate::build::bootstrap::render_bootstrap_remapped;
+use crate::build::bootstrap::BootstrapBuilder;
 use crate::build::inode::{
     flatten_tree, ChildRef, InodeData, InodeInfo, NamedChildren, NodeAttrs, TreeNode,
 };
@@ -252,7 +252,6 @@ pub struct IncrementalWriter {
     digester: Option<BlobMetadataDigester>,
     prune: bool,
     epoch: u64,
-    uuid: [u8; 16],
 }
 
 /// A resolved regular file in an [`IncrementalWriter`].
@@ -366,7 +365,6 @@ impl IncrementalWriter {
             digester: options.digester,
             prune: options.prune,
             epoch: 0,
-            uuid: [0; 16],
         })
     }
 
@@ -404,7 +402,6 @@ impl IncrementalWriter {
     ) -> Result<Self> {
         let sb = reader.superblock();
         let epoch = sb.epoch();
-        let uuid = sb.uuid;
         let parent_blob_infos = reader
             .blob_infos()
             .context("failed to read parent blob table")?;
@@ -452,7 +449,6 @@ impl IncrementalWriter {
             digester: options.digester,
             prune: options.prune,
             epoch,
-            uuid,
         })
     }
 
@@ -1027,13 +1023,11 @@ impl IncrementalWriter {
         };
 
         self.sort_directory_children();
-        render_bootstrap_remapped(
-            &mut self.inodes,
-            self.epoch,
-            &self.device_slots,
-            &self.uuid,
-            device_ids.as_deref(),
-        )
+        BootstrapBuilder::new(&mut self.inodes)
+            .epoch(self.epoch)
+            .device_slots(&self.device_slots)
+            .device_ids(device_ids.as_deref())
+            .build()
     }
 
     /// Analyze final chunk metadata; new blob data is already known to be live.
@@ -2130,14 +2124,12 @@ mod prune_tests {
             unreachable!()
         };
         assert_eq!(chunk_index_entries[0].device_id, 2);
-        let bootstrap = render_bootstrap_remapped(
-            &mut writer.inodes,
-            writer.epoch,
-            &writer.device_slots,
-            &writer.uuid,
-            Some(&ids),
-        )
-        .unwrap();
+        let bootstrap = BootstrapBuilder::new(&mut writer.inodes)
+            .epoch(writer.epoch)
+            .device_slots(&writer.device_slots)
+            .device_ids(Some(&ids))
+            .build()
+            .unwrap();
         let path = temp.path().join("pruned.boot");
         fs::write(&path, bootstrap).unwrap();
         let reader = ErofsReader::open_metadata_only(&path).unwrap();

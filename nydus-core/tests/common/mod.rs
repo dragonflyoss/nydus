@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use nydus_config::Config;
 use nydus_core::build::blob_chunk::{BlobLayout, BlobWriter};
-use nydus_core::build::bootstrap::render_flattened_bootstrap;
+use nydus_core::build::bootstrap::BootstrapBuilder;
 use nydus_core::build::inode::{build_tree, resolve_chunk_addrs};
 use nydus_core::extent::MmapCache;
 use nydus_core::NydusCore;
@@ -73,8 +73,11 @@ impl Image {
             .with_blob_metadata_file()
             .save_in(&blob_dir);
         let slots = [ErofsDeviceSlot::with_blob_id(blocks, &blob_id).unwrap()];
-        let bootstrap_bytes =
-            render_flattened_bootstrap(&mut inodes, 0, &slots, &[0u8; 16]).unwrap();
+        let bootstrap_bytes = BootstrapBuilder::new(&mut inodes)
+            .device_slots(&slots)
+            .flattened()
+            .build()
+            .unwrap();
         let bootstrap = dir.path().join("bootstrap");
         fs::write(&bootstrap, bootstrap_bytes).unwrap();
 

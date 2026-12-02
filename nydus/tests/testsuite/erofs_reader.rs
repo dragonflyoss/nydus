@@ -12,7 +12,7 @@ use tempfile::{tempdir, NamedTempFile, TempDir};
 use nydus::build::{build_image, BuildImageOptions, NativeLayout};
 use nydus_backend::{Backend, Local};
 use nydus_core::build::blob_chunk::{BlobLayout, BlobWriter};
-use nydus_core::build::bootstrap::render_bootstrap;
+use nydus_core::build::bootstrap::BootstrapBuilder;
 use nydus_core::build::inode::{build_tree, resolve_chunk_addrs, ChildRef, InodeData, InodeInfo};
 use nydus_core::{CacheOptions, ErofsReader};
 use nydus_format::blob::{BlobFooter, BlobMetadata, BlobMetadataCompressor, BlobMetadataDigester};
@@ -1405,8 +1405,10 @@ fn reads_large_xattrs_and_chunk_indexes_after_large_ibody() {
         },
     ];
 
-    let bootstrap =
-        render_bootstrap(&mut inodes, 1_700_000_000, &[], &[0u8; 16]).expect("render bootstrap");
+    let bootstrap = BootstrapBuilder::new(&mut inodes)
+        .epoch(1_700_000_000)
+        .build()
+        .expect("render bootstrap");
     let mut image = NamedTempFile::new().expect("create temp image");
     image.write_all(&bootstrap).expect("write bootstrap");
 
@@ -1459,13 +1461,11 @@ fn reads_chunk_data_from_footer_based_full_blob() {
     let data_blob_id = sha256_reader(fs::File::open(&data_path).unwrap()).expect("hash data blob");
     let embedded_device_slots =
         [ErofsDeviceSlot::with_blob_id(blob_writer.total_block_count(), &data_blob_id).unwrap()];
-    let embedded_bootstrap = render_bootstrap(
-        &mut inodes,
-        1_700_000_000,
-        &embedded_device_slots,
-        &[0u8; 16],
-    )
-    .expect("render embedded bootstrap");
+    let embedded_bootstrap = BootstrapBuilder::new(&mut inodes)
+        .epoch(1_700_000_000)
+        .device_slots(&embedded_device_slots)
+        .build()
+        .expect("render embedded bootstrap");
     let blob_metadata = blob_writer.blob_metadata().expect("blob meta");
 
     let data = fs::read(&data_path).expect("read data blob");
@@ -1479,13 +1479,11 @@ fn reads_chunk_data_from_footer_based_full_blob() {
             ErofsDeviceSlot::with_blob_id(blob_writer.total_block_count(), &full_blob_digest)
                 .unwrap(),
         ];
-    let bootstrap = render_bootstrap(
-        &mut inodes,
-        1_700_000_000,
-        &standalone_device_slots,
-        &[0u8; 16],
-    )
-    .expect("render standalone bootstrap");
+    let bootstrap = BootstrapBuilder::new(&mut inodes)
+        .epoch(1_700_000_000)
+        .device_slots(&standalone_device_slots)
+        .build()
+        .expect("render standalone bootstrap");
 
     let bootstrap_path = dir.path().join("bootstrap");
     fs::write(&bootstrap_path, &bootstrap).expect("write bootstrap file");

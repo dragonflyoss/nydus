@@ -221,13 +221,11 @@ impl IncrementalWriter {
             writer.compact_existing(&reader, backend, layout)?;
             result.blobs = writer.repack_blob_ids()?;
         } else if result.pruned {
-            let bootstrap = render_bootstrap_remapped(
-                &mut writer.inodes,
-                writer.epoch,
-                &writer.device_slots,
-                &writer.uuid,
-                device_ids.as_deref(),
-            )?;
+            let bootstrap = BootstrapBuilder::new(&mut writer.inodes)
+                .epoch(writer.epoch)
+                .device_slots(&writer.device_slots)
+                .device_ids(device_ids.as_deref())
+                .build()?;
             fs::create_dir_all(&writer.output_dir)?;
             writer.save_bootstrap(&bootstrap)?;
         }
@@ -535,13 +533,10 @@ impl IncrementalWriter {
             self.device_slots
                 .push(ErofsDeviceSlot::with_blob_id(u64::from(blocks), &digest)?);
             drop(sources);
-            let bootstrap = render_bootstrap_remapped(
-                &mut self.inodes,
-                self.epoch,
-                &self.device_slots,
-                &self.uuid,
-                None,
-            )?;
+            let bootstrap = BootstrapBuilder::new(&mut self.inodes)
+                .epoch(self.epoch)
+                .device_slots(&self.device_slots)
+                .build()?;
             self.save_bootstrap(&bootstrap)?;
             Ok(())
         })();

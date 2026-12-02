@@ -1,8 +1,4 @@
-#[cfg(test)]
-use std::io::Write;
-
 use crc32c::crc32c_append;
-
 use nydus_error::{Error, Result};
 use nydus_format::erofs::{
     ErofsDeviceSlot, ErofsSuperblock, ZErofsComprCfgs, EROFS_BLOCK_SIZE, EROFS_DEVICESLOT_SIZE,
@@ -10,8 +6,12 @@ use nydus_format::erofs::{
     EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER, EROFS_FEATURE_INCOMPAT_CHUNKED_FILE,
     EROFS_FEATURE_INCOMPAT_COMPR_CFGS, EROFS_FEATURE_INCOMPAT_DEVICE_TABLE,
     EROFS_FEATURE_INCOMPAT_FRAGMENTS, EROFS_FEATURE_INCOMPAT_ZERO_PADDING, EROFS_SB_BASE_SIZE,
-    EROFS_SUPER_OFFSET,
+    EROFS_SUPER_OFFSET, EROFS_UUID_SIZE,
 };
+use nydus_format::utils::SHA256_DIGEST_SIZE;
+#[cfg(test)]
+use std::io::Write;
+use std::mem;
 
 /// Write the complete EROFS image file.
 ///
@@ -36,7 +36,7 @@ pub(crate) fn write_image(
     total_inodes: u64,
     epoch: u64,
     device_slots: &[ErofsDeviceSlot],
-    uuid: &[u8; 16],
+    uuid: &[u8; EROFS_UUID_SIZE],
 ) -> Result<()> {
     let block_size = EROFS_BLOCK_SIZE as usize;
     let meta_blkaddr = device_table_meta_blkaddr(device_slots.len())?;
@@ -85,7 +85,7 @@ pub(crate) fn fill_image_head(
     total_inodes: u64,
     epoch: u64,
     device_slots: &[ErofsDeviceSlot],
-    uuid: &[u8; 16],
+    uuid: &[u8; EROFS_UUID_SIZE],
     z_cfgs: ZErofsComprCfgs,
     packed_nid: Option<u64>,
 ) -> Result<()> {
@@ -198,6 +198,44 @@ pub(crate) fn head_layout(device_count: usize, z_erofs: bool) -> Result<(usize, 
     let blocks = u32::try_from(blocks)
         .map_err(|_| Error::Overflow("metadata block address exceeds u32".to_string()))?;
     Ok((devslot_offset, blocks))
+}
+
+/// Derives a deterministic RFC 9562 version 8 UUID from the SHA-256 digest of
+/// an image rendered with a zero UUID.
+///
+/// OverlayFS matches the file handle stored on a copied-up file
+/// (`trusted.overlay.origin`) to a lower filesystem by superblock UUID, and an
+/// EROFS file handle is a nid. Without a per-image UUID, reusing an upper
+/// directory over another image resolves copied-up handles to unrelated inodes
+/// in the new image.
+pub(crate) fn derive_image_uuid(digest: [u8; SHA256_DIGEST_SIZE]) -> [u8; EROFS_UUID_SIZE] {
+    let mut uuid = [0u8; EROFS_UUID_SIZE];
+    uuid.copy_from_slice(&digest[..EROFS_UUID_SIZE]);
+
+    // Stamp RFC 9562 version 8 and variant 1 bits so the UUID is valid and
+    // can never collapse to the nil UUID.
+    uuid[6] = (uuid[6] & 0x0f) | 0x80;
+    uuid[8] = (uuid[8] & 0x3f) | 0x80;
+
+    uuid
+}
+
+/// Writes `uuid` into the EROFS superblock at the start of `head` and
+/// refreshes the superblock checksum.
+pub(crate) fn write_erofs_superblock_uuid(
+    head: &mut [u8],
+    uuid: &[u8; EROFS_UUID_SIZE],
+) -> Result<()> {
+    let sb_offset = EROFS_SUPER_OFFSET as usize;
+    if head.len() < EROFS_BLOCK_SIZE as usize {
+        return Err(Error::InvalidImage(
+            "image block is too small for EROFS superblock uuid".to_string(),
+        ));
+    }
+
+    let uuid_offset = sb_offset + mem::offset_of!(ErofsSuperblock, uuid);
+    head[uuid_offset..uuid_offset + EROFS_UUID_SIZE].copy_from_slice(uuid);
+    write_erofs_superblock_checksum(head)
 }
 
 pub(crate) fn write_erofs_superblock_checksum(head: &mut [u8]) -> Result<()> {
@@ -358,5 +396,53 @@ mod tests {
         // Metadata begins exactly at meta_blkaddr.
         assert_eq!(image[meta_blkaddr as usize * block_size], 0u8);
         assert_eq!(image.len() % block_size, 0);
+    }
+
+    #[test]
+    fn derive_image_uuid_sets_rfc9562_v8_bits_and_is_never_nil() {
+        let zero_uuid = derive_image_uuid([0u8; SHA256_DIGEST_SIZE]);
+        assert_ne!(zero_uuid, [0u8; EROFS_UUID_SIZE]);
+        assert_eq!(zero_uuid[6] >> 4, 8);
+        assert_eq!(zero_uuid[8] >> 6, 0b10);
+
+        let first_digest = [0x11u8; SHA256_DIGEST_SIZE];
+        let second_digest = [0x22u8; SHA256_DIGEST_SIZE];
+        let first_uuid = derive_image_uuid(first_digest);
+        assert_eq!(first_uuid, derive_image_uuid(first_digest));
+        assert_ne!(first_uuid, derive_image_uuid(second_digest));
+        assert_eq!(first_uuid[6] >> 4, 8);
+        assert_eq!(first_uuid[8] >> 6, 0b10);
+    }
+
+    #[test]
+    fn write_erofs_superblock_uuid_updates_uuid_and_checksum() {
+        let mut head = vec![0u8; EROFS_BLOCK_SIZE as usize];
+        fill_image_head(
+            &mut head,
+            0,
+            0,
+            1,
+            0,
+            &[],
+            &[0u8; EROFS_UUID_SIZE],
+            ZErofsComprCfgs::default(),
+            None,
+        )
+        .unwrap();
+
+        let uuid = derive_image_uuid([0xabu8; SHA256_DIGEST_SIZE]);
+        write_erofs_superblock_uuid(&mut head, &uuid).unwrap();
+
+        let sb_offset = EROFS_SUPER_OFFSET as usize;
+        let superblock = ErofsSuperblock::from_bytes(&head[sb_offset..]).unwrap();
+        assert_eq!(superblock.uuid, uuid);
+
+        let checksum = u32::from_le_bytes(head[sb_offset + 4..sb_offset + 8].try_into().unwrap());
+        let mut checksum_bytes = head[sb_offset..EROFS_BLOCK_SIZE as usize].to_vec();
+        checksum_bytes[4..8].fill(0);
+        assert_eq!(checksum, !crc32c_append(0u32, &checksum_bytes));
+
+        let mut short_head = vec![0u8; EROFS_BLOCK_SIZE as usize - 1];
+        assert!(write_erofs_superblock_uuid(&mut short_head, &uuid).is_err());
     }
 }

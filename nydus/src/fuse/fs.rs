@@ -718,7 +718,7 @@ impl Filesystem for ErofsFs {
 mod tests {
     use super::*;
     use crate::fuse::test_support::{Kernel, Opcode};
-    use nydus_core::build::bootstrap::render_bootstrap;
+    use nydus_core::build::bootstrap::BootstrapBuilder;
     use nydus_core::build::inode::InodeData;
     use nydus_core::build::inode::{build_tree, resolve_chunk_addrs};
     use nydus_format::erofs::{
@@ -807,7 +807,7 @@ mod tests {
                 suffix: NYDUS_XATTR_SUFFIX_NO_XATTR.to_vec(),
                 value: b"1".to_vec(),
             }];
-            let bytes = render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap();
+            let bytes = BootstrapBuilder::new(&mut inodes).build().unwrap();
             fs::write(&bootstrap, bytes).unwrap();
             let reader = ErofsReader::open_metadata_only(&bootstrap).unwrap();
             let filesystem = ErofsFs::new(Arc::new(reader)).unwrap();
@@ -834,7 +834,7 @@ mod tests {
         let bootstrap = directory.path().join("bootstrap");
         fs::write(
             &bootstrap,
-            render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap(),
+            BootstrapBuilder::new(&mut inodes).build().unwrap(),
         )
         .unwrap();
         let filesystem = ErofsFs::new(Arc::new(
@@ -897,7 +897,7 @@ mod tests {
         let bootstrap = directory.path().join("bootstrap");
         fs::write(
             &bootstrap,
-            render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap(),
+            BootstrapBuilder::new(&mut inodes).build().unwrap(),
         )
         .unwrap();
         let filesystem = ErofsFs::new(Arc::new(
@@ -1019,7 +1019,7 @@ mod tests {
         let bootstrap = directory.path().join("bootstrap");
         fs::write(
             &bootstrap,
-            render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap(),
+            BootstrapBuilder::new(&mut inodes).build().unwrap(),
         )
         .unwrap();
         let filesystem = ErofsFs::new(Arc::new(
@@ -1076,7 +1076,7 @@ mod tests {
             let bootstrap = directory.path().join("bootstrap");
             fs::write(
                 &bootstrap,
-                render_bootstrap(&mut inodes, 0, &[], &[0; 16]).unwrap(),
+                BootstrapBuilder::new(&mut inodes).build().unwrap(),
             )
             .unwrap();
             let filesystem = ErofsFs::new(Arc::new(

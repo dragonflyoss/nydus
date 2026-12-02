@@ -4,7 +4,7 @@ use crate::erofs::{
     EROFS_BLKSZBITS, EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER, EROFS_FEATURE_INCOMPAT_CHUNKED_FILE,
     EROFS_FEATURE_INCOMPAT_COMPR_CFGS, EROFS_FEATURE_INCOMPAT_DEVICE_TABLE,
     EROFS_FEATURE_INCOMPAT_FRAGMENTS, EROFS_FEATURE_INCOMPAT_ZERO_PADDING, EROFS_SB_BASE_SIZE,
-    EROFS_SB_EXTSLOT_SIZE, EROFS_SUPER_MAGIC_V1,
+    EROFS_SB_EXTSLOT_SIZE, EROFS_SUPER_MAGIC_V1, EROFS_UUID_SIZE,
 };
 use crate::error::{Error, Result};
 use crate::utils::bytes::{read_u16, read_u32, read_u64, write_u16, write_u32, write_u64};
@@ -89,7 +89,7 @@ pub struct ErofsSuperblock {
     pub xattr_blkaddr: [u8; 4],
 
     /// The image uuid.
-    pub uuid: [u8; 16],
+    pub uuid: [u8; EROFS_UUID_SIZE],
 
     /// The volume name, NUL padded.
     pub volume_name: [u8; 16],
@@ -168,7 +168,7 @@ impl ErofsSuperblock {
         meta_blkaddr: u32,
         extra_devices: u16,
         devt_slotoff: u16,
-        uuid: &[u8; 16],
+        uuid: &[u8; EROFS_UUID_SIZE],
     ) -> Result<Self> {
         let blocks = u32::try_from(blocks).map_err(|_| {
             Error::Overflow(format!("EROFS bootstrap block count {blocks} exceeds u32"))
