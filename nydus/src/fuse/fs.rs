@@ -989,7 +989,7 @@ mod tests {
             (0, b"file".to_vec())
         );
         assert_ne!(kernel.request(Opcode::Readlink, u64::MAX / 2, &[]).0, 0);
-        assert_ne!(kernel.request(Opcode::Getattr, u64::MAX / 2).0, 0);
+        assert_ne!(kernel.request(Opcode::Getattr, u64::MAX / 2, &[0; 16]).0, 0);
     }
 
     #[test]
