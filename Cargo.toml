@@ -40,6 +40,7 @@ anyhow = "1"
 clap = { version = "4.0.18", features = ["derive", "cargo"] }
 flexi_logger = { version = "0.28.0", features = ["compress"] }
 fuse-backend-rs = { workspace = true }
+gix-attributes = "0.25.0"
 hex = "0.4.3"
 hyper = { version = "1.8.1", features = ["client"] }
 hyperlocal = "0.9.1"
