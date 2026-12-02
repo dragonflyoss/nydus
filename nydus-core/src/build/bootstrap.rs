@@ -1,16 +1,17 @@
 use super::layout::MetadataLayout;
 use crate::build::dir::{serialize_directory, DirChild};
 use crate::build::image::{
-    device_table_meta_blkaddr, fill_image_head, head_layout, write_erofs_superblock_checksum,
+    derive_image_uuid, device_table_meta_blkaddr, fill_image_head, head_layout,
+    write_erofs_superblock_checksum, write_erofs_superblock_uuid,
 };
 use crate::build::inode::{
-    directory_inline_len, erofs_inode_size, has_inline_data, serialize_inode,
-    serialize_inode_remapped, symlink_is_inline, InodeData, InodeInfo,
+    directory_inline_len, erofs_inode_size, has_inline_data, serialize_inode, symlink_is_inline,
+    InodeData, InodeInfo,
 };
 use nydus_error::{Context, Error, Result};
 use nydus_format::erofs::{
     ErofsDeviceSlot, ErofsSuperblock, ZErofsComprCfgs, ZErofsLclusterIndex, EROFS_BLOCK_SIZE,
-    EROFS_DEVICESLOT_SIZE, EROFS_FT_DIR, EROFS_SB_BASE_SIZE, EROFS_SUPER_OFFSET,
+    EROFS_DEVICESLOT_SIZE, EROFS_FT_DIR, EROFS_SB_BASE_SIZE, EROFS_SUPER_OFFSET, EROFS_UUID_SIZE,
     Z_EROFS_ADVISE_FRAGMENT_PCLUSTER, Z_EROFS_FRAGMENT_INODE_FLAG, Z_EROFS_LCLUSTER_INDEX_SIZE,
     Z_EROFS_MAP_HEADER_SIZE,
 };
@@ -20,81 +21,312 @@ use std::io::Write;
 
 pub const FLATTENED_BLOB_ALIGNMENT: u64 = 0x8_0000;
 
-pub fn render_bootstrap(
-    inodes: &mut [InodeInfo],
+/// Builder for an EROFS bootstrap from an inode table.
+///
+/// Defaults to standard multi-device layout at epoch `0` with no device slots.
+/// Configure optional knobs via [`epoch`](Self::epoch),
+/// [`device_slots`](Self::device_slots), [`flattened`](Self::flattened), or
+/// [`z_erofs`](Self::z_erofs), then finish with [`build`](Self::build) or
+/// [`write_to`](Self::write_to).
+#[must_use]
+pub struct BootstrapBuilder<'a> {
+    /// Inode table whose offsets and nids are populated while building.
+    inodes: &'a mut [InodeInfo],
+
+    /// Superblock build timestamp used by compact inodes.
     epoch: u64,
-    device_slots: &[ErofsDeviceSlot],
-) -> Result<Vec<u8>> {
-    render_bootstrap_remapped(inodes, epoch, device_slots, None)
+
+    /// External device table slots following the superblock.
+    device_slots: &'a [ErofsDeviceSlot],
+
+    /// Layout mode determining device placement and optional z_erofs metadata.
+    layout: BootstrapLayout<'a>,
 }
 
-pub(crate) fn render_bootstrap_remapped(
-    inodes: &mut [InodeInfo],
-    epoch: u64,
-    device_slots: &[ErofsDeviceSlot],
-    device_ids: Option<&[u16]>,
-) -> Result<Vec<u8>> {
-    let bootstrap = render_bootstrap_inner(inodes, epoch, device_slots, device_ids)?;
-    debug_assert_eq!(bootstrap.len() % EROFS_BLOCK_SIZE as usize, 0);
-    Ok(bootstrap)
+/// Layout mode selecting how [`BootstrapBuilder`] places device slots and
+/// writes the EROFS metadata region.
+enum BootstrapLayout<'a> {
+    /// Standard multi-device layout with optional crate-internal device-id
+    /// remapping.
+    Standard {
+        /// Optional mapping from source device IDs to compacted device IDs.
+        device_ids: Option<&'a [u16]>,
+    },
+
+    /// Flattened layout with device slots placed back-to-back past the
+    /// bootstrap on [`FLATTENED_BLOB_ALIGNMENT`] boundaries.
+    Flattened,
+
+    /// z_erofs multi-device layout whose device slots are already placed past
+    /// the bootstrap (see [`fit_z_devices_past_bootstrap`]).
+    ZDevice {
+        /// Compression algorithm configurations declared after the superblock.
+        compr_configs: ZErofsComprCfgs,
+
+        /// Index of the optional packed fragment inode in `inodes`.
+        packed_index: Option<usize>,
+    },
 }
 
-pub fn render_flattened_bootstrap(
-    inodes: &mut [InodeInfo],
-    epoch: u64,
-    device_slots: &[ErofsDeviceSlot],
-) -> Result<Vec<u8>> {
-    let mut bootstrap = Vec::new();
-    render_flattened_bootstrap_to(&mut bootstrap, inodes, epoch, device_slots)?;
-    Ok(bootstrap)
-}
+/// Implements the EROFS bootstrap builder.
+impl<'a> BootstrapBuilder<'a> {
+    /// Creates a new bootstrap builder for `inodes` using standard layout,
+    /// epoch `0`, and no device slots.
+    pub fn new(inodes: &'a mut [InodeInfo]) -> Self {
+        Self {
+            inodes,
+            epoch: 0,
+            device_slots: &[],
+            layout: BootstrapLayout::Standard { device_ids: None },
+        }
+    }
 
-/// Stream-render a flattened bootstrap into `writer`: a sizing pass assigns
-/// every offset without materialising a buffer, then the head, the inode
-/// region and the directory/symlink data are written strictly in offset
-/// order. Peak memory is O(1) in the bootstrap size (directory data is
-/// serialized twice: once for its size, once for the write). Returns the
-/// bootstrap size in bytes.
-pub fn render_flattened_bootstrap_to(
-    writer: &mut impl Write,
-    inodes: &mut [InodeInfo],
-    epoch: u64,
-    device_slots: &[ErofsDeviceSlot],
-) -> Result<u64> {
-    render_flattened_bootstrap_to_inner(
-        writer,
-        inodes,
-        epoch,
-        device_slots,
-        ZErofsComprCfgs::default(),
-        None,
-    )
-}
+    /// Sets the superblock epoch timestamp.
+    pub fn epoch(mut self, epoch: u64) -> Self {
+        self.epoch = epoch;
+        self
+    }
 
-/// z_erofs multi-device variant: the compressed data lives in external
-/// device files described by `device_slots`, whose `mapped_blkaddr`s the
-/// caller has already placed past the bootstrap (see
-/// [`fit_z_devices_past_bootstrap`]); the pcluster addresses in the inode
-/// tails are absolute in that mapped space. The metadata region directly
-/// follows the head, so the result is a plain bootstrap file to write at
-/// offset 0.
-pub fn render_z_device_bootstrap(
-    inodes: &mut [InodeInfo],
-    epoch: u64,
-    z_cfgs: ZErofsComprCfgs,
-    device_slots: &[ErofsDeviceSlot],
-    packed_index: Option<usize>,
-) -> Result<Vec<u8>> {
-    let mut bootstrap = Vec::new();
-    render_flattened_bootstrap_to_inner(
-        &mut bootstrap,
-        inodes,
-        epoch,
-        device_slots,
-        z_cfgs,
-        packed_index,
-    )?;
-    Ok(bootstrap)
+    /// Sets the external device table slots.
+    pub fn device_slots(mut self, device_slots: &'a [ErofsDeviceSlot]) -> Self {
+        self.device_slots = device_slots;
+        self
+    }
+
+    /// Sets a crate-internal device-id remap table for standard layout.
+    pub(crate) fn device_ids(mut self, device_ids: Option<&'a [u16]>) -> Self {
+        self.layout = BootstrapLayout::Standard { device_ids };
+        self
+    }
+
+    /// Enables flattened device slot placement past the bootstrap on
+    /// [`FLATTENED_BLOB_ALIGNMENT`] boundaries.
+    pub fn flattened(mut self) -> Self {
+        self.layout = BootstrapLayout::Flattened;
+        self
+    }
+
+    /// Enables z_erofs multi-device layout with pre-placed device slots,
+    /// compression configurations, and an optional packed fragment inode.
+    pub fn z_erofs(mut self, compr_configs: ZErofsComprCfgs, packed_index: Option<usize>) -> Self {
+        self.layout = BootstrapLayout::ZDevice {
+            compr_configs,
+            packed_index,
+        };
+        self
+    }
+
+    /// Builds the bootstrap into a contiguous block-aligned buffer.
+    pub fn build(mut self) -> Result<Vec<u8>> {
+        let bootstrap = match self.layout {
+            BootstrapLayout::Standard { device_ids } => self.build_standard(device_ids)?,
+            BootstrapLayout::Flattened | BootstrapLayout::ZDevice { .. } => {
+                let prepared = self.prepare()?;
+                let mut bootstrap = Vec::with_capacity(prepared.head.len() + prepared.metadata_len);
+                bootstrap.extend_from_slice(&prepared.head);
+                prepared.write_metadata(&mut bootstrap, self.inodes, self.epoch, None)?;
+
+                let uuid = derive_image_uuid(Sha256::digest(&bootstrap).into());
+                write_erofs_superblock_uuid(&mut bootstrap, &uuid)?;
+                bootstrap
+            }
+        };
+        debug_assert_eq!(bootstrap.len() % EROFS_BLOCK_SIZE as usize, 0);
+        Ok(bootstrap)
+    }
+
+    /// Streams the bootstrap into `writer` with O(1) peak memory in the
+    /// bootstrap size: the metadata region is streamed once into a SHA-256
+    /// hasher to derive the image UUID and once into `writer`. Returns the
+    /// total bytes written.
+    pub fn write_to(mut self, writer: &mut impl Write) -> Result<u64> {
+        let device_ids = match self.layout {
+            BootstrapLayout::Standard { device_ids } => device_ids,
+            BootstrapLayout::Flattened | BootstrapLayout::ZDevice { .. } => None,
+        };
+        let mut prepared = self.prepare()?;
+        let bootstrap_size = (prepared.head.len() + prepared.metadata_len) as u64;
+
+        // Stream through the hasher first to derive the image UUID without
+        // buffering the metadata region, then stamp the head and write once.
+        let mut hasher = Sha256::new();
+        hasher.update(&prepared.head);
+        prepared.write_metadata(&mut hasher, self.inodes, self.epoch, device_ids)?;
+
+        let uuid = derive_image_uuid(hasher.finalize().into());
+        write_erofs_superblock_uuid(&mut prepared.head, &uuid)?;
+
+        writer
+            .write_all(&prepared.head)
+            .context("failed to write bootstrap head")?;
+        prepared.write_metadata(writer, self.inodes, self.epoch, device_ids)?;
+        Ok(bootstrap_size)
+    }
+
+    /// Sizes the bootstrap, fills the head with a zero UUID placeholder, and
+    /// computes the offset-sorted inode write order once.
+    fn prepare(&mut self) -> Result<PreparedBootstrap> {
+        let (flatten_slots, compr_configs, packed_index) = match self.layout {
+            BootstrapLayout::Standard { .. } => (false, ZErofsComprCfgs::default(), None),
+            BootstrapLayout::Flattened => (true, ZErofsComprCfgs::default(), None),
+            BootstrapLayout::ZDevice {
+                compr_configs,
+                packed_index,
+            } => (false, compr_configs, packed_index),
+        };
+        let z_erofs = !compr_configs.is_empty();
+        let Sizing {
+            head_size,
+            metadata_len,
+            data_entries,
+        } = size_bootstrap(self.inodes, self.epoch, self.device_slots.len(), z_erofs)?;
+        let bootstrap_size = (head_size + metadata_len) as u64;
+
+        // z device slots arrive pre-placed (their addresses are baked into the
+        // inode tails), so only flattened images recalculate slot addresses.
+        let mut slots = self.device_slots.to_vec();
+        if flatten_slots {
+            set_flattened_mapped_blkaddrs(&mut slots, bootstrap_size, FLATTENED_BLOB_ALIGNMENT)?;
+        }
+
+        let root_nid = self.inodes[0].nid;
+        if root_nid > u16::MAX as u64 {
+            return Err(Error::Overflow("root nid exceeds 16-bit range".to_string()));
+        }
+        let packed_nid = packed_index.map(|index| self.inodes[index].nid);
+        let mut head = vec![0u8; head_size];
+        fill_image_head(
+            &mut head,
+            metadata_len,
+            root_nid as u16,
+            self.inodes.len() as u64,
+            self.epoch,
+            &slots,
+            &[0u8; EROFS_UUID_SIZE],
+            compr_configs,
+            packed_nid,
+        )?;
+
+        let mut inode_order: Vec<usize> = (0..self.inodes.len()).collect();
+        inode_order.sort_unstable_by_key(|&index| self.inodes[index].meta_offset);
+
+        Ok(PreparedBootstrap {
+            head,
+            metadata_len,
+            inode_order,
+            data_entries,
+        })
+    }
+
+    /// Builds a standard bootstrap into a single contiguous [`MetadataLayout`]
+    /// buffer, avoiding double directory serialization and extra copies.
+    fn build_standard(self, device_ids: Option<&[u16]>) -> Result<Vec<u8>> {
+        if self.inodes.is_empty() {
+            return Err(Error::InvalidParameter(
+                "cannot render bootstrap for empty inode set".to_string(),
+            ));
+        }
+
+        // The device table is laid out right after the superblock and may push
+        // the metadata region past block 0 when there are many external blobs,
+        // so the layout must use the same metadata block address as the image
+        // writer for directory data block addresses to be correct.
+        let meta_blkaddr = device_table_meta_blkaddr(self.device_slots.len())?;
+        let mut layout = MetadataLayout::with_meta_blkaddr(meta_blkaddr);
+
+        alloc_inodes(&mut layout, self.inodes, self.epoch);
+        set_parent_nids(self.inodes);
+        layout.pad_to_block();
+        // The directory-data region that follows is in the same order of
+        // magnitude as the inode region; one generous reservation avoids every
+        // doubling realloc (each one transiently duplicates the buffer in RSS).
+        layout.reserve(layout.buf().len() * 2);
+
+        let dir_indexes: Vec<usize> = self
+            .inodes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, inode)| {
+                matches!(inode.data, InodeData::Directory { .. }).then_some(index)
+            })
+            .collect();
+
+        // Directories are processed one at a time: serializing every directory
+        // up front would keep a second copy of all file names resident at once.
+        for index in dir_indexes {
+            if let Some(data_offset) = place_dir_data(&mut layout, self.inodes, index) {
+                let dir_data = serialize_dir_data(self.inodes, index);
+                let InodeData::Directory { data_size, .. } = self.inodes[index].data else {
+                    unreachable!("dir_indexes only collects directory inodes");
+                };
+                layout.write_at(data_offset, &dir_data[..dir_data.len().min(data_size)]);
+            }
+        }
+
+        // Symlinks whose target is too long to ride behind the inode header get
+        // a data block of their own, in the same region as directory data.
+        let long_symlinks: Vec<usize> = self
+            .inodes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, inode)| match inode.data {
+                InodeData::Symlink { .. } if !symlink_is_inline(inode) => Some(index),
+                _ => None,
+            })
+            .collect();
+
+        for index in long_symlinks {
+            let target = match &self.inodes[index].data {
+                InodeData::Symlink { target, .. } => target.clone(),
+                _ => unreachable!("long_symlinks only collects symlink inodes"),
+            };
+            let (data_offset, startblk) = layout.alloc_dir_data(target.len());
+            layout.write_at(data_offset, &target);
+            if let InodeData::Symlink {
+                startblk: ref mut slot_startblk,
+                ..
+            } = self.inodes[index].data
+            {
+                *slot_startblk = startblk;
+            }
+        }
+
+        for inode in self.inodes.iter() {
+            let inode_bytes = serialize_inode(inode, self.epoch, device_ids)?;
+            let offset = inode.meta_offset;
+            layout.write_at(offset, &inode_bytes);
+        }
+
+        let root_nid = self.inodes[0].nid;
+        if root_nid > u16::MAX as u64 {
+            return Err(Error::Overflow("root nid exceeds 16-bit range".to_string()));
+        }
+
+        // The layout buffer already holds the head region followed by the
+        // padded metadata area; fill the head in place so the buffer IS the
+        // bootstrap and the tens-of-MiB metadata copy of the old path is gone.
+        let head_size = meta_blkaddr as usize * EROFS_BLOCK_SIZE as usize;
+        let mut bootstrap = layout.into_image_buf();
+        let metadata_len = bootstrap.len() - head_size;
+
+        // Fill the head with a zero UUID first so the hash covers the canonical
+        // image bytes, then stamp the derived UUID and refresh the checksum.
+        fill_image_head(
+            &mut bootstrap,
+            metadata_len,
+            root_nid as u16,
+            self.inodes.len() as u64,
+            self.epoch,
+            self.device_slots,
+            &[0u8; EROFS_UUID_SIZE],
+            ZErofsComprCfgs::default(),
+            None,
+        )?;
+        let uuid = derive_image_uuid(Sha256::digest(&bootstrap).into());
+        write_erofs_superblock_uuid(&mut bootstrap, &uuid)?;
+
+        Ok(bootstrap)
+    }
 }
 
 /// Places z device slots back to back in the mapped block space, each on a
@@ -303,129 +535,69 @@ fn size_bootstrap(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_flattened_bootstrap_to_inner(
-    writer: &mut impl Write,
-    inodes: &mut [InodeInfo],
-    epoch: u64,
-    device_slots: &[ErofsDeviceSlot],
-    z_cfgs: ZErofsComprCfgs,
-    packed_index: Option<usize>,
-) -> Result<u64> {
-    let z_erofs = !z_cfgs.is_empty();
-    let Sizing {
-        head_size,
-        metadata_len,
-        data_entries,
-    } = size_bootstrap(inodes, epoch, device_slots.len(), z_erofs)?;
-    let bootstrap_size = (head_size + metadata_len) as u64;
+/// Prepared image head and offset-ordered write plan for a bootstrap.
+struct PreparedBootstrap {
+    /// Rendered head region with a zero UUID placeholder.
+    head: Vec<u8>,
 
-    // The head can be written up front: the flattened device addresses only
-    // need the total size, and the superblock checksum covers block 0 alone.
-    // z device slots arrive pre-placed (their addresses are baked into the
-    // inode tails), so they are written as given.
-    let mut flattened_slots = device_slots.to_vec();
-    if !z_erofs {
-        set_flattened_mapped_blkaddrs(
-            &mut flattened_slots,
-            bootstrap_size,
-            FLATTENED_BLOB_ALIGNMENT,
-        )?;
-    }
-
-    let root_nid = inodes[0].nid;
-    if root_nid > u16::MAX as u64 {
-        return Err(Error::Overflow("root nid exceeds 16-bit range".to_string()));
-    }
-    let packed_nid = packed_index.map(|index| inodes[index].nid);
-    let total_inodes = inodes.len() as u64;
-    let fill_head = |uuid: &[u8; 16]| -> Result<Vec<u8>> {
-        let mut head = vec![0u8; head_size];
-        fill_image_head(
-            &mut head,
-            metadata_len,
-            root_nid as u16,
-            total_inodes,
-            epoch,
-            &flattened_slots,
-            uuid,
-            z_cfgs,
-            packed_nid,
-        )?;
-        Ok(head)
-    };
-
-    // The uuid covers the whole image and sits in the head, which is written
-    // first: the image goes through a hasher, then to the writer.
-    let mut hasher = Sha256::new();
-    hasher.update(fill_head(&[0; 16])?);
-    write_metadata(&mut hasher, inodes, epoch, &data_entries, metadata_len)?;
-    writer
-        .write_all(&fill_head(&image_uuid(hasher))?)
-        .context("failed to write bootstrap head")?;
-    write_metadata(writer, inodes, epoch, &data_entries, metadata_len)?;
-    Ok(bootstrap_size)
-}
-
-/// The uuid of an image, from the hash of the image rendered with a zero
-/// uuid. overlayfs matches the file handle it stores in a copied-up file
-/// (`trusted.overlay.origin`) to a lower filesystem by this uuid, and an EROFS
-/// file handle is a nid: under one uuid for every image, an upper directory
-/// reused over another image resolves a copied-up file to whatever inode the
-/// nid names there, and both then share one overlay inode.
-fn image_uuid(image: Sha256) -> [u8; 16] {
-    let mut uuid = [0u8; 16];
-    uuid.copy_from_slice(&image.finalize()[..16]);
-    uuid
-}
-
-/// Writes the metadata region, the inodes then the directory and symlink
-/// data, in offset order.
-fn write_metadata(
-    writer: &mut impl Write,
-    inodes: &[InodeInfo],
-    epoch: u64,
-    data_entries: &[(usize, usize)],
+    /// Total byte length of the metadata region following `head`.
     metadata_len: usize,
-) -> Result<()> {
-    let mut cursor = 0usize;
-    let mut inode_order: Vec<usize> = (0..inodes.len()).collect();
-    inode_order.sort_unstable_by_key(|&index| inodes[index].meta_offset);
-    for index in inode_order {
-        let inode = &inodes[index];
-        debug_assert!(inode.meta_offset >= cursor);
-        write_zeros(writer, inode.meta_offset - cursor)?;
-        let bytes = serialize_inode(inode, epoch)?;
-        writer
-            .write_all(&bytes)
-            .context("failed to write bootstrap inode")?;
-        cursor = inode.meta_offset + bytes.len();
-    }
 
-    for &(index, data_offset) in data_entries {
-        debug_assert!(data_offset >= cursor);
-        write_zeros(writer, data_offset - cursor)?;
-        match &inodes[index].data {
-            InodeData::Directory { data_size, .. } => {
-                let dir_data = serialize_dir_data(inodes, index);
-                let block_part = &dir_data[..dir_data.len().min(*data_size)];
-                writer
-                    .write_all(block_part)
-                    .context("failed to write bootstrap directory data")?;
-                cursor = data_offset + block_part.len();
-            }
-            InodeData::Symlink { target, .. } => {
-                writer
-                    .write_all(target)
-                    .context("failed to write bootstrap symlink target")?;
-                cursor = data_offset + target.len();
-            }
-            _ => unreachable!("data_entries only holds directories and long symlinks"),
+    /// Inode indices sorted by metadata offset.
+    inode_order: Vec<usize>,
+
+    /// Data-region entries in write order as `(inode_index, metadata_offset)`.
+    data_entries: Vec<(usize, usize)>,
+}
+
+/// Implements metadata serialization for a prepared bootstrap.
+impl PreparedBootstrap {
+    /// Writes the metadata region, the inodes then the directory and symlink
+    /// data, in offset order.
+    fn write_metadata(
+        &self,
+        writer: &mut impl Write,
+        inodes: &[InodeInfo],
+        epoch: u64,
+        device_ids: Option<&[u16]>,
+    ) -> Result<()> {
+        let mut cursor = 0usize;
+        for &index in &self.inode_order {
+            let inode = &inodes[index];
+            debug_assert!(inode.meta_offset >= cursor);
+            write_zeros(writer, inode.meta_offset - cursor)?;
+            let bytes = serialize_inode(inode, epoch, device_ids)?;
+            writer
+                .write_all(&bytes)
+                .context("failed to write bootstrap inode")?;
+            cursor = inode.meta_offset + bytes.len();
         }
-    }
 
-    debug_assert!(metadata_len >= cursor);
-    write_zeros(writer, metadata_len - cursor)
+        for &(index, data_offset) in &self.data_entries {
+            debug_assert!(data_offset >= cursor);
+            write_zeros(writer, data_offset - cursor)?;
+            match &inodes[index].data {
+                InodeData::Directory { data_size, .. } => {
+                    let dir_data = serialize_dir_data(inodes, index);
+                    let block_part = &dir_data[..dir_data.len().min(*data_size)];
+                    writer
+                        .write_all(block_part)
+                        .context("failed to write bootstrap directory data")?;
+                    cursor = data_offset + block_part.len();
+                }
+                InodeData::Symlink { target, .. } => {
+                    writer
+                        .write_all(target)
+                        .context("failed to write bootstrap symlink target")?;
+                    cursor = data_offset + target.len();
+                }
+                _ => unreachable!("data_entries only holds directories and long symlinks"),
+            }
+        }
+
+        debug_assert!(self.metadata_len >= cursor);
+        write_zeros(writer, self.metadata_len - cursor)
+    }
 }
 
 /// Serialize the directory data of `inodes[index]` from its child refs,
@@ -582,119 +754,6 @@ pub fn patch_device_slots(bootstrap: &mut [u8], device_slots: &[ErofsDeviceSlot]
         bootstrap[start..end].copy_from_slice(devslot.as_bytes());
     }
     write_erofs_superblock_checksum(bootstrap)
-}
-
-fn render_bootstrap_inner(
-    inodes: &mut [InodeInfo],
-    epoch: u64,
-    device_slots: &[ErofsDeviceSlot],
-    device_ids: Option<&[u16]>,
-) -> Result<Vec<u8>> {
-    if inodes.is_empty() {
-        return Err(Error::InvalidParameter(
-            "cannot render bootstrap for empty inode set".to_string(),
-        ));
-    }
-
-    // The device table is laid out right after the superblock and may push the
-    // metadata region past block 0 when there are many external blobs, so the
-    // layout must use the same metadata block address as the image writer for
-    // directory data block addresses to be correct.
-    let mut layout =
-        MetadataLayout::with_meta_blkaddr(device_table_meta_blkaddr(device_slots.len())?);
-
-    alloc_inodes(&mut layout, inodes, epoch);
-    set_parent_nids(inodes);
-    layout.pad_to_block();
-    // The directory-data region that follows is in the same order of
-    // magnitude as the inode region; one generous reservation avoids every
-    // doubling realloc (each one transiently duplicates the buffer in RSS).
-    layout.reserve(layout.buf().len() * 2);
-
-    let dir_indexes: Vec<usize> = inodes
-        .iter()
-        .enumerate()
-        .filter_map(|(index, inode)| {
-            matches!(inode.data, InodeData::Directory { .. }).then_some(index)
-        })
-        .collect();
-
-    // Directories are processed one at a time: serializing every directory
-    // up front would keep a second copy of all file names resident at once.
-    for index in dir_indexes {
-        if let Some(data_offset) = place_dir_data(&mut layout, inodes, index) {
-            let dir_data = serialize_dir_data(inodes, index);
-            let InodeData::Directory { data_size, .. } = inodes[index].data else {
-                unreachable!("dir_indexes only collects directory inodes");
-            };
-            layout.write_at(data_offset, &dir_data[..dir_data.len().min(data_size)]);
-        }
-    }
-
-    // Symlinks whose target is too long to ride behind the inode header get a
-    // data block of their own, in the same region as directory data.
-    let long_symlinks: Vec<usize> = inodes
-        .iter()
-        .enumerate()
-        .filter_map(|(index, inode)| match inode.data {
-            InodeData::Symlink { .. } if !symlink_is_inline(inode) => Some(index),
-            _ => None,
-        })
-        .collect();
-
-    for index in long_symlinks {
-        let target = match &inodes[index].data {
-            InodeData::Symlink { target, .. } => target.clone(),
-            _ => unreachable!("long_symlinks only collects symlink inodes"),
-        };
-        let (data_offset, startblk) = layout.alloc_dir_data(target.len());
-        layout.write_at(data_offset, &target);
-        if let InodeData::Symlink {
-            startblk: ref mut slot_startblk,
-            ..
-        } = inodes[index].data
-        {
-            *slot_startblk = startblk;
-        }
-    }
-
-    for inode in inodes.iter() {
-        let inode_bytes = serialize_inode_remapped(inode, epoch, device_ids)?;
-        let offset = inode.meta_offset;
-        layout.write_at(offset, &inode_bytes);
-    }
-
-    let root_nid = inodes[0].nid;
-    if root_nid > u16::MAX as u64 {
-        return Err(Error::Overflow("root nid exceeds 16-bit range".to_string()));
-    }
-
-    // The layout buffer already holds the head region followed by the padded
-    // metadata area; fill the head in place so the buffer IS the bootstrap
-    // and the tens-of-MiB metadata copy of the old write_image path is gone.
-    let head_size =
-        device_table_meta_blkaddr(device_slots.len())? as usize * EROFS_BLOCK_SIZE as usize;
-    let mut bootstrap = layout.into_image_buf();
-    let metadata_len = bootstrap.len() - head_size;
-    let mut uuid = [0u8; 16];
-    for derived in [false, true] {
-        if derived {
-            uuid = image_uuid(Sha256::new_with_prefix(&bootstrap));
-        }
-        fill_image_head(
-            &mut bootstrap,
-            metadata_len,
-            root_nid as u16,
-            inodes.len() as u64,
-            epoch,
-            device_slots,
-            &uuid,
-            ZErofsComprCfgs::default(),
-            None,
-        )?;
-    }
-
-    Ok(bootstrap)
 }
 
 /// Assign every inode's on-disk slot in table order: promote inodes that
@@ -871,9 +930,12 @@ mod tests {
     ) {
         let mut inodes = make_inodes();
         let mut streamed_inodes = make_inodes();
-        let image = render_bootstrap(&mut inodes, 0, &[]).unwrap();
+        let image = BootstrapBuilder::new(&mut inodes).build().unwrap();
         let mut streamed = Vec::new();
-        render_flattened_bootstrap_to(&mut streamed, &mut streamed_inodes, 0, &[]).unwrap();
+        BootstrapBuilder::new(&mut streamed_inodes)
+            .flattened()
+            .write_to(&mut streamed)
+            .unwrap();
         assert_eq!(image, streamed);
         for (buffered_inode, streamed_inode) in inodes.iter().zip(&streamed_inodes) {
             assert_eq!(buffered_inode.nid, streamed_inode.nid);
@@ -922,31 +984,62 @@ mod tests {
         );
     }
 
-    /// overlayfs tells lower filesystems apart by the uuid and an EROFS file
-    /// handle is a nid: images in which a nid names another file must not
-    /// share a uuid, and the same image has the same one from either renderer.
     #[test]
-    fn uuid_identifies_the_image() {
-        let uuid = |name: &[u8], flattened: bool| {
+    fn bootstrap_uuid_is_deterministic_across_modes_and_unique_per_image() {
+        #[derive(Clone, Copy)]
+        enum BuildMode {
+            Standard,
+            StandardStream,
+            Flattened,
+            FlattenedStream,
+        }
+
+        let build_uuid = |name: &[u8], mode: BuildMode| {
             let mut inodes = symlink_tree(8, false, 0, Vec::new());
             let InodeData::Directory { children, .. } = &mut inodes[0].data else {
                 unreachable!()
             };
             children[0].name = name.to_vec();
-            let image = if flattened {
-                render_flattened_bootstrap(&mut inodes, 0, &[])
-            } else {
-                render_bootstrap(&mut inodes, 0, &[])
-            }
-            .unwrap();
+            let image = match mode {
+                BuildMode::Standard => BootstrapBuilder::new(&mut inodes).build().unwrap(),
+                BuildMode::StandardStream => {
+                    let mut buf = Vec::new();
+                    BootstrapBuilder::new(&mut inodes)
+                        .write_to(&mut buf)
+                        .unwrap();
+                    buf
+                }
+                BuildMode::Flattened => BootstrapBuilder::new(&mut inodes)
+                    .flattened()
+                    .build()
+                    .unwrap(),
+                BuildMode::FlattenedStream => {
+                    let mut buf = Vec::new();
+                    BootstrapBuilder::new(&mut inodes)
+                        .flattened()
+                        .write_to(&mut buf)
+                        .unwrap();
+                    buf
+                }
+            };
             ErofsSuperblock::from_bytes(&image[EROFS_SUPER_OFFSET as usize..])
                 .unwrap()
                 .uuid
         };
 
-        assert_ne!(uuid(b"link", false), [0; 16]);
-        assert_eq!(uuid(b"link", false), uuid(b"link", true));
-        assert_ne!(uuid(b"link", false), uuid(b"knil", false));
+        let standard = build_uuid(b"link", BuildMode::Standard);
+        let standard_stream = build_uuid(b"link", BuildMode::StandardStream);
+        let flattened = build_uuid(b"link", BuildMode::Flattened);
+        let flattened_stream = build_uuid(b"link", BuildMode::FlattenedStream);
+        let other = build_uuid(b"knil", BuildMode::Standard);
+
+        assert_ne!(standard, [0u8; EROFS_UUID_SIZE]);
+        assert_eq!(standard[6] >> 4, 8);
+        assert_eq!(standard[8] >> 6, 0b10);
+        assert_eq!(standard, standard_stream);
+        assert_eq!(standard, flattened);
+        assert_eq!(standard, flattened_stream);
+        assert_ne!(standard, other);
     }
 
     #[test]
@@ -994,11 +1087,14 @@ mod tests {
             inodes
         };
         let mut before = make_tree();
-        let old = render_bootstrap(&mut before, 0, &[]).unwrap();
+        let old = BootstrapBuilder::new(&mut before).build().unwrap();
         let mut after = make_tree();
         let epoch = choose_epoch(&after);
         assert_eq!(epoch, 1_700_000_000);
-        let new = render_bootstrap(&mut after, epoch, &[]).unwrap();
+        let new = BootstrapBuilder::new(&mut after)
+            .epoch(epoch)
+            .build()
+            .unwrap();
         let old_compact = before.iter().filter(|inode| !inode.is_extended).count();
         let new_compact = after.iter().filter(|inode| !inode.is_extended).count();
         assert_eq!((old_compact, new_compact), (1, 1023));
@@ -1034,9 +1130,15 @@ mod tests {
                 };
                 let mut inodes = make_inodes();
                 let mut streamed_inodes = make_inodes();
-                let image = render_bootstrap(&mut inodes, epoch, &[]).unwrap();
+                let image = BootstrapBuilder::new(&mut inodes)
+                    .epoch(epoch)
+                    .build()
+                    .unwrap();
                 let mut streamed = Vec::new();
-                render_flattened_bootstrap_to(&mut streamed, &mut streamed_inodes, epoch, &[])
+                BootstrapBuilder::new(&mut streamed_inodes)
+                    .epoch(epoch)
+                    .flattened()
+                    .write_to(&mut streamed)
                     .unwrap();
                 assert_eq!(image, streamed);
                 let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -1201,7 +1303,11 @@ mod tests {
                 );
             }
             let epoch = choose_epoch(&inodes);
-            let bootstrap = render_flattened_bootstrap(&mut inodes, epoch, &[]).unwrap();
+            let bootstrap = BootstrapBuilder::new(&mut inodes)
+                .epoch(epoch)
+                .flattened()
+                .build()
+                .unwrap();
             let path = dir.path().join("bootstrap");
             fs::write(&path, &bootstrap).unwrap();
             let reader = ErofsReader::open_metadata_only(&path).unwrap();
@@ -1232,7 +1338,11 @@ mod tests {
             build_tree(&source, &mut blob_writer, EROFS_BLOCK_SIZE, &HashSet::new()).unwrap();
         blob_writer.finish().unwrap();
         let epoch = choose_epoch(&inodes);
-        let bootstrap = render_flattened_bootstrap(&mut inodes, epoch, &[]).unwrap();
+        let bootstrap = BootstrapBuilder::new(&mut inodes)
+            .epoch(epoch)
+            .flattened()
+            .build()
+            .unwrap();
         let path = dir.path().join("bootstrap");
         fs::write(&path, &bootstrap).unwrap();
         let reader = ErofsReader::open_metadata_only(&path).unwrap();
@@ -1297,7 +1407,11 @@ mod tests {
             );
         }
         let epoch = choose_epoch(&inodes);
-        let bootstrap = render_flattened_bootstrap(&mut inodes, epoch, &[]).unwrap();
+        let bootstrap = BootstrapBuilder::new(&mut inodes)
+            .epoch(epoch)
+            .flattened()
+            .build()
+            .unwrap();
         let path = dir.path().join("bootstrap");
         fs::write(&path, &bootstrap).unwrap();
         let reader = ErofsReader::open_metadata_only(&path).unwrap();

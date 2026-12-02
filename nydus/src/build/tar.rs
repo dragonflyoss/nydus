@@ -805,7 +805,7 @@ mod tests {
 
     #[test]
     fn oversized_xattr_value_fails_bootstrap_rendering() {
-        use crate::build::bootstrap::render_bootstrap;
+        use crate::build::bootstrap::BootstrapBuilder;
 
         for (len, ok) in [(u16::MAX as usize, true), (u16::MAX as usize + 1, false)] {
             let mut builder = tar::Builder::new(Vec::new());
@@ -814,7 +814,7 @@ mod tests {
             h.set_cksum();
             builder.append(&h, &b""[..]).unwrap();
             let mut inodes = build(&builder.into_inner().unwrap()).unwrap();
-            let rendered = render_bootstrap(&mut inodes, 0, &[]);
+            let rendered = BootstrapBuilder::new(&mut inodes).build();
             assert_eq!(rendered.is_ok(), ok, "len {len}");
         }
     }

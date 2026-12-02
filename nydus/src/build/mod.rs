@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 
 use nydus_core::build::blob_chunk::{BlobLayout, BlobWriter};
 pub use nydus_core::build::blob_chunk::{DEFAULT_CHUNK_GROUP_MIN_SIZE, MAX_CHUNK_GROUP_MIN_SIZE};
-use nydus_core::build::bootstrap::render_bootstrap;
+use nydus_core::build::bootstrap::BootstrapBuilder;
 use nydus_core::build::inode::{build_tree, choose_epoch, set_root_prefetch_blobs_xattr};
 use nydus_core::build::{bootstrap, inode, HashingWriter};
 use nydus_error::{Context, Error, Result};
@@ -396,13 +396,11 @@ fn finish_z_image<W: Write>(
         Z_LAYER_BASE_BLKADDR,
     )?];
     bootstrap::fit_z_devices_past_bootstrap(&mut inodes, epoch, &mut device_slots)?;
-    let mut bootstrap = bootstrap::render_z_device_bootstrap(
-        &mut inodes,
-        epoch,
-        z_cfgs,
-        &device_slots,
-        packed_index,
-    )?;
+    let mut bootstrap = BootstrapBuilder::new(&mut inodes)
+        .epoch(epoch)
+        .device_slots(&device_slots)
+        .z_erofs(z_cfgs, packed_index)
+        .build()?;
     drop(inodes);
 
     let footer =
@@ -533,7 +531,10 @@ fn finish_image<W: Write>(
     };
     let device_slots = [ErofsDeviceSlot::with_blob_id(blob_blocks, &blob_id)?];
     set_root_prefetch_blobs_xattr(&mut inodes[0], &[1])?;
-    let bootstrap_bytes = render_bootstrap(&mut inodes, epoch, &device_slots)?;
+    let bootstrap_bytes = BootstrapBuilder::new(&mut inodes)
+        .epoch(epoch)
+        .device_slots(&device_slots)
+        .build()?;
     // Nothing after rendering reads the inode tree (the standalone bootstrap
     // is patched from the rendered bytes), so free its tens of MiB before
     // final assembly.

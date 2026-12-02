@@ -2,8 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use nydus_core::build::bootstrap::{
-    fit_z_devices_past_bootstrap, place_z_device_slots, render_flattened_bootstrap,
-    render_flattened_bootstrap_to, render_z_device_bootstrap, ZRelocation,
+    fit_z_devices_past_bootstrap, place_z_device_slots, BootstrapBuilder, ZRelocation,
     FLATTENED_BLOB_ALIGNMENT,
 };
 use nydus_core::build::inode::{
@@ -384,7 +383,11 @@ pub fn merge_sources_to_bootstrap_writer(
     let prefetch_blob_indexes = (1..=blob_count).collect::<Vec<_>>();
     set_root_prefetch_blobs_xattr(&mut inodes[0], &prefetch_blob_indexes)?;
 
-    render_flattened_bootstrap_to(writer, &mut inodes, epoch, &device_slots)?;
+    BootstrapBuilder::new(&mut inodes)
+        .epoch(epoch)
+        .device_slots(&device_slots)
+        .flattened()
+        .write_to(writer)?;
     Ok(())
 }
 
@@ -539,8 +542,11 @@ fn merge_z_sources_to_bootstrap_writer(
     };
 
     fit_z_devices_past_bootstrap(&mut inodes, epoch, &mut device_slots)?;
-    let bootstrap =
-        render_z_device_bootstrap(&mut inodes, epoch, z_cfgs, &device_slots, packed_index)?;
+    let bootstrap = BootstrapBuilder::new(&mut inodes)
+        .epoch(epoch)
+        .device_slots(&device_slots)
+        .z_erofs(z_cfgs, packed_index)
+        .build()?;
     writer
         .write_all(&bootstrap)
         .context("failed to write merged bootstrap")?;
@@ -671,9 +677,17 @@ pub(crate) fn rewrite_bootstrap_with_ondemand_blob(
             .ok_or_else(|| Error::Overflow("z device byte range overflow".to_string()))?;
         place_z_device_slots(&mut device_slots[blob_infos.len()..], end)?;
         fit_z_devices_past_bootstrap(&mut inodes, epoch, &mut device_slots)?;
-        return render_z_device_bootstrap(&mut inodes, epoch, cfgs, &device_slots, packed_index);
+        return BootstrapBuilder::new(&mut inodes)
+            .epoch(epoch)
+            .device_slots(&device_slots)
+            .z_erofs(cfgs, packed_index)
+            .build();
     }
-    render_flattened_bootstrap(&mut inodes, epoch, &device_slots)
+    BootstrapBuilder::new(&mut inodes)
+        .epoch(epoch)
+        .device_slots(&device_slots)
+        .flattened()
+        .build()
 }
 
 fn register_blobs(
@@ -1220,7 +1234,7 @@ mod tests {
 
     #[test]
     fn merge_and_optimize_reselect_epoch_and_reencode_parent_inodes() {
-        use nydus_core::build::bootstrap::render_bootstrap;
+        use nydus_core::build::bootstrap::BootstrapBuilder;
         use nydus_core::build::inode::{ChildRef, InodeInfo};
         use nydus_format::erofs::{
             EROFS_INODE_COMPACT_SIZE, EROFS_INODE_FLAT_INLINE, EROFS_INODE_FLAT_PLAIN,
@@ -1306,7 +1320,11 @@ mod tests {
             }
             let slots = [ErofsDeviceSlot::with_blob_id(0, &[0x11; 32]).unwrap()];
             let parent = directory.path().join("parent");
-            let parent_bytes = render_bootstrap(&mut inodes, 100, &slots).unwrap();
+            let parent_bytes = BootstrapBuilder::new(&mut inodes)
+                .epoch(100)
+                .device_slots(&slots)
+                .build()
+                .unwrap();
             fs::write(&parent, &parent_bytes).unwrap();
             let blob_writer = crate::build::plain_blob_writer(Vec::new(), EROFS_BLOCK_SIZE);
             let full_blob_id = FullBlob::new(&[])
@@ -1958,7 +1976,11 @@ mod tests {
         }
         assert_eq!(directories, 3);
 
-        let merged_bytes = render_flattened_bootstrap(&mut merged, 0, &device_slots).unwrap();
+        let merged_bytes = BootstrapBuilder::new(&mut merged)
+            .device_slots(&device_slots)
+            .flattened()
+            .build()
+            .unwrap();
         let merged_path = dir.path().join("merged.bootstrap");
         fs::write(&merged_path, merged_bytes).unwrap();
         let reader = ErofsReader::open_metadata_only(&merged_path).unwrap();

@@ -748,12 +748,9 @@ impl<'a, W: Write> TreeNode<FsBuildContext<'a, W>> for FsTreeNode {
     }
 }
 
-/// Serialize an inode (header, xattrs, chunk indexes and inline tail) to bytes.
-pub(crate) fn serialize_inode(inode: &InodeInfo, epoch: u64) -> Result<Vec<u8>> {
-    serialize_inode_remapped(inode, epoch, None)
-}
-
-pub(crate) fn serialize_inode_remapped(
+/// Serializes an inode (header, xattrs, chunk indexes, and inline tail) to
+/// bytes, optionally remapping chunk device IDs through `device_ids`.
+pub(crate) fn serialize_inode(
     inode: &InodeInfo,
     epoch: u64,
     device_ids: Option<&[u16]>,
@@ -1384,7 +1381,7 @@ mod tests {
 
     #[test]
     fn no_xattr_is_tracked_during_flattening_and_preserved_by_rendering() {
-        use crate::build::bootstrap::{render_bootstrap, render_flattened_bootstrap};
+        use crate::build::bootstrap::BootstrapBuilder;
         use crate::ErofsReader;
 
         let directory = tempfile::tempdir().unwrap();
@@ -1451,9 +1448,12 @@ mod tests {
                     set_root_prefetch_blobs_xattr(&mut inodes[0], &[1]).unwrap();
                 }
                 let bytes = if flattened {
-                    render_flattened_bootstrap(&mut inodes, 0, &[]).unwrap()
+                    BootstrapBuilder::new(&mut inodes)
+                        .flattened()
+                        .build()
+                        .unwrap()
                 } else {
-                    render_bootstrap(&mut inodes, 0, &[]).unwrap()
+                    BootstrapBuilder::new(&mut inodes).build().unwrap()
                 };
                 fs::write(&path, bytes).unwrap();
                 let reader = ErofsReader::open_metadata_only(&path).unwrap();
@@ -1518,13 +1518,13 @@ mod tests {
         let mut inode = root_inode_with_xattrs(Vec::new());
         inode.mtime = 100;
         for epoch in [0, 99, 101] {
-            assert!(serialize_inode(&inode, epoch).is_err());
+            assert!(serialize_inode(&inode, epoch, None).is_err());
         }
-        assert!(serialize_inode(&inode, 100).is_ok());
+        assert!(serialize_inode(&inode, 100, None).is_ok());
         inode.mtime_nsec = 1;
-        assert!(serialize_inode(&inode, 100).is_err());
+        assert!(serialize_inode(&inode, 100, None).is_err());
         inode.is_extended = true;
-        let bytes = serialize_inode(&inode, 0).unwrap();
+        let bytes = serialize_inode(&inode, 0, None).unwrap();
         let parsed = ErofsInode::from_bytes(&bytes).unwrap();
         assert_eq!(parsed.mtime(0), 100);
         assert_eq!(parsed.mtime_nsec(0), 1);
@@ -1544,7 +1544,7 @@ mod tests {
                     inline_tail: Vec::new(),
                     parent_nid: 0,
                 };
-                let encoded = serialize_inode(&inode, 0);
+                let encoded = serialize_inode(&inode, 0, None);
                 if address <= u32::MAX as u64 {
                     let bytes = encoded.unwrap();
                     let parsed = ErofsInode::from_bytes(&bytes).unwrap();
@@ -1558,7 +1558,7 @@ mod tests {
                     startblk: address,
                 };
                 assert_eq!(
-                    serialize_inode(&inode, 0).is_ok(),
+                    serialize_inode(&inode, 0, None).is_ok(),
                     address <= u32::MAX as u64
                 );
             }
@@ -1584,7 +1584,7 @@ mod tests {
             value: b"value".to_vec(),
         }]);
 
-        let bytes = serialize_inode(&inode, 0).unwrap();
+        let bytes = serialize_inode(&inode, 0, None).unwrap();
         let parsed = ErofsInode::from_bytes(&bytes).unwrap();
         let entry_offset = parsed.header_size() + EROFS_XATTR_IBODY_HEADER_SIZE;
 
@@ -1611,7 +1611,7 @@ mod tests {
             value: vec![0; value_len],
         };
         let icount = |xattrs: Vec<XattrEntry>| {
-            serialize_inode(&root_inode_with_xattrs(xattrs), 0)
+            serialize_inode(&root_inode_with_xattrs(xattrs), 0, None)
                 .map(|bytes| ErofsInode::from_bytes(&bytes).unwrap().xattr_icount())
         };
 
