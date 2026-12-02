@@ -18,12 +18,12 @@ func TestNewDriver(t *testing.T) {
 	tests := []struct {
 		name   string
 		driver string
-		expect func(t *testing.T, driver Driver, err error)
+		expect func(t *testing.T, driver driver, err error)
 	}{
 		{
 			name:   "fuse driver",
 			driver: config.DriverFUSE,
-			expect: func(t *testing.T, driver Driver, err error) {
+			expect: func(t *testing.T, driver driver, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				assert.Equal(config.DriverFUSE, driver.Name())
@@ -32,7 +32,7 @@ func TestNewDriver(t *testing.T) {
 		{
 			name:   "unsupported driver",
 			driver: "virtiofs",
-			expect: func(t *testing.T, driver Driver, err error) {
+			expect: func(t *testing.T, driver driver, err error) {
 				assert := assert.New(t)
 				assert.EqualError(err, `unsupported driver "virtiofs"`)
 				assert.Nil(driver)

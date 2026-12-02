@@ -42,7 +42,7 @@ func (s *snapshotter) CommittedBlobs(ctx context.Context) (map[string]struct{}, 
 	for _, dir := range dirs {
 		// A bootstrap layer without a readable image dir never starts a
 		// daemon, and must not stop GC of every other blob.
-		ids, err := nydusfs.NewBootstrapLayer(dir).Blobs()
+		ids, err := nydusfs.BootstrapBlobs(dir)
 		if err != nil {
 			log.G(ctx).WithError(err).WithField("path", dir).Warn("skip unreadable bootstrap layer")
 			continue

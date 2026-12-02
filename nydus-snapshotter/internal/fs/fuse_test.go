@@ -28,19 +28,19 @@ const (
 func TestFuseDriver_Args(t *testing.T) {
 	tests := []struct {
 		name   string
-		daemon *Daemon
+		daemon *nydusDaemon
 		expect func(t *testing.T, args []string)
 	}{
 		{
 			name: "nydus fuse arguments",
-			daemon: &Daemon{
-				Record: &store.Daemon{
+			daemon: &nydusDaemon{
+				record: &store.Daemon{
 					BootstrapPath: "/var/lib/nydus-snapshotter/nydusd/ab/image.boot",
 					Mountpoint:    "/var/lib/nydus-snapshotter/nydusd/ab/mnt",
 					SocketPath:    "/run/nydus-snapshotter/nydusd/ab.sock",
 				},
-				ConfigPath: "/run/nydus-snapshotter/nydusd/ab/config.yaml",
-				LogLevel:   "debug",
+				configPath: "/run/nydus-snapshotter/nydusd/ab/config.yaml",
+				logLevel:   "debug",
 				id:         "abcdef0123456789",
 			},
 			expect: func(t *testing.T, args []string) {
@@ -163,15 +163,15 @@ func TestFuseDriver_Mounted(t *testing.T) {
 				}
 			})
 
-			d := &Daemon{Record: &store.Daemon{Mountpoint: mountpoint}}
+			d := &nydusDaemon{record: &store.Daemon{Mountpoint: mountpoint}}
 			if tc.symlink {
 				link := filepath.Join(t.TempDir(), "root")
-				assert.NoError(t, os.Symlink(filepath.Dir(d.Record.Mountpoint), link))
-				d.Record.Mountpoint = filepath.Join(link, filepath.Base(d.Record.Mountpoint))
+				assert.NoError(t, os.Symlink(filepath.Dir(d.record.Mountpoint), link))
+				d.record.Mountpoint = filepath.Join(link, filepath.Base(d.record.Mountpoint))
 			}
 
 			if tc.missing {
-				d.Record.Mountpoint = filepath.Join(d.Record.Mountpoint, "missing", "mnt")
+				d.record.Mountpoint = filepath.Join(d.record.Mountpoint, "missing", "mnt")
 			}
 
 			mounted, err := (&fuseDriver{}).Mounted(d)
@@ -187,11 +187,11 @@ func TestFuseDriver_Unmount(t *testing.T) {
 		mounts  int
 		missing bool
 		tooLong bool
-		expect  func(t *testing.T, d *Daemon, err error)
+		expect  func(t *testing.T, d *nydusDaemon, err error)
 	}{
 		{
 			name: "nothing mounted",
-			expect: func(t *testing.T, d *Daemon, err error) {
+			expect: func(t *testing.T, d *nydusDaemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
 			},
@@ -199,7 +199,7 @@ func TestFuseDriver_Unmount(t *testing.T) {
 		{
 			name:    "missing mountpoint",
 			missing: true,
-			expect: func(t *testing.T, d *Daemon, err error) {
+			expect: func(t *testing.T, d *nydusDaemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
 			},
@@ -208,7 +208,7 @@ func TestFuseDriver_Unmount(t *testing.T) {
 			name:   "detach a fuse mount without a server",
 			fstype: mockFuseFSType,
 			mounts: 1,
-			expect: func(t *testing.T, d *Daemon, err error) {
+			expect: func(t *testing.T, d *nydusDaemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				mounted, err := (&fuseDriver{}).Mounted(d)
@@ -220,10 +220,10 @@ func TestFuseDriver_Unmount(t *testing.T) {
 			name:   "detach stacked mounts",
 			fstype: "tmpfs",
 			mounts: 2,
-			expect: func(t *testing.T, d *Daemon, err error) {
+			expect: func(t *testing.T, d *nydusDaemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				mounted, err := mountinfo.Mounted(d.Record.Mountpoint)
+				mounted, err := mountinfo.Mounted(d.record.Mountpoint)
 				assert.NoError(err)
 				assert.False(mounted)
 			},
@@ -231,7 +231,7 @@ func TestFuseDriver_Unmount(t *testing.T) {
 		{
 			name:    "mountpoint that is no path",
 			tooLong: true,
-			expect: func(t *testing.T, d *Daemon, err error) {
+			expect: func(t *testing.T, d *nydusDaemon, err error) {
 				assert := assert.New(t)
 				assert.ErrorContains(err, "unmount ")
 				assert.ErrorIs(err, unix.ENAMETOOLONG)
@@ -276,13 +276,13 @@ func TestFuseDriver_Unmount(t *testing.T) {
 				}
 			})
 
-			d := &Daemon{Record: &store.Daemon{Mountpoint: mountpoint}}
+			d := &nydusDaemon{record: &store.Daemon{Mountpoint: mountpoint}}
 			if tc.missing {
-				assert.NoError(t, os.Remove(d.Record.Mountpoint))
+				assert.NoError(t, os.Remove(d.record.Mountpoint))
 			}
 
 			if tc.tooLong {
-				d.Record.Mountpoint = filepath.Join(d.Record.Mountpoint, strings.Repeat("a", unix.PathMax))
+				d.record.Mountpoint = filepath.Join(d.record.Mountpoint, strings.Repeat("a", unix.PathMax))
 			}
 
 			tc.expect(t, d, (&fuseDriver{}).Unmount(d))

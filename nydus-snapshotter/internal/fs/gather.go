@@ -59,7 +59,7 @@ func (f *fileSystem) Gather() ([]*dto.MetricFamily, error) {
 		scraped[i] = families
 	})
 
-	merged := map[string]*dto.MetricFamily{}
+	merged := make(map[string]*dto.MetricFamily)
 	for i, families := range scraped {
 		f.mergeMetricFamilies(merged, families, records[i])
 	}
@@ -74,15 +74,15 @@ func (f *fileSystem) Gather() ([]*dto.MetricFamily, error) {
 // metric labelled with the chain ID and the image of the daemon.
 func (f *fileSystem) mergeMetricFamilies(merged, families map[string]*dto.MetricFamily, record *store.Daemon) {
 	for name, family := range families {
-		into, ok := merged[name]
+		mergedFamily, ok := merged[name]
 		if !ok {
-			into = &dto.MetricFamily{Name: family.Name, Help: family.Help, Type: family.Type}
-			merged[name] = into
+			mergedFamily = &dto.MetricFamily{Name: family.Name, Help: family.Help, Type: family.Type}
+			merged[name] = mergedFamily
 		}
 
 		// Daemons of two nydus versions may disagree on a family; the first
 		// one read defines it.
-		if into.GetType() != family.GetType() {
+		if mergedFamily.GetType() != family.GetType() {
 			continue
 		}
 
@@ -94,7 +94,7 @@ func (f *fileSystem) mergeMetricFamilies(merged, families map[string]*dto.Metric
 			slices.SortFunc(metric.Label, func(a, b *dto.LabelPair) int {
 				return cmp.Compare(a.GetName(), b.GetName())
 			})
-			into.Metric = append(into.Metric, metric)
+			mergedFamily.Metric = append(mergedFamily.Metric, metric)
 		}
 	}
 }

@@ -18,11 +18,13 @@ import (
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd"
 )
 
-// reloadTimeout bounds applying the cgroup limits of a reloaded config.
-const reloadTimeout = time.Minute
+const (
+	// reloadTimeout bounds applying the cgroup limits of a reloaded config.
+	reloadTimeout = time.Minute
 
-// usecPerPercent is the CPU time per second of 1% of one CPU: 10ms.
-const usecPerPercent = 10_000
+	// usecPerPercent is the CPU time per second of 1% of one CPU: 10ms.
+	usecPerPercent = 10_000
+)
 
 // Reload switches to a reloaded config: its cgroup limits apply now, the
 // rest to daemons started later.
@@ -43,12 +45,18 @@ func (f *fileSystem) applyCgroupLimits(ctx context.Context) error {
 
 	cfg := f.cfg.Load()
 	deferred, err := f.startDaemonSlice(ctx, cfg)
-	if err == nil {
-		err = f.limitDaemons(ctx, cfg)
+	if err != nil {
+		f.limitsDeferred.Store(true)
+		return err
 	}
-	f.limitsDeferred.Store(deferred || err != nil)
 
-	return err
+	if err := f.limitDaemons(ctx, cfg); err != nil {
+		f.limitsDeferred.Store(true)
+		return err
+	}
+
+	f.limitsDeferred.Store(deferred)
+	return nil
 }
 
 // startDaemonSlice starts the daemon slice with the total budget of cfg. It

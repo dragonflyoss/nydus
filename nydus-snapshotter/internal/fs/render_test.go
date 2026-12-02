@@ -196,14 +196,14 @@ func TestFileSystem_renderDaemonConfig(t *testing.T) {
 		cas           []string
 		prefetchScope string
 		mock          func(m *keychainmocks.MockKeychainMockRecorder)
-		prepare       func(t *testing.T, cfg *config.Config, hostDir string, d *Daemon)
-		expect        func(t *testing.T, d *Daemon, rendered map[string]any, err error)
+		prepare       func(t *testing.T, cfg *config.Config, hostDir string, d *nydusDaemon)
+		expect        func(t *testing.T, d *nydusDaemon, rendered map[string]any, err error)
 	}{
 		{
 			name:          "label prefetch scope and one ca",
 			cas:           []string{"ca.crt"},
 			prefetchScope: "none",
-			expect: func(t *testing.T, d *Daemon, rendered map[string]any, err error) {
+			expect: func(t *testing.T, d *nydusDaemon, rendered map[string]any, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				assert.Equal("none", rendered["prefetch"].(map[string]any)["scope"])
@@ -214,7 +214,7 @@ func TestFileSystem_renderDaemonConfig(t *testing.T) {
 		{
 			name: "configured prefetch scope and a bundle of cas",
 			cas:  []string{"a.crt", "b.crt"},
-			expect: func(t *testing.T, d *Daemon, rendered map[string]any, err error) {
+			expect: func(t *testing.T, d *nydusDaemon, rendered map[string]any, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				assert.Equal(config.DefaultNydusdPrefetchScope, rendered["prefetch"].(map[string]any)["scope"])
@@ -222,19 +222,19 @@ func TestFileSystem_renderDaemonConfig(t *testing.T) {
 				bundle, err := os.ReadFile(tls["ca_cert"].(string))
 				assert.NoError(err)
 				assert.Equal("a.crt\nb.crt\n", string(bundle))
-				assert.Equal(d.RuntimeDir, filepath.Dir(tls["ca_cert"].(string)))
+				assert.Equal(d.runtimeDir, filepath.Dir(tls["ca_cert"].(string)))
 			},
 		},
 		{
 			name: "registry host config that is invalid",
 			mock: func(m *keychainmocks.MockKeychainMockRecorder) {},
-			prepare: func(t *testing.T, cfg *config.Config, hostDir string, d *Daemon) {
+			prepare: func(t *testing.T, cfg *config.Config, hostDir string, d *nydusDaemon) {
 				assert.NoError(t, os.WriteFile(filepath.Join(hostDir, "hosts.toml"), []byte("server = ["), 0o644))
 			},
-			expect: func(t *testing.T, d *Daemon, rendered map[string]any, err error) {
+			expect: func(t *testing.T, d *nydusDaemon, rendered map[string]any, err error) {
 				assert := assert.New(t)
 				assert.ErrorContains(err, "hosts.toml")
-				assert.NoFileExists(d.ConfigPath)
+				assert.NoFileExists(d.configPath)
 			},
 		},
 		{
@@ -242,31 +242,31 @@ func TestFileSystem_renderDaemonConfig(t *testing.T) {
 			mock: func(m *keychainmocks.MockKeychainMockRecorder) {
 				m.Resolve(gomock.Any(), gomock.Any()).Return("", errors.New("foo")).Times(1)
 			},
-			expect: func(t *testing.T, d *Daemon, rendered map[string]any, err error) {
+			expect: func(t *testing.T, d *nydusDaemon, rendered map[string]any, err error) {
 				assert := assert.New(t)
 				assert.EqualError(err, "resolve credential of registry.example.com/team/app:v1-nydus-v3: foo")
-				assert.NoFileExists(d.ConfigPath)
+				assert.NoFileExists(d.configPath)
 			},
 		},
 		{
 			name: "ca that cannot be read",
 			cas:  []string{"a.crt"},
-			prepare: func(t *testing.T, cfg *config.Config, hostDir string, d *Daemon) {
+			prepare: func(t *testing.T, cfg *config.Config, hostDir string, d *nydusDaemon) {
 				assert.NoError(t, os.Symlink("missing", filepath.Join(hostDir, "b.crt")))
 			},
-			expect: func(t *testing.T, d *Daemon, rendered map[string]any, err error) {
+			expect: func(t *testing.T, d *nydusDaemon, rendered map[string]any, err error) {
 				assert := assert.New(t)
 				assert.ErrorContains(err, "read ca ")
 				assert.ErrorIs(err, os.ErrNotExist)
-				assert.NoFileExists(d.ConfigPath)
+				assert.NoFileExists(d.configPath)
 			},
 		},
 		{
 			name: "runtime dir that does not exist",
-			prepare: func(t *testing.T, cfg *config.Config, hostDir string, d *Daemon) {
-				assert.NoError(t, os.Remove(d.RuntimeDir))
+			prepare: func(t *testing.T, cfg *config.Config, hostDir string, d *nydusDaemon) {
+				assert.NoError(t, os.Remove(d.runtimeDir))
 			},
-			expect: func(t *testing.T, d *Daemon, rendered map[string]any, err error) {
+			expect: func(t *testing.T, d *nydusDaemon, rendered map[string]any, err error) {
 				assert := assert.New(t)
 				assert.ErrorIs(err, os.ErrNotExist)
 			},
@@ -274,10 +274,10 @@ func TestFileSystem_renderDaemonConfig(t *testing.T) {
 		{
 			name: "runtime dir that does not exist for a bundle of cas",
 			cas:  []string{"a.crt", "b.crt"},
-			prepare: func(t *testing.T, cfg *config.Config, hostDir string, d *Daemon) {
-				assert.NoError(t, os.Remove(d.RuntimeDir))
+			prepare: func(t *testing.T, cfg *config.Config, hostDir string, d *nydusDaemon) {
+				assert.NoError(t, os.Remove(d.runtimeDir))
 			},
-			expect: func(t *testing.T, d *Daemon, rendered map[string]any, err error) {
+			expect: func(t *testing.T, d *nydusDaemon, rendered map[string]any, err error) {
 				assert := assert.New(t)
 				assert.ErrorIs(err, os.ErrNotExist)
 			},
@@ -340,7 +340,7 @@ func TestFileSystem_renderDaemonConfig(t *testing.T) {
 			id, err := daemonIDFromChainID(image.ChainID)
 			assert.NoError(t, err)
 			d := f.daemon(cfg, id)
-			assert.NoError(t, os.MkdirAll(d.RuntimeDir, 0o700))
+			assert.NoError(t, os.MkdirAll(d.runtimeDir, 0o700))
 			if tc.prepare != nil {
 				tc.prepare(t, cfg, hostDir, d)
 			}
@@ -348,7 +348,7 @@ func TestFileSystem_renderDaemonConfig(t *testing.T) {
 			err = f.renderDaemonConfig(t.Context(), cfg, d, ref, tc.prefetchScope)
 			rendered := map[string]any{}
 			if err == nil {
-				data, readErr := os.ReadFile(d.ConfigPath)
+				data, readErr := os.ReadFile(d.configPath)
 				assert.NoError(t, readErr)
 				assert.NoError(t, yaml.Unmarshal(data, &rendered))
 			}

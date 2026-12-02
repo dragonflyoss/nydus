@@ -27,7 +27,7 @@ var (
 	}
 )
 
-func TestBootstrapLayer_Blobs(t *testing.T) {
+func TestBootstrapBlobs(t *testing.T) {
 	tests := []struct {
 		name    string
 		files   []string
@@ -130,7 +130,7 @@ func TestBootstrapLayer_Blobs(t *testing.T) {
 				tc.prepare(t, fsDir)
 			}
 
-			blobs, err := NewBootstrapLayer(fsDir).Blobs()
+			blobs, err := BootstrapBlobs(fsDir)
 			tc.expect(t, blobs, err)
 		})
 	}
@@ -181,7 +181,7 @@ func TestBootstrapLayer_bootstrapPath(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fsDir := t.TempDir()
 			tc.prepare(t, fsDir)
-			path, err := NewBootstrapLayer(fsDir).bootstrapPath()
+			path, err := (&bootstrapLayer{fsDir: fsDir}).bootstrapPath()
 			tc.expect(t, fsDir, path, err)
 		})
 	}
@@ -321,7 +321,7 @@ func TestBootstrapLayer_linkBootstrap(t *testing.T) {
 				tc.prepare(t, src, dst)
 			}
 
-			err := NewBootstrapLayer(fsDir).linkBootstrap(dst)
+			err := (&bootstrapLayer{fsDir: fsDir}).linkBootstrap(dst)
 			tc.expect(t, src, dst, err)
 		})
 	}
@@ -375,7 +375,7 @@ func TestBootstrapLayer_seedCache(t *testing.T) {
 				assert.NoError(t, os.WriteFile(filepath.Join(cacheDir, name), []byte(content), 0o644))
 			}
 
-			tc.expect(t, cacheDir, NewBootstrapLayer(fsDir).seedCache(cacheDir, tc.blobs))
+			tc.expect(t, cacheDir, (&bootstrapLayer{fsDir: fsDir}).seedCache(cacheDir, tc.blobs))
 		})
 	}
 }
@@ -463,7 +463,7 @@ func TestBootstrapLayer_copyFile(t *testing.T) {
 				tc.prepare(t, src, dst)
 			}
 
-			tc.expect(t, dst, NewBootstrapLayer(fsDir).copyFile(src, dst))
+			tc.expect(t, dst, (&bootstrapLayer{fsDir: fsDir}).copyFile(src, dst))
 		})
 	}
 }

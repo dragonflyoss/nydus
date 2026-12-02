@@ -74,22 +74,22 @@ func TestPreheatCredential_renderOptions(t *testing.T) {
 	tests := []struct {
 		name       string
 		credential *PreheatCredential
-		expect     func(t *testing.T, opts *renderOptions)
+		expect     func(t *testing.T, opts renderOptions)
 	}{
 		{
 			name:       "basic credential",
 			credential: mockPreheatCredential,
-			expect: func(t *testing.T, opts *renderOptions) {
+			expect: func(t *testing.T, opts renderOptions) {
 				assert := assert.New(t)
-				assert.Equal(&renderOptions{auth: mockCredential}, opts)
+				assert.Equal(renderOptions{auth: mockCredential}, opts)
 			},
 		},
 		{
 			name:       "bearer token",
 			credential: mockPreheatToken,
-			expect: func(t *testing.T, opts *renderOptions) {
+			expect: func(t *testing.T, opts renderOptions) {
 				assert := assert.New(t)
-				assert.Equal(&renderOptions{registryToken: "token"}, opts)
+				assert.Equal(renderOptions{registryToken: "token"}, opts)
 			},
 		},
 	}
@@ -395,7 +395,9 @@ func TestFileSystem_Preheat(t *testing.T) {
 			f.cfg.Store(cfg)
 			image := &Image{ChainID: mockChainID, Ref: mockImageRef, BootstrapDir: filepath.Join(root, "bootstrap", "fs"), PrefetchScope: "all"}
 
-			f.preheats.pollInterval = time.Millisecond
+			prevPollInterval := preheatPollInterval
+			preheatPollInterval = time.Millisecond
+			t.Cleanup(func() { preheatPollInterval = prevPollInterval })
 			tc.mock(mockSystemd.EXPECT(), f)
 			if tc.running {
 				ctx, cancel := context.WithCancel(t.Context())
@@ -665,7 +667,8 @@ func TestFileSystem_recoverPreheats(t *testing.T) {
 			mock: func(m *systemdmocks.MockSystemdMockRecorder) {},
 			expect: func(t *testing.T, f *fileSystem) {
 				assert := assert.New(t)
-				assert.Empty(f.recoverPreheats(t.Context()))
+				f.recoverPreheats(t.Context())
+				assert.Empty(f.preheats.jobs)
 			},
 		},
 		{
@@ -678,15 +681,16 @@ func TestFileSystem_recoverPreheats(t *testing.T) {
 				assert := assert.New(t)
 				assert.NoError(f.recordPreheat(f.cfg.Load().PreheatRuntimeDir(mockID), mockPreheatRecord))
 				assert.NoError(f.writePreheatFile(filepath.Join(f.cfg.Load().PreheatRuntimeDir(mockID), preheatStateFile), mockPreheatRunning))
-				jobs := f.recoverPreheats(t.Context())
-				assert.Len(jobs, 1)
+				f.recoverPreheats(t.Context())
+				job := f.preheats.load(daemonID(mockID))
+				assert.NotNil(job)
 				preheat, err := f.StatPreheat(mockChainID)
 				assert.NoError(err)
 				assert.Equal(PreheatStateRunning, preheat.State)
 				assert.Equal(mockPreheatRunning.Blobs, preheat.Blobs)
 
 				assert.NoError(f.writePreheatFile(filepath.Join(f.cfg.Load().PreheatRuntimeDir(mockID), preheatStateFile), mockPreheatSucceeded))
-				f.runPreheat(t.Context(), jobs[0])
+				f.runPreheat(t.Context(), job)
 				assert.Nil(f.preheats.load(daemonID(mockID)))
 				preheat, err = f.StatPreheat(mockChainID)
 				assert.NoError(err)
@@ -715,7 +719,8 @@ func TestFileSystem_recoverPreheats(t *testing.T) {
 				assert.NoError(f.writePreheatFile(filepath.Join(f.cfg.Load().PreheatRuntimeDir(expired), preheatStateFile), &old))
 				assert.NoError(os.Mkdir(filepath.Join(cfg.PreheatRuntimesDir(), "foo"), 0o700))
 
-				assert.Empty(f.recoverPreheats(t.Context()))
+				f.recoverPreheats(t.Context())
+				assert.Empty(f.preheats.jobs)
 				preheat, err := f.StatPreheat(mockChainID)
 				assert.NoError(err)
 				assert.Equal(PreheatStateSucceeded, preheat.State)
@@ -741,7 +746,8 @@ func TestFileSystem_recoverPreheats(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem) {
 				assert := assert.New(t)
 				assert.NoError(f.recordPreheat(f.cfg.Load().PreheatRuntimeDir(mockID), mockPreheatRecord))
-				assert.Empty(f.recoverPreheats(t.Context()))
+				f.recoverPreheats(t.Context())
+				assert.Empty(f.preheats.jobs)
 				assert.DirExists(f.cfg.Load().PreheatRuntimeDir(mockID))
 			},
 		},
@@ -779,7 +785,9 @@ func TestFileSystem_recoverPreheats(t *testing.T) {
 			}
 			f.cfg.Store(cfg)
 
-			f.preheats.pollInterval = time.Millisecond
+			prevPollInterval := preheatPollInterval
+			preheatPollInterval = time.Millisecond
+			t.Cleanup(func() { preheatPollInterval = prevPollInterval })
 			tc.expect(t, f)
 		})
 	}

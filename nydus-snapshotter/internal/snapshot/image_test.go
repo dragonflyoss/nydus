@@ -34,7 +34,7 @@ func TestSnapshotter_NydusImage(t *testing.T) {
 				assert.NoError(err)
 				assert.Equal(mockBootstrapChainID, image.ChainID)
 				assert.Empty(image.Ref)
-				blobs, err := nydusfs.NewBootstrapLayer(image.BootstrapDir).Blobs()
+				blobs, err := nydusfs.BootstrapBlobs(image.BootstrapDir)
 				assert.NoError(err)
 				assert.Equal([]string{mockBlobID}, blobs)
 			},

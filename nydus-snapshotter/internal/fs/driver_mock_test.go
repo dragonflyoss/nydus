@@ -40,7 +40,7 @@ func (m *MockDriver) EXPECT() *MockDriverMockRecorder {
 }
 
 // Args mocks base method.
-func (m *MockDriver) Args(d *Daemon) []string {
+func (m *MockDriver) Args(d *nydusDaemon) []string {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "Args", d)
 	ret0, _ := ret[0].([]string)
@@ -54,7 +54,7 @@ func (mr *MockDriverMockRecorder) Args(d any) *gomock.Call {
 }
 
 // Mounted mocks base method.
-func (m *MockDriver) Mounted(d *Daemon) (bool, error) {
+func (m *MockDriver) Mounted(d *nydusDaemon) (bool, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "Mounted", d)
 	ret0, _ := ret[0].(bool)
@@ -83,7 +83,7 @@ func (mr *MockDriverMockRecorder) Name() *gomock.Call {
 }
 
 // Unmount mocks base method.
-func (m *MockDriver) Unmount(d *Daemon) error {
+func (m *MockDriver) Unmount(d *nydusDaemon) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "Unmount", d)
 	ret0, _ := ret[0].(error)

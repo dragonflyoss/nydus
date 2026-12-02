@@ -38,33 +38,34 @@ const (
 	limitNOFILE = 1048576
 )
 
-// Daemon is what a driver needs to know about the daemon it mounts for.
-type Daemon struct {
-	// Record is the daemon's record.
-	Record *store.Daemon
+// nydusDaemon is what a driver needs to know about the daemon it mounts for.
+type nydusDaemon struct {
+	// record is the daemon's record.
+	record *store.Daemon
 
-	// RootDir is the daemon's persistent directory, holding its bootstrap
+	// rootDir is the daemon's persistent directory, holding its bootstrap
 	// and its mountpoint.
-	RootDir string
+	rootDir string
 
-	// RuntimeDir is the daemon's tmpfs directory, holding its config.
-	RuntimeDir string
+	// runtimeDir is the daemon's tmpfs directory, holding its config.
+	runtimeDir string
 
-	// ConfigPath is the daemon's rendered config file.
-	ConfigPath string
+	// configPath is the daemon's rendered config file.
+	configPath string
 
-	// LogLevel is the daemon's log level.
-	LogLevel string
+	// logLevel is the daemon's log level.
+	logLevel string
 
 	// id identifies the daemon.
 	id daemonID
 }
 
 // daemon returns the paths of the daemon serving an image.
-func (f *fileSystem) daemon(cfg *config.Config, id daemonID) *Daemon {
-	rootDir, runtimeDir := cfg.DaemonRootDir(string(id)), cfg.DaemonRuntimeDir(string(id))
-	return &Daemon{
-		Record: &store.Daemon{
+func (f *fileSystem) daemon(cfg *config.Config, id daemonID) *nydusDaemon {
+	rootDir := cfg.DaemonRootDir(string(id))
+	runtimeDir := cfg.DaemonRuntimeDir(string(id))
+	return &nydusDaemon{
+		record: &store.Daemon{
 			ChainID:       id.ChainID(),
 			Driver:        f.driver.Name(),
 			BootstrapPath: filepath.Join(rootDir, bootstrapFile),
@@ -72,10 +73,10 @@ func (f *fileSystem) daemon(cfg *config.Config, id daemonID) *Daemon {
 			SocketPath:    cfg.DaemonSocketPath(string(id)),
 			Unit:          id.Unit(),
 		},
-		RootDir:    rootDir,
-		RuntimeDir: runtimeDir,
-		ConfigPath: filepath.Join(runtimeDir, "config.yaml"),
-		LogLevel:   cfg.Nydusd.Log.Level,
+		rootDir:    rootDir,
+		runtimeDir: runtimeDir,
+		configPath: filepath.Join(runtimeDir, "config.yaml"),
+		logLevel:   cfg.Nydusd.Log.Level,
 		id:         id,
 	}
 }
@@ -83,27 +84,27 @@ func (f *fileSystem) daemon(cfg *config.Config, id daemonID) *Daemon {
 // reuseDaemon returns the mountpoint of a running daemon once it answers. One
 // that does not answer may still serve containers, so it is reported
 // unavailable and never stopped here; Release stops it once unused.
-func (f *fileSystem) reuseDaemon(ctx context.Context, daemon *Daemon, image *Image) (string, error) {
+func (f *fileSystem) reuseDaemon(ctx context.Context, daemon *nydusDaemon, image *Image) (string, error) {
 	if err := f.checkDaemonReady(ctx, daemon); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return "", fmt.Errorf("check daemon %s: %w", daemon.Record.Unit, ctxErr)
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("check daemon %s: %w", daemon.record.Unit, ctx.Err())
 		}
 
 		// Only the class reaches containerd: a hung API's timeout would
 		// otherwise resolve to DeadlineExceeded.
-		return "", fmt.Errorf("daemon %s is not ready: %v: %w", daemon.Record.Unit, err, errdefs.ErrUnavailable) //nolint:errorlint // the cause is named, only the class is wrapped
+		return "", fmt.Errorf("daemon %s is not ready: %v: %w", daemon.record.Unit, err, errdefs.ErrUnavailable) //nolint:errorlint // the cause is named, only the class is wrapped
 	}
 
-	if err := f.recordRunningDaemon(ctx, daemon.Record, image); err != nil {
+	if err := f.recordRunningDaemon(ctx, daemon.record, image); err != nil {
 		return "", err
 	}
 
-	return daemon.Record.Mountpoint, nil
+	return daemon.record.Mountpoint, nil
 }
 
 // startDaemon prepares the daemon's files, renders its config and starts its
 // unit, whose startDaemon job ends once the daemon reports ready.
-func (f *fileSystem) startDaemon(ctx context.Context, cfg *config.Config, daemon *Daemon, ref *registry.Reference, image *Image) error {
+func (f *fileSystem) startDaemon(ctx context.Context, cfg *config.Config, daemon *nydusDaemon, ref *registry.Reference, image *Image) error {
 	// Hold off cache GC until the record protects the blobs; a running
 	// daemon's blobs are protected by its record alone.
 	f.startLock.Lock()
@@ -125,24 +126,24 @@ func (f *fileSystem) startDaemon(ctx context.Context, cfg *config.Config, daemon
 	// The unit is Type=notify: its start job ends once the daemon sent
 	// READY=1, or fails when the daemon exits or the start timeout passes.
 	if err := f.systemd.StartTransientUnit(ctx, unit); err != nil {
-		return fmt.Errorf("%w, see journalctl -u %s", err, daemon.Record.Unit)
+		return fmt.Errorf("%w, see journalctl -u %s", err, daemon.record.Unit)
 	}
 
 	// Check once what ready stands for, so a daemon that reported it without
 	// its mount or its API fails here and not under a container.
 	if err := f.checkDaemonReady(ctx, daemon); err != nil {
-		return fmt.Errorf("daemon %s reported ready but is not: %w", daemon.Record.Unit, err)
+		return fmt.Errorf("daemon %s reported ready but is not: %w", daemon.record.Unit, err)
 	}
 
-	if err := f.identifyDaemon(ctx, daemon.Record); err != nil {
+	if err := f.identifyDaemon(ctx, daemon.record); err != nil {
 		return err
 	}
 
-	if err := f.store.PutDaemon(daemon.Record); err != nil {
+	if err := f.store.PutDaemon(daemon.record); err != nil {
 		return fmt.Errorf("record daemon: %w", err)
 	}
 
-	if err := f.recordBlobUsage(daemon.Record.Blobs); err != nil {
+	if err := f.recordBlobUsage(daemon.record.Blobs); err != nil {
 		log.G(ctx).WithError(err).Warn("record blob usage")
 	}
 
@@ -151,16 +152,16 @@ func (f *fileSystem) startDaemon(ctx context.Context, cfg *config.Config, daemon
 
 // prepareDaemon cleans up what a dead daemon left behind, links the bootstrap,
 // seeds the cache and records the daemon.
-func (f *fileSystem) prepareDaemon(cfg *config.Config, daemon *Daemon, ref *registry.Reference, image *Image) error {
+func (f *fileSystem) prepareDaemon(cfg *config.Config, daemon *nydusDaemon, ref *registry.Reference, image *Image) error {
 	if err := f.driver.Unmount(daemon); err != nil {
 		return err
 	}
 
-	if err := os.Remove(daemon.Record.SocketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(daemon.record.SocketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove stale api socket: %w", err)
 	}
 
-	for _, dir := range []string{daemon.RootDir, daemon.Record.Mountpoint, daemon.RuntimeDir} {
+	for _, dir := range []string{daemon.rootDir, daemon.record.Mountpoint, daemon.runtimeDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("create %s: %w", dir, err)
 		}
@@ -168,22 +169,22 @@ func (f *fileSystem) prepareDaemon(cfg *config.Config, daemon *Daemon, ref *regi
 
 	// Link the bootstrap so removing it from one containerd namespace cannot
 	// pull it from under a daemon serving another.
-	layer := NewBootstrapLayer(image.BootstrapDir)
-	if err := layer.linkBootstrap(daemon.Record.BootstrapPath); err != nil {
+	layer := &bootstrapLayer{fsDir: image.BootstrapDir}
+	if err := layer.linkBootstrap(daemon.record.BootstrapPath); err != nil {
 		return err
 	}
 
-	if err := layer.describeImage(daemon.Record, ref); err != nil {
+	if err := layer.describeImage(daemon.record, ref); err != nil {
 		return err
 	}
 
-	if err := layer.seedCache(cfg.CacheDir(), daemon.Record.Blobs); err != nil {
+	if err := layer.seedCache(cfg.CacheDir(), daemon.record.Blobs); err != nil {
 		return err
 	}
 
 	// Record the daemon before resolving its credential, so a secret change
 	// from now on reaches the daemon.
-	if err := f.store.PutDaemon(daemon.Record); err != nil {
+	if err := f.store.PutDaemon(daemon.record); err != nil {
 		return fmt.Errorf("record daemon: %w", err)
 	}
 
@@ -191,7 +192,7 @@ func (f *fileSystem) prepareDaemon(cfg *config.Config, daemon *Daemon, ref *regi
 }
 
 // daemonUnit returns the transient unit running a daemon.
-func (f *fileSystem) daemonUnit(cfg *config.Config, daemon *Daemon, ref *registry.Reference) (*systemd.Unit, error) {
+func (f *fileSystem) daemonUnit(cfg *config.Config, daemon *nydusDaemon, ref *registry.Reference) (*systemd.Unit, error) {
 	// Resolve the version the binary links to, so the unit names the binary
 	// it runs and an upgrade switching the link meanwhile cannot change it.
 	binary, err := filepath.EvalSymlinks(cfg.Nydusd.Binary)
@@ -200,7 +201,7 @@ func (f *fileSystem) daemonUnit(cfg *config.Config, daemon *Daemon, ref *registr
 	}
 
 	return &systemd.Unit{
-		Name:             daemon.Record.Unit,
+		Name:             daemon.record.Unit,
 		Description:      "nydus daemon of " + ref.Name,
 		Slice:            cfg.Cgroup.Slice,
 		ExecStart:        append([]string{binary}, f.driver.Args(daemon)...),
@@ -212,24 +213,24 @@ func (f *fileSystem) daemonUnit(cfg *config.Config, daemon *Daemon, ref *registr
 		OOMScoreAdjust:   oomScoreAdjust,
 		LimitNOFILE:      limitNOFILE,
 		SyslogIdentifier: "nydusd",
-		LogExtraFields:   []string{"NYDUS_CHAIN_ID=" + daemon.Record.ChainID},
+		LogExtraFields:   []string{"NYDUS_CHAIN_ID=" + daemon.record.ChainID},
 		Resources:        f.daemonResources(cfg),
 	}, nil
 }
 
 // checkDaemonReady returns nil when the daemon's mount is in place and its
 // API answers.
-func (f *fileSystem) checkDaemonReady(ctx context.Context, daemon *Daemon) error {
+func (f *fileSystem) checkDaemonReady(ctx context.Context, daemon *nydusDaemon) error {
 	mounted, err := f.driver.Mounted(daemon)
 	if err != nil {
 		return err
 	}
 
 	if !mounted {
-		return fmt.Errorf("%s is not mounted", daemon.Record.Mountpoint)
+		return fmt.Errorf("%s is not mounted", daemon.record.Mountpoint)
 	}
 
-	return f.newClient(daemon.Record.SocketPath).Ready(ctx)
+	return f.newClient(daemon.record.SocketPath).Ready(ctx)
 }
 
 // settledUnitState returns the unit's active state once it is neither
@@ -237,9 +238,13 @@ func (f *fileSystem) checkDaemonReady(ctx context.Context, daemon *Daemon) error
 func (f *fileSystem) settledUnitState(ctx context.Context, cfg *config.Config, unit string) (systemd.ActiveState, error) {
 	var state systemd.ActiveState
 	err := wait.PollUntilContextTimeout(ctx, pollInterval, cfg.Nydusd.MountTimeout, true, func(ctx context.Context) (bool, error) {
-		var err error
-		state, err = f.systemd.ActiveState(ctx, unit)
-		return state != systemd.ActiveStateActivating && state != systemd.ActiveStateDeactivating, err
+		current, err := f.systemd.ActiveState(ctx, unit)
+		if err != nil {
+			return false, err
+		}
+
+		state = current
+		return state != systemd.ActiveStateActivating && state != systemd.ActiveStateDeactivating, nil
 	})
 
 	return state, err
@@ -261,7 +266,8 @@ func (f *fileSystem) identifyDaemon(ctx context.Context, record *store.Daemon) e
 		return fmt.Errorf("identify daemon %s: %w", record.Unit, err)
 	}
 
-	record.Version, record.Capabilities = info.Version, info.Capabilities
+	record.Version = info.Version
+	record.Capabilities = info.Capabilities
 	log.G(ctx).WithFields(log.Fields{"unit": record.Unit, "version": info.Version, "git_commit": info.GitCommit, "capabilities": info.Capabilities}).Info("identified daemon")
 	return nil
 }
@@ -283,7 +289,7 @@ func (f *fileSystem) recordRunningDaemon(ctx context.Context, record *store.Daem
 		return err
 	}
 
-	if err := NewBootstrapLayer(image.BootstrapDir).describeImage(record, ref); err != nil {
+	if err := (&bootstrapLayer{fsDir: image.BootstrapDir}).describeImage(record, ref); err != nil {
 		return err
 	}
 
@@ -296,21 +302,21 @@ func (f *fileSystem) recordRunningDaemon(ctx context.Context, record *store.Daem
 
 // abortDaemonStart cleans up after a failed start, so no half started daemon or
 // record is left behind.
-func (f *fileSystem) abortDaemonStart(ctx context.Context, cfg *config.Config, daemon *Daemon) {
+func (f *fileSystem) abortDaemonStart(ctx context.Context, cfg *config.Config, daemon *nydusDaemon) {
 	// The request may be done by now, so the stop runs on a deadline of its
 	// own.
 	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), f.mountTimeout(cfg))
 	defer cancel()
 	if err := f.stopDaemon(stopCtx, daemon); err != nil {
-		log.G(ctx).WithError(err).WithField("unit", daemon.Record.Unit).Error("stop daemon after failed start")
+		log.G(ctx).WithError(err).WithField("unit", daemon.record.Unit).Error("stop daemon after failed start")
 	}
 }
 
 // stopDaemon stops a daemon, detaches what its mount left behind and removes
 // its files and record. The daemon unmounts on SIGTERM itself. Its logs stay
 // in the journal.
-func (f *fileSystem) stopDaemon(ctx context.Context, daemon *Daemon) error {
-	if err := f.systemd.StopUnit(ctx, daemon.Record.Unit); err != nil {
+func (f *fileSystem) stopDaemon(ctx context.Context, daemon *nydusDaemon) error {
+	if err := f.systemd.StopUnit(ctx, daemon.record.Unit); err != nil {
 		return err
 	}
 
@@ -320,7 +326,7 @@ func (f *fileSystem) stopDaemon(ctx context.Context, daemon *Daemon) error {
 
 	// Record when the blobs were last used; a daemon without a record has
 	// no blobs to record.
-	record, err := f.store.GetDaemon(daemon.Record.ChainID)
+	record, err := f.store.GetDaemon(daemon.record.ChainID)
 	if err != nil && !errdefs.IsNotFound(err) {
 		log.G(ctx).WithError(err).Warn("get daemon to record blob usage")
 	}
@@ -331,70 +337,54 @@ func (f *fileSystem) stopDaemon(ctx context.Context, daemon *Daemon) error {
 		}
 	}
 
-	for _, path := range []string{daemon.RootDir, daemon.RuntimeDir, daemon.Record.SocketPath} {
+	for _, path := range []string{daemon.rootDir, daemon.runtimeDir, daemon.record.SocketPath} {
 		if err := os.RemoveAll(path); err != nil {
 			return fmt.Errorf("remove %s: %w", path, err)
 		}
 	}
 
-	return f.store.DeleteDaemon(daemon.Record.ChainID)
+	return f.store.DeleteDaemon(daemon.record.ChainID)
 }
 
 // recordBlobUsage records that a daemon referencing the blobs started: one
 // more use, and now as the time they were last used.
 func (f *fileSystem) recordBlobUsage(ids []string) error {
-	f.blobsMu.Lock()
-	defer f.blobsMu.Unlock()
-
-	blobs, err := f.loadBlobs(ids)
-	if err != nil {
-		return err
-	}
-
 	now := time.Now().UTC()
-	for _, blob := range blobs {
+	return f.updateBlobs(ids, func(blob *store.Blob) {
 		blob.UsageCount++
 		blob.UpdatedAt = now
-	}
-
-	return f.store.PutBlobs(blobs)
+	})
 }
 
 // touchBlobs records now as the time the blobs were last used.
 func (f *fileSystem) touchBlobs(ids []string) error {
+	now := time.Now().UTC()
+	return f.updateBlobs(ids, func(blob *store.Blob) {
+		blob.UpdatedAt = now
+	})
+}
+
+// updateBlobs loads the blobs of ids (creating missing records), applies
+// update to each under blobsMu, and persists them in one transaction.
+func (f *fileSystem) updateBlobs(ids []string, update func(blob *store.Blob)) error {
 	f.blobsMu.Lock()
 	defer f.blobsMu.Unlock()
 
-	blobs, err := f.loadBlobs(ids)
-	if err != nil {
-		return err
-	}
-
-	now := time.Now().UTC()
-	for _, blob := range blobs {
-		blob.UpdatedAt = now
-	}
-
-	return f.store.PutBlobs(blobs)
-}
-
-// loadBlobs returns the blob of each ID, a new one for an ID without a
-// record. The caller holds blobsMu until it has put them.
-func (f *fileSystem) loadBlobs(ids []string) ([]*store.Blob, error) {
 	now := time.Now().UTC()
 	blobs := make([]*store.Blob, 0, len(ids))
 	for _, id := range ids {
 		blob, err := f.store.GetBlob(id)
 		if err != nil {
 			if !errdefs.IsNotFound(err) {
-				return nil, err
+				return err
 			}
 
 			blob = &store.Blob{ID: id, CreatedAt: now}
 		}
 
+		update(blob)
 		blobs = append(blobs, blob)
 	}
 
-	return blobs, nil
+	return f.store.PutBlobs(blobs)
 }
