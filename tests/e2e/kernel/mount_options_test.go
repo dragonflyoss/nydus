@@ -359,13 +359,19 @@ func TestMountOptionsAndExec(t *testing.T) {
 	t.Run("UserNamespaceUIDGIDAndACL", func(t *testing.T) {
 		t.Parallel()
 		// generic/317, 318: UID/GID mapping and POSIX ACL enforcement inside CLONE_NEWUSER.
-		mnt, _ := mountWithFlags(t, 0)
-		// Ensure all ancestor dirs up to root are traversable by host uid 1000 inside the userns.
-		for p := filepath.Dir(mnt); p != "/" && p != "."; p = filepath.Dir(p) {
-			_ = os.Chmod(p, 0o755)
-		}
+		// Stage the helper binary copy and EROFS mountpoint under /tmp (01777) so
+		// host uid 1000 inside the userns can traverse all ancestors even when
+		// $TMPDIR or the Go test build directory is under a 0700/0750 directory.
+		pubDir, err := os.MkdirTemp("/tmp", "nydus-userns-erofs-*")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.RemoveAll(pubDir) })
+		require.NoError(t, os.Chmod(pubDir, 0o755))
 
-		cmd := exec.Command(os.Args[0], "-test.run=^TestUsernsEROFSChildHelper$")
+		helperBin := copyTestBinaryForUserns(t, pubDir)
+		mnt := filepath.Join(pubDir, "mnt")
+		mountEROFSAt(t, mnt, img.Bootstrap, devices)
+
+		cmd := exec.Command(helperBin, "-test.run=^TestUsernsEROFSChildHelper$")
 		cmd.Env = append(os.Environ(), "NYDUS_USERNS_MNT="+mnt)
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			Cloneflags: unix.CLONE_NEWUSER,
@@ -519,6 +525,37 @@ func encodePOSIXACL(entries []struct {
 		binary.LittleEndian.PutUint32(buf[off+4:off+8], e.id)
 	}
 	return buf
+}
+
+func copyTestBinaryForUserns(t *testing.T, dir string) string {
+	t.Helper()
+	exe, err := os.Readlink("/proc/self/exe")
+	if err != nil {
+		exe = os.Args[0]
+	}
+	data, err := os.ReadFile(exe)
+	require.NoError(t, err)
+	dst := filepath.Join(dir, "kernel.test")
+	require.NoError(t, os.WriteFile(dst, data, 0o755))
+	return dst
+}
+
+func mountEROFSAt(t *testing.T, mnt, bootstrap string, devices []string) {
+	t.Helper()
+	losetup := env.LookPath(t, "losetup")
+	attach := func(path string) string {
+		dev := strings.TrimSpace(env.Run(t, losetup, "--find", "--show", "--read-only", path))
+		t.Cleanup(func() { _ = exec.Command(losetup, "--detach", dev).Run() })
+		return dev
+	}
+	primary := attach(bootstrap)
+	var opts []string
+	for _, d := range devices {
+		opts = append(opts, "device="+attach(d))
+	}
+	require.NoError(t, os.MkdirAll(mnt, 0o755))
+	t.Cleanup(func() { mount.Unmount(mnt) })
+	require.NoError(t, unix.Mount(primary, mnt, "erofs", unix.MS_RDONLY, strings.Join(opts, ",")))
 }
 
 // TestHugeSparseEROFS verifies fstests generic/466, 525, 694 on native

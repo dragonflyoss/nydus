@@ -337,11 +337,11 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 					withXattr(reg("capfile", "bin", 0o4755), "security.capability", capNetBind),
 					withXattr(reg("selinuxfile", "se", 0o2644), "security.selinux", "unconfined_u:object_r:default_t:s0\x00"),
 					withXattr(reg("aclfile", "acl", 0o644), "system.posix_acl_access", aclAccess),
-					tarEntry{hdr: tar.Header{Name: "caf\xe9-lo", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2, ModTime: mtime, Format: tar.FormatGNU}, body: []byte("lo")},
+					{hdr: tar.Header{Name: "caf\xe9-lo", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2, ModTime: mtime, Format: tar.FormatGNU}, body: []byte("lo")},
 				}, lowerBigDir...)...),
 				tarEntries(t, append([]tarEntry{
 					withXattr(dir("xdir/", 0o1755), "user.a", "updated", "user.b", "2"),
-					tarEntry{hdr: tar.Header{Name: "caf\xe9-hi", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2, ModTime: mtime, Format: tar.FormatGNU}, body: []byte("hi")},
+					{hdr: tar.Header{Name: "caf\xe9-hi", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2, ModTime: mtime, Format: tar.FormatGNU}, body: []byte("hi")},
 				}, upperBigDir...)...),
 			},
 			checkXattrs: true,

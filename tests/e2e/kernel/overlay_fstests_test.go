@@ -533,7 +533,7 @@ func TestOverlayCacheEviction(t *testing.T) {
 
 					// Concurrent copy-up + xattr + create/rename/unlink in upper.
 					if iter == 0 {
-						appendFile(t, filepath.Join(ov.merged, fmt.Sprintf("f%02d", id)), "W")
+						assert.NoError(t, appendFileErr(filepath.Join(ov.merged, fmt.Sprintf("f%02d", id)), "W"))
 					}
 					tmp1 := filepath.Join(ov.merged, fmt.Sprintf("w%d_%d_a", id, iter))
 					tmp2 := filepath.Join(ov.merged, fmt.Sprintf("w%d_%d_b", id, iter))
@@ -816,11 +816,19 @@ func TestOverlayNamespaceAndMount(t *testing.T) {
 		require.NoError(t, err)
 		assert.Len(t, e2, 1)
 
-		// overlay/026: trusted.overlay.* private xattrs rejected (EOPNOTSUPP on 5.15), trusted.overlay allowed.
+		// overlay/026: on Linux < 6.7 trusted.overlay.* private xattrs are rejected
+		// (EOPNOTSUPP/EPERM); on Linux >= 6.7 overlayfs escapes them as
+		// trusted.overlay.overlay.* on the upper backing file. In both versions,
+		// trusted.overlay (without trailing dot) is always allowed.
 		p := filepath.Join(ov.merged, "updir/xfile")
 		require.NoError(t, os.WriteFile(p, []byte("x"), 0o644))
 		xerr := unix.Lsetxattr(p, "trusted.overlay.opaque", []byte("y"), 0)
-		assert.True(t, errors.Is(xerr, unix.EOPNOTSUPP) || errors.Is(xerr, unix.EPERM), "expected EOPNOTSUPP/EPERM, got %v", xerr)
+		if xerr != nil {
+			assert.True(t, errors.Is(xerr, unix.EOPNOTSUPP) || errors.Is(xerr, unix.EPERM), "expected EOPNOTSUPP/EPERM, got %v", xerr)
+		} else {
+			assert.Equal(t, []byte("y"), fstest.Xattr(t, p, "trusted.overlay.opaque"))
+			assert.Equal(t, []byte("y"), fstest.Xattr(t, filepath.Join(ov.upper, "updir/xfile"), "trusted.overlay.overlay.opaque"))
+		}
 		assert.NoError(t, unix.Lsetxattr(p, "trusted.overlay", []byte("ok"), 0))
 		assert.Equal(t, []byte("ok"), fstest.Xattr(t, p, "trusted.overlay"))
 	})
@@ -925,6 +933,19 @@ func runAsUID(t *testing.T, uid, gid int, fn func() error) error {
 	return fn()
 }
 
+func appendFileErr(filePath, content string) error {
+	file, err := os.OpenFile(filePath, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return err
+	}
+	_, writeErr := file.WriteString(content)
+	closeErr := file.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
+}
+
 // TestOverlayRemainingFstests closes the remaining individual btrfs/fstests
 // overlay/* cases (overlay/001, 011, 012, 020, 024, 037, 039, 049, 057, 059,
 // 069, 083) on erofs-lz4 lowerdirs.
@@ -946,7 +967,7 @@ func TestOverlayRemainingFstests(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(src, "dir/b"), []byte("b"), 0o644))
 		})
 		_, l1 := buildCustomEROFS(t, "ov011_l1", func(src string) {
-			require.NoError(t, unix.Mknod(filepath.Join(src, "victim"), unix.S_IFCHR|0o000, int(unix.Mkdev(0, 0))))
+			require.NoError(t, unix.Mknod(filepath.Join(src, "victim"), unix.S_IFCHR, int(unix.Mkdev(0, 0))))
 			require.NoError(t, os.MkdirAll(filepath.Join(src, "dir"), 0o755))
 			require.NoError(t, unix.Lsetxattr(filepath.Join(src, "dir"), "trusted.overlay.opaque", []byte("y"), 0))
 			require.NoError(t, os.WriteFile(filepath.Join(src, "dir/c"), []byte("c"), 0o644))
@@ -1008,21 +1029,29 @@ func TestOverlayRemainingFstests(t *testing.T) {
 		t.Parallel()
 		// overlay/020: mounting overlayfs with userxattr inside CLONE_NEWUSER|CLONE_NEWNS
 		// over an RO erofs-lz4 lowerdir and performing copy-up.
-		_, lower := buildCustomEROFS(t, "ov020", func(src string) {
-			require.NoError(t, os.WriteFile(filepath.Join(src, "f"), []byte("lower-userns"), 0o644))
-			require.NoError(t, os.Lchown(filepath.Join(src, "f"), 1000, 1000))
-		})
-		workRoot := env.WorkDir(t)
-		for _, start := range []string{workRoot, lower} {
-			for p := start; p != "/" && p != "."; p = filepath.Dir(p) {
-				_ = os.Chmod(p, 0o755)
-			}
-		}
-		subBase := filepath.Join(workRoot, "ns_rw")
+		// Stage helper binary, EROFS lower mountpoint, and upper/work/merged base
+		// under /tmp (01777) so host uid 1000 can traverse all ancestors on CI.
+		pubDir, err := os.MkdirTemp("/tmp", "nydus-userns-ovl-*")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.RemoveAll(pubDir) })
+		require.NoError(t, os.Chmod(pubDir, 0o755))
+
+		imgDir := filepath.Join(env.WorkDir(t), "ov020")
+		srcDir := filepath.Join(imgDir, "src")
+		require.NoError(t, os.MkdirAll(srcDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(srcDir, "f"), []byte("lower-userns"), 0o644))
+		require.NoError(t, os.Lchown(filepath.Join(srcDir, "f"), 1000, 1000))
+		img := fixture.BuildImage(t, imgDir, srcDir, layout)
+
+		lower := filepath.Join(pubDir, "lower")
+		mountEROFSAt(t, lower, img.Bootstrap, mount.DeviceFiles(t, img.Bootstrap, img.BlobDir, ""))
+		helperBin := copyTestBinaryForUserns(t, pubDir)
+
+		subBase := filepath.Join(pubDir, "ns_rw")
 		require.NoError(t, os.MkdirAll(subBase, 0o777))
 		require.NoError(t, os.Chown(subBase, 1000, 1000))
 
-		cmd := exec.Command(os.Args[0], "-test.run=^TestUsernsOverlayChildHelper$")
+		cmd := exec.Command(helperBin, "-test.run=^TestUsernsOverlayChildHelper$")
 		cmd.Env = append(os.Environ(), "NYDUS_OV020_LOWER="+lower, "NYDUS_OV020_BASE="+subBase)
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			Cloneflags: unix.CLONE_NEWUSER | unix.CLONE_NEWNS,
@@ -1035,7 +1064,7 @@ func TestOverlayRemainingFstests(t *testing.T) {
 			},
 		}
 		out, err := cmd.CombinedOutput()
-		if err != nil && (strings.Contains(string(out), "operation not permitted") || strings.Contains(string(out), "permission denied")) {
+		if err != nil && (strings.Contains(string(out), "operation not permitted") || strings.Contains(err.Error(), "operation not permitted")) {
 			t.Skipf("unprivileged userns overlay mount unavailable on this kernel: %v\n%s", err, string(out))
 		}
 		assert.NoError(t, err, "userns overlay helper output:\n%s", string(out))

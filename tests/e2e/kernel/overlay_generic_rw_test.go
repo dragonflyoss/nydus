@@ -210,10 +210,20 @@ func TestOverlayGenericRW(t *testing.T) {
 		assert.Equal(t, make([]byte, 4096), buf[32768:36864])
 		assert.Equal(t, bytes.Repeat([]byte("F"), 4096), buf[36864:40960])
 
-		// SEEK_HOLE must find the punched hole on the copied-up ext4 upper file!
-		holeOff, err := unix.Seek(fd, 0, unix.SEEK_HOLE)
+		// SEEK_HOLE/SEEK_DATA on the copied-up ext4 upper file:
+		// [16384..24576) was punched with FALLOC_FL_PUNCH_HOLE so SEEK_HOLE(16384)
+		// must return 16384 and SEEK_DATA(16384) must skip to 24576. From offset 0,
+		// ext4 reports either 4096 (unwritten ZERO_RANGE extent once page cache is
+		// evicted) or 16384 (punched hole).
+		holeFrom0, err := unix.Seek(fd, 0, unix.SEEK_HOLE)
 		require.NoError(t, err)
-		assert.EqualValues(t, 16384, holeOff)
+		assert.True(t, holeFrom0 == 4096 || holeFrom0 == 16384, "unexpected SEEK_HOLE(0): %d", holeFrom0)
+		punchedHole, err := unix.Seek(fd, 16384, unix.SEEK_HOLE)
+		require.NoError(t, err)
+		assert.EqualValues(t, 16384, punchedHole)
+		nextData, err := unix.Seek(fd, 16384, unix.SEEK_DATA)
+		require.NoError(t, err)
+		assert.EqualValues(t, 24576, nextData)
 	})
 
 	t.Run("DirectIOAIOIoUringCopyUp", func(t *testing.T) {
@@ -388,11 +398,12 @@ func TestOverlayGenericRW(t *testing.T) {
 		require.NoError(t, err)
 		assert.Len(t, entries, 2000)
 
-		// 3) generic/375: unprivileged owner (not in file's gid) calling chmod
-		// or setting ACL clears S_ISGID bit on copied-up regular file.
+		// 3) generic/375: unprivileged owner (not in file's gid 2000) calling chmod
+		// clears S_ISGID bit on copied-up regular file. Use a non-zero gid so a
+		// root process's supplementary group 0 does not satisfy in_group_p.
 		sgidFile := filepath.Join(ov.merged, "sgid_clear")
 		require.NoError(t, os.WriteFile(sgidFile, []byte("sgid"), 0o644))
-		require.NoError(t, os.Lchown(sgidFile, 1000, 0))
+		require.NoError(t, os.Lchown(sgidFile, 1000, 2000))
 		require.NoError(t, unix.Chmod(sgidFile, 0o2755))
 		require.NoError(t, runAsUID(t, 1000, 1000, func() error {
 			return unix.Chmod(sgidFile, 0o2755)

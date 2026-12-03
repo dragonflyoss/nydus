@@ -197,11 +197,19 @@ func testFstestsRO(t *testing.T, m *mounted) {
 
 	t.Run("CopyFileRangeMatrix", func(t *testing.T) {
 		t.Parallel()
-		// generic/430-434, 564-565: multi-range, 1-byte edges, past EOF, RO dest EBADF, invalid flags.
+		// generic/430-434, 564-565: RO dest EBADF, invalid flags EINVAL, and
+		// cross-filesystem 1-byte edge / past-EOF copies (or EXDEV on Linux >= 5.19).
 		rel := "files/small_100b"
 		want := m.wantBytes(t, rel)
 		srcFd := openRO(t, m.Path(rel))
 
+		// Copy into a same-mount RO fd must fail with EBADF.
+		roDst := openRO(t, m.Path("files/ten_blocks"))
+		s0, d0 := int64(0), int64(0)
+		_, cerr := unix.CopyFileRange(srcFd, &s0, roDst, &d0, 10, 0)
+		assert.ErrorIs(t, cerr, unix.EBADF)
+
+		// Invalid flags must fail with EINVAL before filesystem dispatch.
 		dstPath := filepath.Join(t.TempDir(), "dst")
 		dstFd, err := unix.Open(dstPath, unix.O_RDWR|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC, 0o644)
 		if !assert.NoError(t, err) {
@@ -209,32 +217,31 @@ func testFstestsRO(t *testing.T, m *mounted) {
 		}
 		defer func() { _ = unix.Close(dstFd) }()
 
-		// 1-byte copy at offset 0, middle, last byte, and at EOF.
-		for _, off := range []int64{0, 1, 50, int64(len(want) - 1)} {
-			ro, wo := off, off
-			n, cerr := unix.CopyFileRange(srcFd, &ro, dstFd, &wo, 1, 0)
-			if errors.Is(cerr, unix.EXDEV) {
-				t.Skip("cross-filesystem copy_file_range returned EXDEV")
-			}
+		_, cerr = unix.CopyFileRange(srcFd, &s0, dstFd, &d0, 10, 1)
+		assert.ErrorIs(t, cerr, unix.EINVAL)
+
+		// Cross-filesystem copy_file_range returns EXDEV on Linux >= 5.19 (and
+		// succeeds with exact bytes on kernels that allow cross-fs fallback).
+		ro, wo := int64(0), int64(0)
+		n, cerr := unix.CopyFileRange(srcFd, &ro, dstFd, &wo, 1, 0)
+		if errors.Is(cerr, unix.EXDEV) {
+			return
+		}
+		if assert.NoError(t, cerr) {
+			assert.Equal(t, 1, n)
+		}
+		for _, off := range []int64{1, 50, int64(len(want) - 1)} {
+			ro, wo = off, off
+			n, cerr = unix.CopyFileRange(srcFd, &ro, dstFd, &wo, 1, 0)
 			if assert.NoError(t, cerr) {
 				assert.Equal(t, 1, n)
 			}
 		}
 		// Past EOF returns 0.
 		eofOff, dstOff := int64(len(want)+10), int64(0)
-		n, cerr := unix.CopyFileRange(srcFd, &eofOff, dstFd, &dstOff, 16, 0)
+		n, cerr = unix.CopyFileRange(srcFd, &eofOff, dstFd, &dstOff, 16, 0)
 		assert.NoError(t, cerr)
 		assert.Zero(t, n)
-
-		// Copy into RO fd fails with EBADF.
-		roDst := openRO(t, m.Path("files/ten_blocks"))
-		s0, d0 := int64(0), int64(0)
-		_, cerr = unix.CopyFileRange(srcFd, &s0, roDst, &d0, 10, 0)
-		assert.ErrorIs(t, cerr, unix.EBADF)
-
-		// Invalid flags fails with EINVAL.
-		_, cerr = unix.CopyFileRange(srcFd, &s0, dstFd, &d0, 10, 1)
-		assert.ErrorIs(t, cerr, unix.EINVAL)
 	})
 
 	t.Run("MmapToDirectIO", func(t *testing.T) {
@@ -279,14 +286,24 @@ func testFstestsRO(t *testing.T, m *mounted) {
 			assert.True(t, errors.Is(err, unix.EEXIST) || errors.Is(err, unix.EROFS), "got %v", err)
 		}
 
-		// generic/184 & generic/306: opening baked char device (1:3, /dev/null) RW succeeds on RO mount.
-		chrPath := m.Path("inode/chr_orig")
-		fd, err := unix.Open(chrPath, unix.O_WRONLY|unix.O_CLOEXEC, 0)
-		if assert.NoError(t, err) {
-			n, werr := unix.Write(fd, []byte("discarded"))
-			assert.NoError(t, werr)
-			assert.Equal(t, 9, n)
-			assert.NoError(t, unix.Close(fd))
+		// generic/184 & generic/306: opening baked char device (1:3, /dev/null) RW succeeds
+		// on mounts without MS_NODEV (e.g. kernel EROFS), and fails with EACCES on MS_NODEV
+		// mounts (e.g. FUSE / Fileio / NBD / Fanotify).
+		var sfs unix.Statfs_t
+		if assert.NoError(t, unix.Statfs(m.Root, &sfs)) {
+			chrPath := m.Path("inode/chr_orig")
+			fd, err := unix.Open(chrPath, unix.O_WRONLY|unix.O_CLOEXEC, 0)
+			if sfs.Flags&unix.ST_NODEV != 0 {
+				assert.ErrorIs(t, err, unix.EACCES)
+				if err == nil {
+					_ = unix.Close(fd)
+				}
+			} else if assert.NoError(t, err) {
+				n, werr := unix.Write(fd, []byte("discarded"))
+				assert.NoError(t, werr)
+				assert.Equal(t, 9, n)
+				assert.NoError(t, unix.Close(fd))
+			}
 		}
 	})
 
