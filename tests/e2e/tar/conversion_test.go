@@ -72,7 +72,7 @@ func (l tarLayout) checkTarConversion(t *testing.T, data []byte) tarOutcome {
 	img, packErr := fixture.PackTar(t, bytes.NewReader(data), work, l.compressor, l.chunkSize)
 
 	if goErr != nil {
-		requireRejected(t, packErr)
+		requireRejected(t, packErr, goErr)
 		return tarRejected
 	}
 
@@ -88,7 +88,7 @@ func (l tarLayout) checkTarConversion(t *testing.T, data []byte) tarOutcome {
 			return tarUnjudged
 		}
 
-		requireRejected(t, packErr)
+		requireRejected(t, packErr, err)
 		return tarRejected
 	}
 
@@ -130,9 +130,9 @@ func requireVerdict(t *testing.T, outcome tarOutcome) {
 	}
 }
 
-func requireRejected(t *testing.T, packErr error) {
+func requireRejected(t *testing.T, packErr, reason error) {
 	t.Helper()
-	if !assert.Error(t, packErr) {
+	if !assert.Errorf(t, packErr, "reference rejected tar: %v", reason) {
 		t.FailNow()
 	}
 
@@ -194,7 +194,62 @@ func gunzipLayer(data []byte) ([]byte, error) {
 
 var errTarUnsupported = errors.New("reference depends on the host filesystem")
 
+// extractReference unpacks a single layer tarball into dir using containerd's
+// archive.Apply.
+//
+// Linux's filename_lookup() does not reset nd.total_link_count when an
+// RCU-walk aborts with -ECHILD (e.g. because a concurrent mount/umount in a
+// parallel subtest bumped mount_lock) and falls back to ref-walk. A valid path
+// that traverses up to MAXSYMLINKS (40) symlinks — such as
+// parent-symlink-follows-40 — can therefore fail lstat(2) with a spurious
+// ELOOP. When archive.Apply returns ELOOP, re-probe the failing path before
+// wiping dir: a genuine loop or >40-link chain returns ELOOP on every probe,
+// while a spurious RCU-retry ELOOP succeeds on re-probe and we retry cleanly.
 func extractReference(data []byte, dir string) error {
+	const maxSpuriousRetries = 64
+
+	var err error
+	for attempt := range maxSpuriousRetries {
+		if attempt > 0 {
+			if rmErr := os.RemoveAll(dir); rmErr != nil {
+				return rmErr
+			}
+			if mkErr := os.Mkdir(dir, 0o755); mkErr != nil {
+				return mkErr
+			}
+		}
+
+		err = extractReferenceOnce(data, dir)
+		if !errors.Is(err, unix.ELOOP) || !isSpuriousELOOP(err) {
+			return err
+		}
+	}
+
+	return err
+}
+
+func isSpuriousELOOP(err error) bool {
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Path == "" {
+		return false
+	}
+
+	probe := os.Stat
+	if pathErr.Op == "lstat" {
+		probe = os.Lstat
+	}
+
+	const probeAttempts = 16
+	for range probeAttempts {
+		if _, probeErr := probe(pathErr.Path); !errors.Is(probeErr, unix.ELOOP) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func extractReferenceOnce(data []byte, dir string) error {
 	explicit := map[string]bool{}
 
 	normalize := func(hdr *tar.Header) (bool, error) {
@@ -208,8 +263,11 @@ func extractReference(data []byte, dir string) error {
 
 		if hdr.Typeflag == tar.TypeDir {
 			parent, base := filepath.Split(hdr.Name)
-			if resolved, err := fs.RootPath(dir, parent); err == nil {
+			resolved, err := fs.RootPath(dir, parent)
+			if err == nil {
 				explicit[filepath.Join(resolved, base)] = true
+			} else if errors.Is(err, unix.ELOOP) {
+				return false, err
 			}
 		}
 
