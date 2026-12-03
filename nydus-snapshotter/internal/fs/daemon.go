@@ -166,14 +166,23 @@ func (f *fileSystem) prepareDaemon(cfg *config.Config, daemon *nydusDaemon, ref 
 
 	// Link the bootstrap so removing it from one containerd namespace cannot
 	// pull it from under a daemon serving another.
-	layer := &bootstrapLayer{fsDir: image.BootstrapDir}
-	if err := layer.linkBootstrap(daemon.record.BootstrapPath); err != nil {
+	layer, err := NewBootstrapLayer(image.SnapshotFSDir)
+	if err != nil {
 		return err
 	}
 
-	if err := layer.describeImage(daemon.record, ref); err != nil {
+	if err := layer.linkDaemonBootstrap(daemon.record.BootstrapPath); err != nil {
 		return err
 	}
+
+	blobs, err := layer.Blobs()
+	if err != nil {
+		return err
+	}
+
+	daemon.record.ImageRef = ref.Name
+	daemon.record.Blobs = blobs
+	daemon.record.CreatedAt = time.Now()
 
 	// Hold off cache GC until the record protects the blobs; a running
 	// daemon's blobs are protected by its record alone.
@@ -182,7 +191,7 @@ func (f *fileSystem) prepareDaemon(cfg *config.Config, daemon *nydusDaemon, ref 
 		defer f.gcLock.Unlock()
 	}
 
-	if err := layer.seedCache(cfg.CacheDir(), daemon.record.Blobs); err != nil {
+	if err := layer.linkCacheBlobMetas(cfg.CacheDir(), daemon.record.Blobs); err != nil {
 		return err
 	}
 
@@ -374,9 +383,19 @@ func (f *fileSystem) recordRunningDaemon(ctx context.Context, record *store.Daem
 		return err
 	}
 
-	if err := (&bootstrapLayer{fsDir: image.BootstrapDir}).describeImage(record, ref); err != nil {
+	layer, err := NewBootstrapLayer(image.SnapshotFSDir)
+	if err != nil {
 		return err
 	}
+
+	blobs, err := layer.Blobs()
+	if err != nil {
+		return err
+	}
+
+	record.ImageRef = ref.Name
+	record.Blobs = blobs
+	record.CreatedAt = time.Now()
 
 	if err := f.identifyDaemon(ctx, record); err != nil {
 		return err

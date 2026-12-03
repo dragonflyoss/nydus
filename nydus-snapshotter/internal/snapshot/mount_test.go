@@ -36,7 +36,7 @@ func TestSnapshotter_Mounts(t *testing.T) {
 			labels: mockBootstrapLabels,
 			mock: func(m *mocks.MockFileSystemMockRecorder) {
 				m.Mount(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, image *nydusfs.Image) (string, error) {
-					if image.ChainID != mockBootstrapChainID || image.Ref != mockImageRef || !strings.HasSuffix(image.BootstrapDir, "/fs") {
+					if image.ChainID != mockBootstrapChainID || image.Ref != mockImageRef || !strings.HasSuffix(image.SnapshotFSDir, "/fs") {
 						return "", errdefs.ErrInvalidArgument
 					}
 

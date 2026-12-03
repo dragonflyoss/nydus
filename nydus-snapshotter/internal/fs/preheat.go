@@ -393,18 +393,17 @@ func (p *preheater) startUnit(ctx context.Context, cfg *config.Config, id daemon
 		return fmt.Errorf("create %s: %w", dir, err)
 	}
 
-	layer := &bootstrapLayer{fsDir: image.BootstrapDir}
-	bootstrap, err := layer.bootstrapPath()
+	layer, err := NewBootstrapLayer(image.SnapshotFSDir)
 	if err != nil {
 		return err
 	}
 
-	blobs, err := layer.blobs()
+	blobs, err := layer.Blobs()
 	if err != nil {
 		return err
 	}
 
-	if err := p.seedCache(cfg, layer, blobs); err != nil {
+	if err := p.linkCacheBlobMetas(cfg, layer, blobs); err != nil {
 		return err
 	}
 
@@ -420,7 +419,7 @@ func (p *preheater) startUnit(ctx context.Context, cfg *config.Config, id daemon
 		return err
 	}
 
-	unit, err := p.preheatUnit(cfg, id, ref, bootstrap, dir)
+	unit, err := p.preheatUnit(cfg, id, ref, layer.snapshotBootstrapPath(), dir)
 	if err != nil {
 		return err
 	}
@@ -433,15 +432,15 @@ func (p *preheater) startUnit(ctx context.Context, cfg *config.Config, id daemon
 	return nil
 }
 
-// seedCache links the layer's blob metas into the cache under gcLock so cache
-// GC does not race with seeding.
-func (p *preheater) seedCache(cfg *config.Config, layer *bootstrapLayer, blobs []string) error {
+// linkCacheBlobMetas links the layer's blob metas into the cache under gcLock so
+// cache GC does not race with linking them.
+func (p *preheater) linkCacheBlobMetas(cfg *config.Config, layer *BootstrapLayer, blobs []string) error {
 	if p.fs.gcLock != nil {
 		p.fs.gcLock.Lock()
 		defer p.fs.gcLock.Unlock()
 	}
 
-	return layer.seedCache(cfg.CacheDir(), blobs)
+	return layer.linkCacheBlobMetas(cfg.CacheDir(), blobs)
 }
 
 // preheatUnit returns the transient unit running a preheat. It runs in the

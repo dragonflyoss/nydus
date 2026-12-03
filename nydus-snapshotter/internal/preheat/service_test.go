@@ -32,7 +32,7 @@ var (
 
 	mockNamespace = "default"
 
-	mockImage = &fs.Image{ChainID: mockChainID, Ref: mockImageRef, BootstrapDir: "/var/lib/nydus-snapshotter/snapshots/2/fs"}
+	mockImage = &fs.Image{ChainID: mockChainID, Ref: mockImageRef, SnapshotFSDir: "/var/lib/nydus-snapshotter/snapshots/2/fs"}
 
 	mockCreatedAt = time.Unix(1700000000, 0).UTC()
 

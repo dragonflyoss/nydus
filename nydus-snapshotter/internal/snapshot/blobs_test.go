@@ -53,7 +53,7 @@ func TestSnapshotter_CommittedBlobs(t *testing.T) {
 				_, err := sn.Prepare(ctx, "active", "")
 				assert.NoError(err)
 				assert.NoError(sn.Close())
-				metadata := filepath.Join(sn.(*snapshotter).root, "metadata.db")
+				metadata := filepath.Join(sn.(*snapshotter).rootDir, "metadata.db")
 				assert.NoError(os.Remove(metadata))
 				assert.NoError(os.Mkdir(metadata, 0o755))
 

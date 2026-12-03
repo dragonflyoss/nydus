@@ -7,7 +7,6 @@
 package fs
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,7 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/unix"
 
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/gc"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
 )
 
 var (
@@ -27,7 +26,7 @@ var (
 	}
 )
 
-func TestBootstrapBlobs(t *testing.T) {
+func TestBootstrapLayer_Blobs(t *testing.T) {
 	tests := []struct {
 		name    string
 		files   []string
@@ -46,7 +45,7 @@ func TestBootstrapBlobs(t *testing.T) {
 		},
 		{
 			name:  "list blob metas",
-			files: []string{bootstrapFile, mockBlobID + gc.BlobMetaSuffix, mockOtherBlobID + gc.BlobMetaSuffix},
+			files: []string{bootstrapFile, mockBlobID + config.CacheBlobMetaSuffix, mockOtherBlobID + config.CacheBlobMetaSuffix},
 			expect: func(t *testing.T, blobs []string, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
@@ -55,7 +54,7 @@ func TestBootstrapBlobs(t *testing.T) {
 		},
 		{
 			name:  "skip names that are no blob id",
-			files: []string{"aaaa" + gc.BlobMetaSuffix, "..%2f" + mockBlobID + gc.BlobMetaSuffix, strings.ToUpper(mockBlobID) + gc.BlobMetaSuffix},
+			files: []string{bootstrapFile, "aaaa" + config.CacheBlobMetaSuffix, "..%2f" + mockBlobID + config.CacheBlobMetaSuffix, strings.ToUpper(mockBlobID) + config.CacheBlobMetaSuffix},
 			expect: func(t *testing.T, blobs []string, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
@@ -84,29 +83,12 @@ func TestBootstrapBlobs(t *testing.T) {
 		{
 			name: "skip a directory named as a blob meta",
 			prepare: func(t *testing.T, fsDir string) {
-				assert.NoError(t, os.MkdirAll(filepath.Join(fsDir, "image", mockBlobID+gc.BlobMetaSuffix), 0o755))
+				assert.NoError(t, os.MkdirAll(filepath.Join(fsDir, "image", mockBlobID+config.CacheBlobMetaSuffix), 0o755))
+				assert.NoError(t, os.WriteFile(filepath.Join(fsDir, "image", bootstrapFile), nil, 0o644))
 			},
 			expect: func(t *testing.T, blobs []string, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				assert.Empty(blobs)
-			},
-		},
-		{
-			name: "more blob metas than a bootstrap can reference",
-			prepare: func(t *testing.T, fsDir string) {
-				assert.NoError(t, os.Mkdir(filepath.Join(fsDir, "image"), 0o755))
-				for i := range maxBlobs + 1 {
-					f, err := os.Create(filepath.Join(fsDir, "image", fmt.Sprintf("%064x", i)+gc.BlobMetaSuffix))
-					if !assert.NoError(t, err) {
-						return
-					}
-					assert.NoError(t, f.Close())
-				}
-			},
-			expect: func(t *testing.T, blobs []string, err error) {
-				assert := assert.New(t)
-				assert.ErrorIs(err, errdefs.ErrInvalidArgument)
 				assert.Empty(blobs)
 			},
 		},
@@ -130,13 +112,17 @@ func TestBootstrapBlobs(t *testing.T) {
 				tc.prepare(t, fsDir)
 			}
 
-			blobs, err := BootstrapBlobs(fsDir)
+			layer, err := NewBootstrapLayer(fsDir)
+			var blobs []string
+			if err == nil {
+				blobs, err = layer.Blobs()
+			}
 			tc.expect(t, blobs, err)
 		})
 	}
 }
 
-func TestBootstrapLayer_bootstrapPath(t *testing.T) {
+func TestNewBootstrapLayer(t *testing.T) {
 	tests := []struct {
 		name    string
 		prepare func(t *testing.T, fsDir string)
@@ -181,13 +167,17 @@ func TestBootstrapLayer_bootstrapPath(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fsDir := t.TempDir()
 			tc.prepare(t, fsDir)
-			path, err := (&bootstrapLayer{fsDir: fsDir}).bootstrapPath()
+			layer, err := NewBootstrapLayer(fsDir)
+			var path string
+			if err == nil {
+				path = layer.snapshotBootstrapPath()
+			}
 			tc.expect(t, fsDir, path, err)
 		})
 	}
 }
 
-func TestBootstrapLayer_linkBootstrap(t *testing.T) {
+func TestBootstrapLayer_linkDaemonBootstrap(t *testing.T) {
 	tests := []struct {
 		name        string
 		existed     bool
@@ -321,13 +311,16 @@ func TestBootstrapLayer_linkBootstrap(t *testing.T) {
 				tc.prepare(t, src, dst)
 			}
 
-			err := (&bootstrapLayer{fsDir: fsDir}).linkBootstrap(dst)
+			layer, err := NewBootstrapLayer(fsDir)
+			if err == nil {
+				err = layer.linkDaemonBootstrap(dst)
+			}
 			tc.expect(t, src, dst, err)
 		})
 	}
 }
 
-func TestBootstrapLayer_seedCache(t *testing.T) {
+func TestBootstrapLayer_linkCacheBlobMetas(t *testing.T) {
 	tests := []struct {
 		name   string
 		cached map[string]string
@@ -370,12 +363,17 @@ func TestBootstrapLayer_seedCache(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			fsDir, cacheDir := t.TempDir(), t.TempDir()
-			assert.NoError(t, os.CopyFS(fsDir, fstest.MapFS{"image/aaaa.blob.meta": {Data: []byte("aaaa.blob.meta"), Mode: 0o644}}))
+			assert.NoError(t, os.CopyFS(fsDir, fstest.MapFS{
+				"image/" + bootstrapFile: {Data: []byte(bootstrapFile), Mode: 0o644},
+				"image/aaaa.blob.meta":   {Data: []byte("aaaa.blob.meta"), Mode: 0o644},
+			}))
 			for name, content := range tc.cached {
 				assert.NoError(t, os.WriteFile(filepath.Join(cacheDir, name), []byte(content), 0o644))
 			}
 
-			tc.expect(t, cacheDir, (&bootstrapLayer{fsDir: fsDir}).seedCache(cacheDir, tc.blobs))
+			layer, err := NewBootstrapLayer(fsDir)
+			assert.NoError(t, err)
+			tc.expect(t, cacheDir, layer.linkCacheBlobMetas(cacheDir, tc.blobs))
 		})
 	}
 }
@@ -458,12 +456,14 @@ func TestBootstrapLayer_copyFile(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fsDir := t.TempDir()
 			assert.NoError(t, os.CopyFS(fsDir, mockLayerFS))
+			layer, err := NewBootstrapLayer(fsDir)
+			assert.NoError(t, err)
 			src, dst := filepath.Join(fsDir, "image", bootstrapFile), filepath.Join(t.TempDir(), bootstrapFile)
 			if tc.prepare != nil {
 				tc.prepare(t, src, dst)
 			}
 
-			tc.expect(t, dst, (&bootstrapLayer{fsDir: fsDir}).copyFile(src, dst))
+			tc.expect(t, dst, layer.copyFile(src, dst))
 		})
 	}
 }

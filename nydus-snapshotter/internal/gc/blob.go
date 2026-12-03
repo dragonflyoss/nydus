@@ -14,26 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-)
 
-const (
-	// BlobDataSuffix names a blob's sparse decoded data.
-	BlobDataSuffix = ".blob.data"
-
-	// BlobMetaSuffix names a blob's chunk table, in the cache and in the
-	// image dir of a bootstrap layer.
-	BlobMetaSuffix = ".blob.meta"
-
-	// GroupMapSuffix names a blob's chunk group bitmap.
-	GroupMapSuffix = ".group.map"
-
-	// PrefetchLockSuffix names the lock a daemon holds while prefetching a
-	// blob.
-	PrefetchLockSuffix = ".prefetch.lock"
-
-	// TempMetaPrefix prefixes the temporary file of a blob meta being written
-	// into the cache, which GC sweeps once a crash left it behind.
-	TempMetaPrefix = ".blob-meta-"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
 )
 
 const (
@@ -42,7 +24,7 @@ const (
 )
 
 // blobSuffixes are the cache files of one blob.
-var blobSuffixes = []string{BlobDataSuffix, BlobMetaSuffix, GroupMapSuffix, PrefetchLockSuffix}
+var blobSuffixes = []string{config.CacheBlobDataSuffix, config.CacheBlobMetaSuffix, config.CacheGroupMapSuffix, config.CachePrefetchLockSuffix}
 
 // blob is one blob's cache files.
 type blob struct {
@@ -85,7 +67,7 @@ func (b *blob) addFile(path string, info os.FileInfo) {
 // no daemon prefetches it while it is evicted. It returns nil and true when no
 // lock file exists, or false when a daemon holds the lock.
 func (b *blob) tryLockPrefetch(dir string) (*os.File, bool, error) {
-	file, err := os.Open(filepath.Join(dir, b.id+PrefetchLockSuffix))
+	file, err := os.Open(filepath.Join(dir, b.id+config.CachePrefetchLockSuffix))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, true, nil
 	}

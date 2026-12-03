@@ -840,6 +840,43 @@ No path carries a format version: versions live in the data, the stores'
 `v1` buckets. None of them is a path of the v2
 snapshotter (`/etc/nydus`, `/run/containerd-nydus`, `/var/lib/containerd-nydus`).
 
+```text
+/etc/nydus-snapshotter/
+├── config.yaml                                    snapshotter config
+└── certs.d/<host>/hosts.toml                      registry TLS and scheme (default registry.config_path)
+
+/opt/nydus-snapshotter/
+└── versions/<version>/nydus                       daemon binaries, linked from nydusd.binary
+
+/run/nydus-snapshotter/                            runtime_dir (tmpfs)
+├── nydus-snapshotter.sock                         gRPC socket (Snapshots, NydusSnapshotter, Health)
+├── restart-required                               restart marker written by installer
+├── kubernetes/{kubeconfig,token,ca.crt}           API access for kube_secret
+├── nydusd/
+│   ├── <chainID>.sock                             daemon API socket
+│   └── <chainID>/{config.yaml,ca.pem}             rendered daemon config (holds credential)
+└── preheat/
+    └── <chainID>/{config.yaml,ca.pem,state.json}  rendered preheat config and progress, removed on exit
+
+/var/lib/nydus-snapshotter/                        root_dir (persistent)
+├── metadata.db                                    snapshot metastore (bbolt)
+├── nydusd.db                                      daemons and blobs store (bbolt)
+├── snapshots/<id>/
+│   ├── work/                                      overlayfs work dir
+│   └── fs/                                        overlayfs upper dir; for a bootstrap layer:
+│       └── image/                                 BootstrapLayer.snapshotImageDir
+│           ├── image.boot                         EROFS bootstrap ─▶ linked to nydusd/<chainID>/image.boot
+│           └── <blob>.blob.meta                   blob meta       ─▶ linked to cache/<blob>.blob.meta
+├── nydusd/<chainID>/
+│   ├── image.boot                                 linked bootstrap
+│   └── mnt/                                       FUSE mountpoint
+└── cache/                                         shared blob cache (default nydusd.config.storage.dir)
+    ├── <blob>.blob.meta                           seeded from bootstrap layer or fetched on demand
+    ├── <blob>.blob.data                           blob data fetched on demand or by preheat
+    ├── <blob>.group.map                           chunk group map
+    └── <blob>.prefetch.lock                       prefetch lock
+```
+
 | Path | Contents | Writer → reader |
 | --- | --- | --- |
 | `/usr/local/bin/nydus-snapshotter` | Snapshotter binary | Installer → systemd |

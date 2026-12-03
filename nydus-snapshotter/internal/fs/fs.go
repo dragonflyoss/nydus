@@ -63,8 +63,8 @@ type Image struct {
 	// Ref is the image reference blobs are read from.
 	Ref string
 
-	// BootstrapDir is the bootstrap snapshot's fs dir holding image/.
-	BootstrapDir string
+	// SnapshotFSDir is the bootstrap snapshot's fs dir holding image/.
+	SnapshotFSDir string
 
 	// PrefetchScope overrides the configured prefetch scope when set.
 	PrefetchScope string
@@ -204,7 +204,6 @@ func New(ctx context.Context, cfg *config.Config, systemd systemd.Systemd, store
 
 	// Stop any preheat units a previous run left behind and remove their files.
 	fs.preheater.cleanup(ctx)
-
 	return fs, nil
 }
 

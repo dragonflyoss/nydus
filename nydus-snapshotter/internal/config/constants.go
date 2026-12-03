@@ -186,3 +186,23 @@ const (
 	// within the hour a projected token lives.
 	DefaultInstallerSyncInterval = time.Minute
 )
+
+const (
+	// CacheBlobDataSuffix names a blob's sparse decoded data in the cache.
+	CacheBlobDataSuffix = ".blob.data"
+
+	// CacheBlobMetaSuffix names a blob's chunk table, in the cache and in the
+	// image dir of a bootstrap layer.
+	CacheBlobMetaSuffix = ".blob.meta"
+
+	// CacheGroupMapSuffix names a blob's chunk group bitmap in the cache.
+	CacheGroupMapSuffix = ".group.map"
+
+	// CachePrefetchLockSuffix names the lock a daemon holds while prefetching a
+	// blob in the cache.
+	CachePrefetchLockSuffix = ".prefetch.lock"
+
+	// CacheTempMetaPrefix prefixes the temporary file of a blob meta being
+	// written into the cache, which GC sweeps once a crash left it behind.
+	CacheTempMetaPrefix = ".blob-meta-"
+)

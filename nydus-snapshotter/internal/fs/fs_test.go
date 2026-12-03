@@ -29,7 +29,6 @@ import (
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
 	drivermocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs/driver/mocks"
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/gc"
 	keychainmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kmutex"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
@@ -94,7 +93,7 @@ var (
 	mockRootFS = fstest.MapFS{
 		"nydus":                               {Mode: 0o755},
 		"bootstrap/fs/image/" + bootstrapFile: {Data: []byte("boot"), Mode: 0o644},
-		"bootstrap/fs/image/" + mockBlobID + gc.BlobMetaSuffix: {Data: []byte("meta"), Mode: 0o644},
+		"bootstrap/fs/image/" + mockBlobID + config.CacheBlobMetaSuffix: {Data: []byte("meta"), Mode: 0o644},
 	}
 
 	mockUsed = func(context.Context) (map[string]struct{}, error) {
@@ -262,7 +261,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert.Equal(mockDaemonInfo.Version, record.Version)
 				assert.Equal(mockDaemonInfo.Capabilities, record.Capabilities)
 				assert.FileExists(record.BootstrapPath)
-				assert.FileExists(filepath.Join(cfg.CacheDir(), mockBlobID+gc.BlobMetaSuffix))
+				assert.FileExists(filepath.Join(cfg.CacheDir(), mockBlobID+config.CacheBlobMetaSuffix))
 				blobs, err := f.store.ListBlobs()
 				assert.NoError(err)
 				assert.Len(blobs, 1)
@@ -594,7 +593,7 @@ func TestFileSystem_Mount(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				assert.NoError(os.RemoveAll(image.BootstrapDir))
+				assert.NoError(os.RemoveAll(image.SnapshotFSDir))
 				_, err := f.Mount(t.Context(), image)
 				assert.ErrorIs(err, os.ErrNotExist)
 				_, err = f.store.GetDaemon(mockChainID)
@@ -697,7 +696,7 @@ func TestFileSystem_Mount(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				assert.NoError(os.Remove(filepath.Join(image.BootstrapDir, "image", bootstrapFile)))
+				assert.NoError(os.Remove(filepath.Join(image.SnapshotFSDir, "image", bootstrapFile)))
 				_, err := f.Mount(t.Context(), image)
 				assert.ErrorIs(err, os.ErrNotExist)
 				_, err = f.store.GetDaemon(mockChainID)
@@ -904,7 +903,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				daemonLocker: kmutex.New(),
 			}
 			f.cfg.Store(cfg)
-			image := &Image{ChainID: mockChainID, Ref: mockImageRef, BootstrapDir: filepath.Join(root, "bootstrap", "fs"), PrefetchScope: "all"}
+			image := &Image{ChainID: mockChainID, Ref: mockImageRef, SnapshotFSDir: filepath.Join(root, "bootstrap", "fs"), PrefetchScope: "all"}
 
 			tc.mock(mockSystemd.EXPECT(), keychain.EXPECT(), driver.EXPECT(), client.EXPECT(), f, &mounted, &started)
 			tc.expect(t, f, image, &started)
@@ -1441,7 +1440,7 @@ func TestFileSystem_MountRelease(t *testing.T) {
 				daemonLocker: kmutex.New(),
 			}
 			f.cfg.Store(cfg)
-			image := &Image{ChainID: mockChainID, Ref: mockImageRef, BootstrapDir: filepath.Join(root, "bootstrap", "fs"), PrefetchScope: "all"}
+			image := &Image{ChainID: mockChainID, Ref: mockImageRef, SnapshotFSDir: filepath.Join(root, "bootstrap", "fs"), PrefetchScope: "all"}
 
 			tc.expect(t, f, image, starting, proceed)
 		})
@@ -1831,7 +1830,7 @@ func TestFileSystem_prepareDaemon_gcLock(t *testing.T) {
 	ref, err := registry.ParseReference(mockImageRef)
 	assert.NoError(err)
 
-	image := &Image{ChainID: mockChainID, Ref: mockImageRef, BootstrapDir: filepath.Join(root, "bootstrap", "fs")}
+	image := &Image{ChainID: mockChainID, Ref: mockImageRef, SnapshotFSDir: filepath.Join(root, "bootstrap", "fs")}
 	assert.NoError(f.prepareDaemon(cfg, f.daemon(cfg, id), ref, image))
 	assert.Equal(int32(1), gcLock.locks.Load())
 	assert.Equal(int32(1), gcLock.unlocks.Load())

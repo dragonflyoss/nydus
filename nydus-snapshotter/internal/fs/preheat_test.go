@@ -22,7 +22,6 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/gc"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/registry"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd"
@@ -105,7 +104,7 @@ func newTestPreheatFS(t *testing.T, mockSystemd systemd.Systemd) (*fileSystem, *
 	image := &Image{
 		ChainID:       mockChainID,
 		Ref:           mockImageRef,
-		BootstrapDir:  filepath.Join(root, "bootstrap", "fs"),
+		SnapshotFSDir: filepath.Join(root, "bootstrap", "fs"),
 		PrefetchScope: "all",
 	}
 	return f, image
@@ -344,7 +343,7 @@ func TestFileSystem_Preheat(t *testing.T) {
 			mock:    func(m *systemdmocks.MockSystemdMockRecorder, f *fileSystem) {},
 			expect: func(t *testing.T, f *fileSystem, image *Image) {
 				assert := assert.New(t)
-				assert.NoError(os.Remove(filepath.Join(image.BootstrapDir, "image", bootstrapFile)))
+				assert.NoError(os.Remove(filepath.Join(image.SnapshotFSDir, "image", bootstrapFile)))
 				assert.NoError(f.Preheat(t.Context(), image, mockPreheatCredential))
 				assert.Eventually(func() bool {
 					preheat, err := f.StatPreheat(mockChainID)
@@ -486,7 +485,7 @@ func TestPreheater_startUnit(t *testing.T) {
 				assert.NoError(err)
 
 				assert.NoError(f.preheater.startUnit(t.Context(), cfg, daemonID(mockID), image, ref, mockPreheatCredential, dir))
-				assert.FileExists(filepath.Join(cfg.CacheDir(), mockBlobID+gc.BlobMetaSuffix))
+				assert.FileExists(filepath.Join(cfg.CacheDir(), mockBlobID+config.CacheBlobMetaSuffix))
 
 				rendered, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
 				assert.NoError(err)
@@ -505,7 +504,7 @@ func TestPreheater_startUnit(t *testing.T) {
 				assert.Equal(cfg.Nydusd.Binary, unit.ExecStart[0])
 				assert.Equal([]string{
 					"preheat",
-					"--bootstrap", filepath.Join(image.BootstrapDir, "image", bootstrapFile),
+					"--bootstrap", filepath.Join(image.SnapshotFSDir, "image", bootstrapFile),
 					"--config", filepath.Join(dir, "config.yaml"),
 					"--state-file", filepath.Join(dir, preheatStateFile),
 					"--log-level", cfg.Nydusd.Log.Level,

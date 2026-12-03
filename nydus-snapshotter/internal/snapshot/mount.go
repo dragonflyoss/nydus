@@ -59,7 +59,7 @@ func (s *snapshotter) mounts(ctx context.Context, snap storage.Snapshot, info sn
 			return nil, err
 		}
 
-		return s.overlayMounts(snap, s.upperPaths(layers)), nil
+		return s.overlayMounts(snap, s.snapshotFSDirs(layers)), nil
 	}
 
 	mountpoint, err := s.mountImage(ctx, layers[i])
@@ -67,7 +67,7 @@ func (s *snapshotter) mounts(ctx context.Context, snap storage.Snapshot, info sn
 		return nil, err
 	}
 
-	return s.overlayMounts(snap, append(s.upperPaths(layers[:i]), mountpoint)), nil
+	return s.overlayMounts(snap, append(s.snapshotFSDirs(layers[:i]), mountpoint)), nil
 }
 
 // mountImage ensures the daemon serving the image of a bootstrap layer and
@@ -96,7 +96,7 @@ func (s *snapshotter) mountImage(ctx context.Context, bootstrap layer) (string, 
 	return s.fileSystem.Mount(ctx, &nydusfs.Image{
 		ChainID:       chainID,
 		Ref:           ref,
-		BootstrapDir:  s.upperPath(bootstrap.id),
+		SnapshotFSDir: s.snapshotFSDir(bootstrap.id),
 		PrefetchScope: scope,
 	})
 }
@@ -126,7 +126,7 @@ func (s *snapshotter) overlayMounts(snap storage.Snapshot, lowers []string) []mo
 
 		return []mount.Mount{{
 			Type:    "bind",
-			Source:  s.upperPath(snap.ID),
+			Source:  s.snapshotFSDir(snap.ID),
 			Options: []string{mode, "rbind"},
 		}}
 	}
@@ -134,8 +134,8 @@ func (s *snapshotter) overlayMounts(snap storage.Snapshot, lowers []string) []mo
 	var options []string
 	if snap.Kind == snapshots.KindActive {
 		options = append(options,
-			"workdir="+s.workPath(snap.ID),
-			"upperdir="+s.upperPath(snap.ID),
+			"workdir="+s.snapshotWorkDir(snap.ID),
+			"upperdir="+s.snapshotFSDir(snap.ID),
 		)
 	} else if len(lowers) == 1 {
 		// overlayfs refuses a read-only mount with one lower dir and no upper.
@@ -156,14 +156,14 @@ func (s *snapshotter) overlayMounts(snap storage.Snapshot, lowers []string) []mo
 	}}
 }
 
-// upperPaths returns the fs directories of layers.
-func (s *snapshotter) upperPaths(layers []layer) []string {
-	paths := make([]string, 0, len(layers))
+// snapshotFSDirs returns the fs directories of layers.
+func (s *snapshotter) snapshotFSDirs(layers []layer) []string {
+	dirs := make([]string, 0, len(layers))
 	for _, layer := range layers {
-		paths = append(paths, s.upperPath(layer.id))
+		dirs = append(dirs, s.snapshotFSDir(layer.id))
 	}
 
-	return paths
+	return dirs
 }
 
 // parents returns the parent chain of a snapshot, the immediate parent first.

@@ -40,7 +40,7 @@ func (s *snapshotter) NydusImage(ctx context.Context, chainIDs []string) (*nydus
 				return err
 			}
 
-			image = &nydusfs.Image{ChainID: chainID, BootstrapDir: s.upperPath(id)}
+			image = &nydusfs.Image{ChainID: chainID, SnapshotFSDir: s.snapshotFSDir(id)}
 			return nil
 		})
 	}); err != nil {

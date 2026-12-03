@@ -212,7 +212,7 @@ func (g *gc) scan(ctx context.Context) ([]*blob, error) {
 			continue
 		}
 
-		if strings.HasPrefix(entry.Name(), TempMetaPrefix) {
+		if strings.HasPrefix(entry.Name(), config.CacheTempMetaPrefix) {
 			if now.Sub(info.ModTime()) > minEvictAge {
 				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 					log.G(ctx).WithError(err).WithField("path", path).Warn("remove stale temporary file")

@@ -68,8 +68,8 @@ type Snapshotter interface {
 
 // snapshotter is the nydus Snapshotter.
 type snapshotter struct {
-	// root is the root directory of snapshots and the metadata store.
-	root string
+	// rootDir is the root directory of snapshots and the metadata store.
+	rootDir string
 
 	// ms is containerd's bolt snapshot metadata store.
 	ms *storage.MetaStore
@@ -84,23 +84,23 @@ type snapshotter struct {
 	release chan struct{}
 }
 
-// New returns a snapshotter. Snapshots and metadata live under root, as with
-// containerd's overlay snapshotter.
-func New(root string, fileSystem nydusfs.FileSystem) (Snapshotter, error) {
-	if err := os.MkdirAll(filepath.Join(root, snapshotsDirName), 0o700); err != nil {
+// New returns a snapshotter. Snapshots and metadata live under rootDir, as
+// with containerd's overlay snapshotter.
+func New(rootDir string, fileSystem nydusfs.FileSystem) (Snapshotter, error) {
+	if err := os.MkdirAll(filepath.Join(rootDir, snapshotsDirName), 0o700); err != nil {
 		return nil, err
 	}
 
-	supportsDType, err := fs.SupportsDType(root)
+	supportsDType, err := fs.SupportsDType(rootDir)
 	if err != nil {
 		return nil, err
 	}
 
 	if !supportsDType {
-		return nil, fmt.Errorf("%s does not support d_type. If the backing filesystem is xfs, please reformat with ftype=1 to enable d_type support", root)
+		return nil, fmt.Errorf("%s does not support d_type. If the backing filesystem is xfs, please reformat with ftype=1 to enable d_type support", rootDir)
 	}
 
-	ms, err := storage.NewMetaStore(filepath.Join(root, "metadata.db"), func(options *bolt.Options) error {
+	ms, err := storage.NewMetaStore(filepath.Join(rootDir, "metadata.db"), func(options *bolt.Options) error {
 		options.Timeout = metadataOpenTimeout
 		return nil
 	})
@@ -109,7 +109,7 @@ func New(root string, fileSystem nydusfs.FileSystem) (Snapshotter, error) {
 	}
 
 	var options []string
-	userxattr, err := overlayutils.NeedsUserXAttr(root)
+	userxattr, err := overlayutils.NeedsUserXAttr(rootDir)
 	if err != nil {
 		log.L.WithError(err).Warnf("cannot detect whether \"userxattr\" option needs to be used, assuming to be %v", userxattr)
 	}
@@ -123,7 +123,7 @@ func New(root string, fileSystem nydusfs.FileSystem) (Snapshotter, error) {
 	}
 
 	return &snapshotter{
-		root:       root,
+		rootDir:    rootDir,
 		ms:         ms,
 		options:    options,
 		fileSystem: fileSystem,
@@ -167,7 +167,7 @@ func (s *snapshotter) Usage(ctx context.Context, key string) (snapshots.Usage, e
 	}
 
 	if info.Kind == snapshots.KindActive {
-		du, err := fs.DiskUsage(ctx, s.upperPath(id))
+		du, err := fs.DiskUsage(ctx, s.snapshotFSDir(id))
 		if err != nil {
 			return snapshots.Usage{}, err
 		}
@@ -235,7 +235,7 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
 			return err
 		}
 
-		usage, err := fs.DiskUsage(ctx, s.upperPath(id))
+		usage, err := fs.DiskUsage(ctx, s.snapshotFSDir(id))
 		if err != nil {
 			return err
 		}
@@ -399,7 +399,7 @@ func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
 			return fmt.Errorf("get snapshot info: %w", err)
 		}
 
-		if err := s.chownUpper(filepath.Join(td, "fs"), snap, info); err != nil {
+		if err := s.chownSnapshotFS(filepath.Join(td, "fs"), snap, info); err != nil {
 			return err
 		}
 
@@ -470,17 +470,17 @@ func (s *snapshotter) walkSnapshots(ctx context.Context, fn snapshots.WalkFunc) 
 	return nil
 }
 
-// chownUpper gives a new snapshot's fs directory the owner its mount needs:
-// the root pair of the uid/gid mapping labels of a user namespace, otherwise
-// the owner of the parent's directory.
-func (s *snapshotter) chownUpper(fsDir string, snap storage.Snapshot, info snapshots.Info) error {
+// chownSnapshotFS gives a new snapshot's fs directory the owner its mount
+// needs: the root pair of the uid/gid mapping labels of a user namespace,
+// otherwise the owner of the parent's directory.
+func (s *snapshotter) chownSnapshotFS(snapshotFSDir string, snap storage.Snapshot, info snapshots.Info) error {
 	uid, gid, ok, err := labels(info.Labels).rootPair()
 	if err != nil {
 		return err
 	}
 
 	if !ok && len(snap.ParentIDs) > 0 {
-		st, err := os.Stat(s.upperPath(snap.ParentIDs[0]))
+		st, err := os.Stat(s.snapshotFSDir(snap.ParentIDs[0]))
 		if err != nil {
 			return fmt.Errorf("stat parent: %w", err)
 		}
@@ -497,7 +497,7 @@ func (s *snapshotter) chownUpper(fsDir string, snap storage.Snapshot, info snaps
 		return nil
 	}
 
-	if err := os.Lchown(fsDir, uid, gid); err != nil {
+	if err := os.Lchown(snapshotFSDir, uid, gid); err != nil {
 		return fmt.Errorf("chown snapshot directory: %w", err)
 	}
 
@@ -506,15 +506,15 @@ func (s *snapshotter) chownUpper(fsDir string, snap storage.Snapshot, info snaps
 
 // snapshotsDir returns the directory holding every snapshot directory.
 func (s *snapshotter) snapshotsDir() string {
-	return filepath.Join(s.root, snapshotsDirName)
+	return filepath.Join(s.rootDir, snapshotsDirName)
 }
 
-// upperPath returns the fs directory of a snapshot.
-func (s *snapshotter) upperPath(id string) string {
+// snapshotFSDir returns the fs directory of a snapshot.
+func (s *snapshotter) snapshotFSDir(id string) string {
 	return filepath.Join(s.snapshotsDir(), id, "fs")
 }
 
-// workPath returns the overlay work directory of a snapshot.
-func (s *snapshotter) workPath(id string) string {
+// snapshotWorkDir returns the overlay work directory of a snapshot.
+func (s *snapshotter) snapshotWorkDir(id string) string {
 	return filepath.Join(s.snapshotsDir(), id, "work")
 }
