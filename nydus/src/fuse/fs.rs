@@ -289,6 +289,11 @@ impl Filesystem for ErofsFs {
         // Let the kernel resolve the file handle of an inode it evicted, by
         // looking up "." on it.
         let _ = config.add_capabilities(InitFlags::FUSE_EXPORT_SUPPORT);
+        // Let the kernel enforce POSIX ACL xattrs served by getxattr when
+        // xattrs are enabled.
+        if !self.no_xattr {
+            let _ = config.add_capabilities(InitFlags::FUSE_POSIX_ACL);
+        }
         if config
             .add_capabilities(InitFlags::FUSE_NO_OPEN_SUPPORT)
             .is_ok()
