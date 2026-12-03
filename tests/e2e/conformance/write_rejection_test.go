@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"testing"
 
@@ -89,5 +90,16 @@ func testWriteRejection(t *testing.T, m *mounted) {
 		}
 
 		assert.Empty(t, entries)
+	})
+
+	t.Run("ExistingPathCreate", func(t *testing.T) {
+		t.Parallel()
+		for _, err := range []error{
+			unix.Mkdir(file, 0o755),
+			unix.Mknod(file, unix.S_IFREG|0o644, 0),
+			unix.Symlink("target", file),
+		} {
+			assert.True(t, errors.Is(err, unix.EEXIST) || errors.Is(err, unix.EROFS))
+		}
 	})
 }

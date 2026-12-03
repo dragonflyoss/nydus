@@ -56,7 +56,7 @@ const (
 )
 
 // MergeLayouts are the layouts whose merged images the suites build.
-var MergeLayouts = []string{"zstd-4k", "erofs-lz4", "tar-zstd"}
+var MergeLayouts = []string{"zstd-4k", "erofs-lz4", "tar-zstd", "tar-erofs-lz4"}
 
 // Matrix names the images, as Get takes them, that the contract Data cases
 // run against.
@@ -64,8 +64,8 @@ var Matrix = []string{
 	"zstd-4k", "lz4-64k", "none-4k",
 	"erofs-none", "erofs-lz4", "erofs-zstd",
 	"tar-zstd", "tar-erofs-lz4",
-	MergedPrefix + "zstd-4k", MergedPrefix + "erofs-lz4",
-	HugePrefix + "zstd",
+	MergedPrefix + "zstd-4k", MergedPrefix + "erofs-lz4", MergedPrefix + "tar-erofs-lz4",
+	HugePrefix + "zstd", HugePrefix + "erofs-lz4",
 }
 
 // LayoutOf returns the layout of the image called name, as Get takes it.

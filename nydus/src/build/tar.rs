@@ -16,7 +16,9 @@ use nydus_core::build::inode::{
     flatten_tree, InodeData, InodeInfo, NamedChildren, NodeAttrs, TreeNode,
 };
 use nydus_error::{Context, Error, Result};
-use nydus_format::erofs::{ErofsChunkAddr, XattrEntry, EROFS_XATTR_INDEX_SECURITY};
+use nydus_format::erofs::{
+    ErofsChunkAddr, XattrEntry, EROFS_XATTR_INDEX_SECURITY, NYDUS_XATTR_DIR_IMPLICIT,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
@@ -59,7 +61,7 @@ enum TarNodeData {
 }
 
 impl TarNode {
-    fn implicit_dir() -> Self {
+    fn root_dir() -> Self {
         TarNode {
             mode: 0o040755,
             uid: 0,
@@ -72,6 +74,13 @@ impl TarNode {
             link_group: None,
             data: TarNodeData::Dir(BTreeMap::new()),
         }
+    }
+
+    fn implicit_dir() -> Self {
+        let mut dir = Self::root_dir();
+        dir.xattrs
+            .push(XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, b"1"));
+        dir
     }
 
     fn is_dir(&self) -> bool {
@@ -247,7 +256,7 @@ pub fn build_tar_layer_tree<W: Write>(
     chunk_size: u32,
 ) -> Result<Vec<InodeInfo>> {
     let chunk_size_bits = chunk_size.trailing_zeros();
-    let mut root = TarNode::implicit_dir();
+    let mut root = TarNode::root_dir();
     let mut groups = LinkGroups::default();
     let mut link_counts = HashMap::new();
 
@@ -322,7 +331,7 @@ fn apply_member<W: Write>(
         mtime_nsec,
         xattrs,
     } = member;
-    let xattrs = erofs_xattrs(xattrs);
+    let mut xattrs = erofs_xattrs(xattrs);
     let (name, parent_comps) = path
         .split_last()
         .expect("normalized members are below the root");
@@ -342,7 +351,8 @@ fn apply_member<W: Write>(
             }
             return Ok(());
         }
-        Kind::Dir => {
+        Kind::Dir | Kind::ImplicitDir => {
+            let is_implicit = matches!(kind, Kind::ImplicitDir);
             let parent = ensure_dir(root, parent_comps);
             let TarNodeData::Dir(children) = &mut parent.data else {
                 unreachable!("ensure_dir returns a directory");
@@ -358,6 +368,10 @@ fn apply_member<W: Write>(
             dir.gid = gid;
             dir.mtime = mtime;
             dir.mtime_nsec = mtime_nsec;
+            if is_implicit {
+                xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, b"1"));
+                xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
+            }
             dir.xattrs = xattrs;
             return Ok(());
         }

@@ -14,9 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
-	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 	"github.com/stretchr/testify/assert"
+
+	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
+	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
+	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 )
 
 const randomTarSeeds = 200
@@ -61,14 +63,23 @@ func TestRandomTars(t *testing.T) {
 func TestMutatedTars(t *testing.T) {
 	t.Parallel()
 	mount.FUSE{}.Require(t)
+	runMutatedTars(t, tarLayout{})
+}
 
+func TestMutatedTarsEROFS(t *testing.T) {
+	t.Parallel()
+	mount.MustHaveEROFS(t, fixture.MustLayout(t, "erofs-lz4"))
+	runMutatedTars(t, erofsLZ4Layout)
+}
+
+func runMutatedTars(t *testing.T, layout tarLayout) {
 	bases := make([][]byte, 10)
 	for i := range bases {
 		bases[i] = randomTar(newTarRand(1000+uint64(i)), 64<<10)
 
 		t.Run(fmt.Sprintf("base-%d", i), func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tarConverted, (tarLayout{}).checkTarConversion(t, bases[i]))
+			assert.Equal(t, tarConverted, layout.checkTarConversion(t, bases[i]))
 		})
 	}
 
@@ -78,7 +89,7 @@ func TestMutatedTars(t *testing.T) {
 
 		t.Run(fmt.Sprintf("%03d-%s", seed, desc), func(t *testing.T) {
 			t.Parallel()
-			(tarLayout{}).checkTarConversion(t, data)
+			layout.checkTarConversion(t, data)
 		})
 	}
 }

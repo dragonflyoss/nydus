@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -100,6 +101,51 @@ func testXattr(t *testing.T, m *mounted) {
 		for i := 0; i < 3; i++ {
 			name := fmt.Sprintf("user.large_%02d", i)
 			assert.Equal(t, fstest.Xattr(t, m.src(rel), name), fstest.Xattr(t, m.Path(rel), name))
+		}
+	})
+
+	t.Run("HashCollisions", func(t *testing.T) {
+		t.Parallel()
+		crcPath := m.Path("xattr/crc_collide")
+		assert.Equal(t, []byte("v1"), fstest.Xattr(t, crcPath, "user.foobar"))
+		assert.Equal(t, []byte("v2"), fstest.Xattr(t, crcPath, "user.WvG1c1Td"))
+		assert.Equal(t, []byte("v3"), fstest.Xattr(t, crcPath, "user.J3__T_Km3dVsW_"))
+	})
+
+	t.Run("UnicodeNormalization", func(t *testing.T) {
+		t.Parallel()
+		nfcPath := m.Path("xattr/nfc_nfd")
+		assert.Equal(t, []byte("nfc"), fstest.Xattr(t, nfcPath, "user.caf\xc3\xa9"))
+		assert.Equal(t, []byte("nfd"), fstest.Xattr(t, nfcPath, "user.cafe\xcc\x81"))
+
+		gotNFC, err := os.ReadFile(m.Path("names/caf\xc3\xa9"))
+		assert.NoError(t, err)
+		assert.Equal(t, "nfc", string(gotNFC))
+
+		gotNFD, err := os.ReadFile(m.Path("names/cafe\xcc\x81"))
+		assert.NoError(t, err)
+		assert.Equal(t, "nfd", string(gotNFD))
+	})
+
+	t.Run("SpecialNames", func(t *testing.T) {
+		t.Parallel()
+		assert.Equal(t, []byte("slashval"), fstest.Xattr(t, m.Path("xattr/slash"), "user.boo/hoo"))
+		assert.Equal(t, []byte("1"), fstest.Xattr(t, m.Path("xattr/onebyte"), "user.a"))
+	})
+
+	t.Run("SymlinkWithXattr", func(t *testing.T) {
+		t.Parallel()
+		t32, err := os.Readlink(m.Path("xattr/symlink_32"))
+		assert.NoError(t, err)
+		assert.Equal(t, strings.Repeat("s", 32), t32)
+
+		t1024, err := os.Readlink(m.Path("xattr/symlink_1024"))
+		assert.NoError(t, err)
+		assert.Equal(t, strings.Repeat("l", 1024), t1024)
+
+		if !m.Image.Layout.Tar {
+			assert.Equal(t, []byte("t32"), fstest.Xattr(t, m.Path("xattr/symlink_32"), "trusted.sym"))
+			assert.Equal(t, []byte("t1024"), fstest.Xattr(t, m.Path("xattr/symlink_1024"), "trusted.sym"))
 		}
 	})
 

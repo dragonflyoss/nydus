@@ -109,12 +109,24 @@ func readAt(path string, off, n int64, cold bool) ([]byte, error) {
 
 // SameRange checks that mnt holds the bytes of src in [off, off+n).
 func SameRange(src, mnt string, off, n int64) error {
+	return sameRange(src, mnt, off, n, false)
+}
+
+// SameRangeCold evicts [off, off+n) of mnt from the page cache before
+// checking it as SameRange does.
+func SameRangeCold(src, mnt string, off, n int64) error {
+	return sameRange(src, mnt, off, n, true)
+}
+
+// sameRange checks that mnt holds the bytes of src in [off, off+n), evicting
+// that range of mnt from the page cache first when cold is set.
+func sameRange(src, mnt string, off, n int64, cold bool) error {
 	want, err := ReadAt(src, off, n)
 	if err != nil {
 		return err
 	}
 
-	got, err := ReadAt(mnt, off, n)
+	got, err := readAt(mnt, off, n, cold)
 	if err != nil {
 		return fmt.Errorf("read %s at %d: %w", mnt, off, err)
 	}
@@ -146,6 +158,16 @@ func DropPageCache(t testing.TB, path string) {
 
 	defer func() { _ = f.Close() }()
 	assert.NoError(t, unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED))
+}
+
+// DropCaches syncs dirty data and writes level ("1", "2", or "3") to
+// /proc/sys/vm/drop_caches to evict kernel page, dentry, and inode caches.
+func DropCaches(t testing.TB, level string) {
+	t.Helper()
+	unix.Sync()
+	if !assert.NoError(t, os.WriteFile("/proc/sys/vm/drop_caches", []byte(level), 0o644)) {
+		t.FailNow()
+	}
 }
 
 // ReadMapped runs read, which reads memory mapped from a file of a mount, and

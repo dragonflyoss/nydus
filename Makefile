@@ -33,7 +33,7 @@ COMPATIBILITY_DIR = $(CURDIR)/.test-tmp/compatibility
 # Images in a format BASELINE_VERSION cannot read, skipped when it reads the
 # current images; clear it once the baseline includes the change. z_erofs
 # EOF lcluster index: dragonflyoss/nydus#2223.
-FORWARD_INCOMPATIBLE = (tar-|merged-)?erofs-(lz4|zstd)
+FORWARD_INCOMPATIBLE = (merged-|huge-)?(tar-)?erofs-(lz4|zstd)
 E2E_ENV = NYDUS_BIN="$(NYDUS_BIN)" NYDUSIFY_BIN="$(NYDUSIFY_BIN)" NYDUS_WRITER_BIN="$(NYDUS_WRITER_BIN)" \
 	NYDUS_E2E_CACHE="$(NYDUS_E2E_CACHE)" TMPDIR="$(CURDIR)/.test-tmp" $(COVERAGE_RUN_ENV)
 

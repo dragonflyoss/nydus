@@ -65,7 +65,7 @@ func TestFUSEVsKernel(t *testing.T) {
 	t.Parallel()
 	for _, name := range fixture.MergeLayouts {
 		layout := fixture.MustLayout(t, name)
-		if layout.Tar {
+		if layout.Tar && !layout.Native {
 			continue
 		}
 

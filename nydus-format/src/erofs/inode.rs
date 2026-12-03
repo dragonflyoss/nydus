@@ -7,7 +7,8 @@ use crate::erofs::{
     EROFS_I_DATALAYOUT_BIT, EROFS_I_VERSION_BIT, EROFS_XATTR_ENTRY_HEADER_SIZE,
     EROFS_XATTR_IBODY_HEADER_SIZE, EROFS_XATTR_INDEX_LUSTRE, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS,
     EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT, EROFS_XATTR_INDEX_SECURITY, EROFS_XATTR_INDEX_TRUSTED,
-    EROFS_XATTR_INDEX_USER, NYDUS_XATTR_SUFFIX_NO_XATTR, NYDUS_XATTR_SUFFIX_PREFETCH_BLOBS,
+    EROFS_XATTR_INDEX_USER, NYDUS_XATTR_DIR_IMPLICIT, NYDUS_XATTR_NO_XATTR,
+    NYDUS_XATTR_PREFETCH_BLOBS, NYDUS_XATTR_SUFFIX_PREFIX,
 };
 use crate::error::{Error, Result};
 use crate::utils::bytes::{
@@ -39,9 +40,6 @@ const EROFS_XATTR_PREFIXES: [(u8, &[u8]); 6] = [
     (EROFS_XATTR_INDEX_LUSTRE, b"lustre."),
     (EROFS_XATTR_INDEX_SECURITY, b"security."),
 ];
-
-/// The suffix prefix of every nydus internal xattr, behind `trusted.`.
-const NYDUS_XATTR_SUFFIX_PREFIX: &[u8] = b"nydus.";
 
 /// The compact EROFS inode, `erofs_inode_compact`, 32 bytes.
 ///
@@ -689,24 +687,43 @@ impl XattrEntry {
         }
     }
 
+    /// Creates a nydus internal xattr (`trusted.nydus.<key>`) with `value`.
+    pub fn new_nydus(key: &[u8], value: impl Into<Vec<u8>>) -> Self {
+        Self {
+            name_index: EROFS_XATTR_INDEX_TRUSTED,
+            suffix: [NYDUS_XATTR_SUFFIX_PREFIX, key].concat(),
+            value: value.into(),
+        }
+    }
+
+    fn nydus_key(&self) -> Option<&[u8]> {
+        (self.name_index == EROFS_XATTR_INDEX_TRUSTED)
+            .then(|| self.suffix.strip_prefix(NYDUS_XATTR_SUFFIX_PREFIX))
+            .flatten()
+    }
+
     /// Whether the entry is a nydus internal xattr (`trusted.nydus.*`),
     /// which the image's own tooling writes and hides from users.
     pub fn is_nydus(&self) -> bool {
-        self.name_index == EROFS_XATTR_INDEX_TRUSTED
-            && self.suffix.starts_with(NYDUS_XATTR_SUFFIX_PREFIX)
+        self.nydus_key().is_some()
     }
 
     /// Whether the entry is the root's prefetch blobs xattr
     /// (`trusted.nydus.prefetch.blobs`).
     pub fn is_nydus_prefetch_blobs(&self) -> bool {
-        self.name_index == EROFS_XATTR_INDEX_TRUSTED
-            && self.suffix == NYDUS_XATTR_SUFFIX_PREFETCH_BLOBS
+        self.nydus_key() == Some(NYDUS_XATTR_PREFETCH_BLOBS)
     }
 
     /// Whether the entry is the root's no-xattr marker
     /// (`trusted.nydus.no_xattr`).
     pub fn is_nydus_no_xattr(&self) -> bool {
-        self.name_index == EROFS_XATTR_INDEX_TRUSTED && self.suffix == NYDUS_XATTR_SUFFIX_NO_XATTR
+        self.nydus_key() == Some(NYDUS_XATTR_NO_XATTR)
+    }
+
+    /// Whether the entry is the implicit-directory marker
+    /// (`trusted.nydus.dir.implicit`).
+    pub fn is_nydus_dir_implicit(&self) -> bool {
+        self.nydus_key() == Some(NYDUS_XATTR_DIR_IMPLICIT)
     }
 }
 
@@ -1008,21 +1025,53 @@ mod tests {
     #[test]
     fn xattr_entry_is_nydus_matches_the_trusted_nydus_prefix_only() {
         let test_cases = vec![
-            (&b"trusted.nydus.prefetch.blobs"[..], true, true, false),
-            (b"trusted.nydus.no_xattr", true, false, true),
-            (b"trusted.nydus.other", true, false, false),
-            (b"trusted.nydus.", true, false, false),
-            (b"trusted.nydus.xnydus.prefetch.blobs", true, false, false),
-            (b"trusted.other", false, false, false),
-            (b"user.nydus.prefetch.blobs", false, false, false),
-            (b"security.nydus.no_xattr", false, false, false),
+            (
+                &b"trusted.nydus.prefetch.blobs"[..],
+                true,
+                true,
+                false,
+                false,
+            ),
+            (b"trusted.nydus.no_xattr", true, false, true, false),
+            (b"trusted.nydus.dir.implicit", true, false, false, true),
+            (b"trusted.nydus.other", true, false, false, false),
+            (b"trusted.nydus.", true, false, false, false),
+            (
+                b"trusted.nydus.xnydus.prefetch.blobs",
+                true,
+                false,
+                false,
+                false,
+            ),
+            (b"trusted.other", false, false, false, false),
+            (b"user.nydus.prefetch.blobs", false, false, false, false),
+            (b"security.nydus.no_xattr", false, false, false, false),
         ];
 
-        for (name, nydus, prefetch_blobs, no_xattr) in test_cases {
+        for (name, nydus, prefetch_blobs, no_xattr, dir_implicit) in test_cases {
             let entry = XattrEntry::new(name, Vec::new()).unwrap();
             assert_eq!(entry.is_nydus(), nydus, "{name:?}");
             assert_eq!(entry.is_nydus_prefetch_blobs(), prefetch_blobs, "{name:?}");
             assert_eq!(entry.is_nydus_no_xattr(), no_xattr, "{name:?}");
+            assert_eq!(entry.is_nydus_dir_implicit(), dir_implicit, "{name:?}");
         }
+
+        let marker = XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, b"1");
+        assert!(marker.is_nydus());
+        assert!(marker.is_nydus_dir_implicit());
+        assert_eq!(marker.name(), b"trusted.nydus.dir.implicit");
+        assert_eq!(marker.value, b"1");
+
+        let no_xattr = XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"1");
+        assert!(no_xattr.is_nydus());
+        assert!(no_xattr.is_nydus_no_xattr());
+        assert_eq!(no_xattr.name(), b"trusted.nydus.no_xattr");
+        assert_eq!(no_xattr.value, b"1");
+
+        let prefetch = XattrEntry::new_nydus(NYDUS_XATTR_PREFETCH_BLOBS, "1,2");
+        assert!(prefetch.is_nydus());
+        assert!(prefetch.is_nydus_prefetch_blobs());
+        assert_eq!(prefetch.name(), b"trusted.nydus.prefetch.blobs");
+        assert_eq!(prefetch.value, b"1,2");
     }
 }

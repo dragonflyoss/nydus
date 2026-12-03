@@ -1,6 +1,7 @@
 package fstest
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -10,6 +11,57 @@ import (
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/unix"
 )
+
+// POSIX ACL xattr tags and constants from include/uapi/linux/posix_acl_xattr.h.
+const (
+	aclXattrVersion = 2
+
+	ACLUserObj   uint16 = 0x01
+	ACLUser      uint16 = 0x02
+	ACLGroupObj  uint16 = 0x04
+	ACLGroup     uint16 = 0x08
+	ACLMask      uint16 = 0x10
+	ACLOther     uint16 = 0x20
+	ACLUndefined uint32 = 0xffffffff
+)
+
+// ACLEntry is one entry of a POSIX ACL xattr value.
+type ACLEntry struct {
+	Tag  uint16
+	Perm uint16
+	ID   uint32
+}
+
+// EncodePOSIXACL encodes entries in the Linux posix_acl_xattr v2 binary format.
+func EncodePOSIXACL(entries []ACLEntry) []byte {
+	buf := make([]byte, 4+len(entries)*8)
+	binary.LittleEndian.PutUint32(buf, aclXattrVersion)
+
+	for i, e := range entries {
+		off := 4 + i*8
+		binary.LittleEndian.PutUint16(buf[off:], e.Tag)
+		binary.LittleEndian.PutUint16(buf[off+2:], e.Perm)
+		binary.LittleEndian.PutUint32(buf[off+4:], e.ID)
+	}
+
+	return buf
+}
+
+// EncodeFileCaps encodes permitted and inheritable Linux capability bitmasks
+// into the vfs_cap_data v2 layout from include/uapi/linux/capability.h.
+func EncodeFileCaps(permitted, inheritable uint32) []byte {
+	const (
+		vfsCapRevision2 = 0x02000000
+		vfsCapEffective = 0x00000001
+	)
+
+	buf := make([]byte, 20)
+	binary.LittleEndian.PutUint32(buf, vfsCapRevision2|vfsCapEffective)
+	binary.LittleEndian.PutUint32(buf[4:], permitted)
+	binary.LittleEndian.PutUint32(buf[8:], inheritable)
+
+	return buf
+}
 
 // xattrNames lists the xattr names of path itself, not of a symlink target.
 func xattrNames(path string) ([]string, error) {

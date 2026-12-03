@@ -71,6 +71,16 @@ func TestMerge(t *testing.T) {
 			}
 
 			fstest.CompareTree(t, withMergedNlink(img.Want), fstest.ScanTree(t, m.Root), fstest.CompareOptions{Nlink: true})
+
+			if layout.Native {
+				t.Run("Kernel", func(t *testing.T) {
+					mount.MustHaveEROFS(t, layout)
+					kmnt := filepath.Join(env.WorkDir(t), "kernel")
+					mount.EROFS(t, kmnt, merged, mount.DeviceFiles(t, merged, blobDir, ""))
+					fstest.VerifyMount(t, kmnt, img.Want, img.Compare())
+					fstest.CompareTree(t, withMergedNlink(img.Want), fstest.ScanTree(t, kmnt), fstest.CompareOptions{Nlink: true})
+				})
+			}
 		})
 	}
 }

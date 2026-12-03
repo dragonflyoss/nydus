@@ -11,29 +11,47 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"golang.org/x/sys/unix"
+
 	"github.com/dragonflyoss/nydus/tests/e2e/util/corpus"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
-	"github.com/stretchr/testify/assert"
-	"golang.org/x/sys/unix"
 )
 
 func TestHugeSparseCorpus(t *testing.T) {
 	t.Parallel()
 	mount.FUSE{}.Require(t)
+	runHugeSparseCorpus(t, tarLayout{})
+}
+
+func TestHugeSparseCorpusEROFS(t *testing.T) {
+	t.Parallel()
+	mount.MustHaveEROFS(t, fixture.MustLayout(t, "erofs-lz4"))
+	runHugeSparseCorpus(t, erofsLZ4Layout)
+}
+
+func runHugeSparseCorpus(t *testing.T, layout tarLayout) {
 	testdata := corpus.GoTarTestdata(t)
 
 	for _, name := range corpus.GoTarHugeArchives {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			data := corpus.ReadGoTarArchive(t, corpus.GoTarArchive(testdata, name))
-			img, err := fixture.PackTar(t, bytes.NewReader(data), t.TempDir(), "", 0)
+			work := t.TempDir()
+			img, err := fixture.PackTar(t, bytes.NewReader(data), work, layout.compressor, layout.chunkSize)
 			if !assert.NoError(t, err) {
 				t.FailNow()
 			}
 
-			mnt := mount.Mount(t, mount.FUSE{}, img, mount.Options{Mode: mount.Blob})
-			compareStreamed(t, data, mnt.Root)
+			var root string
+			if layout.kernelOnly {
+				root = filepath.Join(work, "kernel")
+				mount.EROFS(t, root, img.Bootstrap, img.Blobs)
+			} else {
+				root = mount.Mount(t, mount.FUSE{}, img, mount.Options{Mode: mount.Blob}).Root
+			}
+			compareStreamed(t, data, root)
 		})
 	}
 }

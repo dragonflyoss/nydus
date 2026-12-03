@@ -14,10 +14,10 @@ use nydus_core::{BlobId, ErofsReader};
 use nydus_error::{Context, Error, Result};
 use nydus_format::blob::BlobFooter;
 use nydus_format::erofs::{
-    ErofsChunkAddr, ErofsDeviceSlot, ZErofsComprCfgs, EROFS_BLOB_ID_SIZE, EROFS_BLOCK_SIZE,
-    EROFS_FT_BLKDEV, EROFS_FT_CHRDEV, EROFS_FT_DIR, EROFS_FT_FIFO, EROFS_FT_REG_FILE,
-    EROFS_FT_SOCK, EROFS_FT_SYMLINK, EROFS_INODE_CHUNK_BASED, EROFS_INODE_COMPRESSED_FULL,
-    EROFS_NULL_ADDR, Z_EROFS_MAP_HEADER_SIZE,
+    ErofsChunkAddr, ErofsDeviceSlot, ErofsInode, XattrEntry, ZErofsComprCfgs, EROFS_BLOB_ID_SIZE,
+    EROFS_BLOCK_SIZE, EROFS_FT_BLKDEV, EROFS_FT_CHRDEV, EROFS_FT_DIR, EROFS_FT_FIFO,
+    EROFS_FT_REG_FILE, EROFS_FT_SOCK, EROFS_FT_SYMLINK, EROFS_INODE_CHUNK_BASED,
+    EROFS_INODE_COMPRESSED_FULL, EROFS_NULL_ADDR, Z_EROFS_MAP_HEADER_SIZE,
 };
 
 const OCI_WHITEOUT_PREFIX: &[u8] = b".wh.";
@@ -93,18 +93,48 @@ impl<'a> KWayNode<'a> {
         let (layer_index, nid) = self.variants.top();
         Ok((&self.layers[layer_index], nid))
     }
+
+    fn read_variant(
+        &self,
+        layer_index: usize,
+        nid: u64,
+    ) -> Result<(&'a MergeLayer, ErofsInode<'a>, Vec<XattrEntry>)> {
+        let layer = &self.layers[layer_index];
+        let inode = layer
+            .reader
+            .inode(nid)
+            .with_context(|| format!("failed to read inode: {nid}"))?;
+        let xattrs = layer.reader.read_xattrs(nid, &inode)?;
+        Ok((layer, inode, xattrs))
+    }
+
+    fn resolve_attrs_source(&self) -> Result<(&'a MergeLayer, ErofsInode<'a>, Vec<XattrEntry>)> {
+        if !self.variants.is_dir {
+            let (layer_index, nid) = self.variants.top();
+            return self.read_variant(layer_index, nid);
+        }
+
+        let mut fallback = None;
+        for &(layer_index, nid) in self.variants.variants.iter().rev() {
+            let candidate = self.read_variant(layer_index, nid)?;
+            if !candidate.2.iter().any(XattrEntry::is_nydus_dir_implicit) {
+                return Ok(candidate);
+            }
+            if fallback.is_none() {
+                fallback = Some(candidate);
+            }
+        }
+
+        Ok(fallback.expect("a merged path always has at least one variant"))
+    }
 }
 
 impl TreeNode<()> for KWayNode<'_> {
     type LinkKey = MergeLinkId;
 
     fn attrs(&mut self) -> Result<NodeAttrs> {
-        let (layer, nid) = self.top_layer_and_inode()?;
-        let inode = layer
-            .reader
-            .inode(nid)
-            .with_context(|| format!("failed to read inode: {nid}"))?;
-        let mut xattrs = layer.reader.read_xattrs(nid, &inode)?;
+        let (layer, inode, mut xattrs) = self.resolve_attrs_source()?;
+        xattrs.retain(|entry| !entry.is_nydus_dir_implicit());
         xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
         Ok(NodeAttrs {
             mode: inode.mode(),
@@ -255,20 +285,20 @@ fn merge_layer_entries(
 ) {
     if entries
         .iter()
-        .any(|entry| is_opaque_marker(&entry.name, whiteout_spec))
+        .any(|entry| is_opaque_marker(entry, whiteout_spec))
     {
         merged.clear();
     }
     for entry in &entries {
-        if let Some(target) = whiteout_target(&entry.name, whiteout_spec) {
+        if let Some(target) = whiteout_target(entry, whiteout_spec) {
             merged.remove(target);
         }
     }
     for entry in entries {
         if entry.name == b"."
             || entry.name == b".."
-            || is_opaque_marker(&entry.name, whiteout_spec)
-            || whiteout_target(&entry.name, whiteout_spec).is_some()
+            || is_opaque_marker(&entry, whiteout_spec)
+            || whiteout_target(&entry, whiteout_spec).is_some()
         {
             continue;
         }
@@ -752,19 +782,24 @@ fn validate_single_layer_blob_source(path: &Path, reader: &ErofsReader) -> Resul
     Ok(())
 }
 
-fn is_opaque_marker(name: &[u8], whiteout_spec: WhiteoutSpec) -> bool {
-    match whiteout_spec {
-        WhiteoutSpec::Oci => name == OCI_OPAQUE_MARKER,
-    }
+fn is_opaque_marker(entry: &RawDirEntry, whiteout_spec: WhiteoutSpec) -> bool {
+    entry.file_type != EROFS_FT_DIR
+        && match whiteout_spec {
+            WhiteoutSpec::Oci => entry.name == OCI_OPAQUE_MARKER,
+        }
 }
 
-fn whiteout_target(name: &[u8], whiteout_spec: WhiteoutSpec) -> Option<&[u8]> {
+fn whiteout_target(entry: &RawDirEntry, whiteout_spec: WhiteoutSpec) -> Option<&[u8]> {
+    if entry.file_type == EROFS_FT_DIR {
+        return None;
+    }
+
     match whiteout_spec {
         WhiteoutSpec::Oci => {
-            if name == OCI_OPAQUE_MARKER {
+            if entry.name == OCI_OPAQUE_MARKER {
                 None
             } else {
-                name.strip_prefix(OCI_WHITEOUT_PREFIX)
+                entry.name.strip_prefix(OCI_WHITEOUT_PREFIX)
             }
         }
     }
@@ -2374,5 +2409,127 @@ mod tests {
         assert!(head_addrs.iter().any(
             |a| *a >= infos[1].mapped_blkaddr && *a < infos[1].mapped_blkaddr + infos[1].blocks
         ));
+    }
+
+    fn merge_native_tar_layers(dir: &Path, tar_layers: &[&Path]) -> ErofsReader {
+        let options = crate::build::BuildImageOptions::new(
+            PathBuf::from("/unused"),
+            EROFS_BLOCK_SIZE,
+            nydus_format::blob::BlobMetadataCompressor::None,
+            std::collections::HashSet::new(),
+            true,
+        )
+        .unwrap()
+        .with_native(
+            crate::build::NativeLayout::Compressed(nydus_format::erofs::ZErofsCompressor::Lz4),
+            0,
+        )
+        .unwrap();
+
+        let sources: Vec<PathBuf> = tar_layers
+            .iter()
+            .map(|tar_path| {
+                let mut blob_bytes = Vec::new();
+                let image =
+                    crate::build::build_image_from_tar_layer(&options, tar_path, &mut blob_bytes)
+                        .unwrap();
+                let path = dir.join(BlobId::from(image.full_blob_digest).to_string());
+                fs::write(&path, &blob_bytes).unwrap();
+                path
+            })
+            .collect();
+
+        let bootstrap = merge_sources_to_bootstrap_bytes(&sources, WhiteoutSpec::Oci).unwrap();
+        let boot_path = dir.join("merged.boot");
+        fs::write(&boot_path, &bootstrap).unwrap();
+
+        ErofsReader::open_metadata_only(&boot_path).unwrap()
+    }
+
+    #[test]
+    fn merge_preserves_directory_named_wh_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let lower_tar = write_tar_layer(dir.path(), "lower.tar", &[("etc/passwd", b"inside")]);
+        let upper_tar = write_tar_layer(dir.path(), "upper.tar", &[(".wh.etc/somefile", b"keep")]);
+
+        let reader = merge_native_tar_layers(dir.path(), &[&lower_tar, &upper_tar]);
+        let root_nid = reader.superblock().root_nid();
+        let root = reader.inode(root_nid).unwrap();
+        assert!(
+            reader
+                .lookup_dir_entry(root_nid, &root, b"etc")
+                .unwrap()
+                .is_some(),
+            "directory named .wh.etc must not whiteout lower etc/"
+        );
+
+        let wh_dir_nid = reader
+            .lookup_dir_entry(root_nid, &root, b".wh.etc")
+            .unwrap()
+            .expect(".wh.etc directory must survive merge");
+        let wh_dir = reader.inode(wh_dir_nid).unwrap();
+        assert_eq!(wh_dir.file_type(), EROFS_FT_DIR);
+        assert!(reader
+            .lookup_dir_entry(wh_dir_nid, &wh_dir, b"somefile")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn merge_implicit_upper_parent_preserves_lower_dir_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let lower_tar = dir.path().join("lower.tar");
+        {
+            let file = fs::File::create(&lower_tar).unwrap();
+            let mut builder = ::tar::Builder::new(file);
+
+            let mut dir_header = ::tar::Header::new_gnu();
+            dir_header.set_entry_type(::tar::EntryType::Directory);
+            dir_header.set_mode(0o700);
+            dir_header.set_uid(1000);
+            dir_header.set_gid(1001);
+            dir_header.set_size(0);
+            dir_header.set_mtime(1_700_000_000);
+            dir_header.set_cksum();
+            builder
+                .append_data(&mut dir_header, "d1/", std::io::empty())
+                .unwrap();
+
+            let mut file_header = ::tar::Header::new_gnu();
+            file_header.set_entry_type(::tar::EntryType::Regular);
+            file_header.set_mode(0o644);
+            file_header.set_size(2);
+            file_header.set_mtime(1_700_000_000);
+            file_header.set_cksum();
+            builder
+                .append_data(&mut file_header, "d1/lower", &b"lo"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let upper_tar = write_tar_layer(dir.path(), "upper.tar", &[("d1/upper", b"hi")]);
+
+        let reader = merge_native_tar_layers(dir.path(), &[&lower_tar, &upper_tar]);
+        let root_nid = reader.superblock().root_nid();
+        let root = reader.inode(root_nid).unwrap();
+        let d1_nid = reader
+            .lookup_dir_entry(root_nid, &root, b"d1")
+            .unwrap()
+            .unwrap();
+        let d1 = reader.inode(d1_nid).unwrap();
+
+        assert_eq!(d1.mode() & 0o7777, 0o700);
+        assert_eq!(d1.uid(), 1000);
+        assert_eq!(d1.gid(), 1001);
+
+        let xattrs = reader.read_xattrs(d1_nid, &d1).unwrap();
+        assert!(!xattrs.iter().any(XattrEntry::is_nydus_dir_implicit));
+        assert!(reader
+            .lookup_dir_entry(d1_nid, &d1, b"lower")
+            .unwrap()
+            .is_some());
+        assert!(reader
+            .lookup_dir_entry(d1_nid, &d1, b"upper")
+            .unwrap()
+            .is_some());
     }
 }

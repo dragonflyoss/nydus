@@ -4,16 +4,51 @@
 package corpus
 
 import (
+	"crypto/sha256"
+	"embed"
 	"encoding/binary"
+	"fmt"
 	"hash/fnv"
 	randv2 "math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/unix"
 )
+
+//go:embed *.go
+var sources embed.FS
+
+// sourceHash computes the generator fingerprint once per process.
+var sourceHash = sync.OnceValues(func() (string, error) {
+	files, err := sources.ReadDir(".")
+	if err != nil {
+		return "", err
+	}
+
+	var key strings.Builder
+
+	for _, f := range files {
+		data, err := sources.ReadFile(f.Name())
+		if err != nil {
+			return "", err
+		}
+
+		fmt.Fprintf(&key, "%x", sha256.Sum256(data))
+	}
+
+	return key.String(), nil
+})
+
+// SourceHash fingerprints the generators compiled into the test binary,
+// including when the binary runs outside the checkout.
+func SourceHash() (string, error) {
+	return sourceHash()
+}
 
 // Bytes returns n pseudo-random bytes derived from seed, the same on every
 // run, so a test can know a file's content without keeping it.
@@ -182,10 +217,10 @@ func (c *Corpus) Chown(t testing.TB, name string, uid, gid int) {
 	assert.NoError(t, os.Lchown(c.path(name), uid, gid))
 }
 
-// SetXattr sets an extended attribute.
+// SetXattr sets an extended attribute without following symlinks.
 func (c *Corpus) SetXattr(t testing.TB, name, key string, value []byte) {
 	t.Helper()
-	assert.NoError(t, unix.Setxattr(c.path(name), key, value, 0))
+	assert.NoError(t, unix.Lsetxattr(c.path(name), key, value, 0))
 }
 
 // setTimes sets the access and modification time, without following symlinks.
