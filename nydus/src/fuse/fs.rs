@@ -271,7 +271,7 @@ fn erofs_ft_to_kind(ft: u8) -> FileType {
 }
 
 fn should_hide_xattr(ino: u64, entry: &XattrEntry) -> bool {
-    ino == FUSE_ROOT_ID && entry.is_nydus()
+    (ino == FUSE_ROOT_ID && entry.is_nydus()) || crate::build::tar::is_implicit_dir_xattr(entry)
 }
 
 impl Filesystem for ErofsFs {

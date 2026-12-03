@@ -1,3 +1,4 @@
+use super::tar::is_implicit_dir_xattr;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -99,12 +100,41 @@ impl TreeNode<()> for KWayNode<'_> {
     type LinkKey = MergeLinkId;
 
     fn attrs(&mut self) -> Result<NodeAttrs> {
-        let (layer, nid) = self.top_layer_and_inode()?;
-        let inode = layer
-            .reader
-            .inode(nid)
-            .with_context(|| format!("failed to read inode: {nid}"))?;
-        let mut xattrs = layer.reader.read_xattrs(nid, &inode)?;
+        let (layer, inode, mut xattrs) = if self.variants.is_dir {
+            // Walk stacked directory variants top-down and pick the highest
+            // explicit directory so an upper tar layer's synthesized implicit
+            // parent directory (0755 root:root) never clobbers lower metadata.
+            let mut fallback = None;
+            let mut chosen = None;
+            for &(layer_index, nid) in self.variants.variants.iter().rev() {
+                let layer = &self.layers[layer_index];
+                let inode = layer
+                    .reader
+                    .inode(nid)
+                    .with_context(|| format!("failed to read inode: {nid}"))?;
+                let xattrs = layer.reader.read_xattrs(nid, &inode)?;
+                let implicit = xattrs.iter().any(is_implicit_dir_xattr);
+                if !implicit {
+                    chosen = Some((layer, inode, xattrs));
+                    break;
+                }
+                if fallback.is_none() {
+                    fallback = Some((layer, inode, xattrs));
+                }
+            }
+            chosen
+                .or(fallback)
+                .expect("a merged path always has at least one variant")
+        } else {
+            let (layer, nid) = self.top_layer_and_inode()?;
+            let inode = layer
+                .reader
+                .inode(nid)
+                .with_context(|| format!("failed to read inode: {nid}"))?;
+            let xattrs = layer.reader.read_xattrs(nid, &inode)?;
+            (layer, inode, xattrs)
+        };
+        xattrs.retain(|entry| !is_implicit_dir_xattr(entry));
         xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
         Ok(NodeAttrs {
             mode: inode.mode(),
@@ -253,22 +283,27 @@ fn merge_layer_entries(
     layer_index: usize,
     whiteout_spec: WhiteoutSpec,
 ) {
-    if entries
-        .iter()
-        .any(|entry| is_opaque_marker(&entry.name, whiteout_spec))
-    {
+    // Only non-directory entries act as OCI whiteouts or opaque markers; a
+    // directory named `.wh.<name>` (e.g. `.wh.etc/somefile`) is an ordinary
+    // directory, matching containerd's archive.Apply / OCI layer semantics.
+    if entries.iter().any(|entry| {
+        entry.file_type != EROFS_FT_DIR && is_opaque_marker(&entry.name, whiteout_spec)
+    }) {
         merged.clear();
     }
     for entry in &entries {
-        if let Some(target) = whiteout_target(&entry.name, whiteout_spec) {
-            merged.remove(target);
+        if entry.file_type != EROFS_FT_DIR {
+            if let Some(target) = whiteout_target(&entry.name, whiteout_spec) {
+                merged.remove(target);
+            }
         }
     }
     for entry in entries {
         if entry.name == b"."
             || entry.name == b".."
-            || is_opaque_marker(&entry.name, whiteout_spec)
-            || whiteout_target(&entry.name, whiteout_spec).is_some()
+            || (entry.file_type != EROFS_FT_DIR
+                && (is_opaque_marker(&entry.name, whiteout_spec)
+                    || whiteout_target(&entry.name, whiteout_spec).is_some()))
         {
             continue;
         }
@@ -2374,5 +2409,161 @@ mod tests {
         assert!(head_addrs.iter().any(
             |a| *a >= infos[1].mapped_blkaddr && *a < infos[1].mapped_blkaddr + infos[1].blocks
         ));
+    }
+
+    #[test]
+    fn merge_preserves_directory_named_wh_prefix() {
+        use crate::build::{build_image_from_tar_layer, BuildImageOptions, NativeLayout};
+        use nydus_format::blob::BlobMetadataCompressor;
+        use nydus_format::erofs::ZErofsCompressor;
+        use std::collections::HashSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lower_tar = write_tar_layer(dir.path(), "lower.tar", &[("etc/passwd", b"inside")]);
+        let upper_tar = write_tar_layer(dir.path(), "upper.tar", &[(".wh.etc/somefile", b"keep")]);
+
+        let options = BuildImageOptions::new(
+            PathBuf::from("/unused"),
+            EROFS_BLOCK_SIZE,
+            BlobMetadataCompressor::None,
+            HashSet::new(),
+            true,
+        )
+        .unwrap()
+        .with_native(NativeLayout::Compressed(ZErofsCompressor::Lz4), 0)
+        .unwrap();
+
+        let build_blob = |tar_path: &Path| {
+            let mut blob_bytes = Vec::new();
+            let image = build_image_from_tar_layer(&options, tar_path, &mut blob_bytes).unwrap();
+            let path = dir
+                .path()
+                .join(BlobId::from(image.full_blob_digest).to_string());
+            fs::write(&path, &blob_bytes).unwrap();
+            path
+        };
+
+        let lower_blob = build_blob(&lower_tar);
+        let upper_blob = build_blob(&upper_tar);
+        let bootstrap =
+            merge_sources_to_bootstrap_bytes(&[lower_blob, upper_blob], WhiteoutSpec::Oci).unwrap();
+        let boot_path = dir.path().join("merged.boot");
+        fs::write(&boot_path, &bootstrap).unwrap();
+
+        let reader = ErofsReader::open_metadata_only(&boot_path).unwrap();
+        let root_nid = reader.superblock().root_nid();
+        let root = reader.inode(root_nid).unwrap();
+        assert!(
+            reader
+                .lookup_dir_entry(root_nid, &root, b"etc")
+                .unwrap()
+                .is_some(),
+            "directory named .wh.etc must not whiteout lower etc/"
+        );
+        let wh_dir_nid = reader
+            .lookup_dir_entry(root_nid, &root, b".wh.etc")
+            .unwrap()
+            .expect(".wh.etc directory must survive merge");
+        let wh_dir = reader.inode(wh_dir_nid).unwrap();
+        assert_eq!(wh_dir.file_type(), EROFS_FT_DIR);
+        assert!(reader
+            .lookup_dir_entry(wh_dir_nid, &wh_dir, b"somefile")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn merge_implicit_upper_parent_preserves_lower_dir_metadata() {
+        use crate::build::{build_image_from_tar_layer, BuildImageOptions, NativeLayout};
+        use nydus_format::blob::BlobMetadataCompressor;
+        use nydus_format::erofs::ZErofsCompressor;
+        use std::collections::HashSet;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Layer 0: explicit d1/ directory with custom mode 0700 and uid/gid 1000:1001.
+        let lower_tar = dir.path().join("lower.tar");
+        {
+            let f = fs::File::create(&lower_tar).unwrap();
+            let mut b = ::tar::Builder::new(f);
+            let mut dh = ::tar::Header::new_gnu();
+            dh.set_entry_type(::tar::EntryType::Directory);
+            dh.set_mode(0o700);
+            dh.set_uid(1000);
+            dh.set_gid(1001);
+            dh.set_size(0);
+            dh.set_mtime(1_700_000_000);
+            dh.set_cksum();
+            b.append_data(&mut dh, "d1/", std::io::empty()).unwrap();
+
+            let mut fh = ::tar::Header::new_gnu();
+            fh.set_entry_type(::tar::EntryType::Regular);
+            fh.set_mode(0o644);
+            fh.set_size(2);
+            fh.set_mtime(1_700_000_000);
+            fh.set_cksum();
+            b.append_data(&mut fh, "d1/lower", &b"lo"[..]).unwrap();
+            b.finish().unwrap();
+        }
+
+        // Layer 1: child d1/upper WITHOUT an explicit d1/ directory header.
+        let upper_tar = write_tar_layer(dir.path(), "upper.tar", &[("d1/upper", b"hi")]);
+
+        let options = BuildImageOptions::new(
+            PathBuf::from("/unused"),
+            EROFS_BLOCK_SIZE,
+            BlobMetadataCompressor::None,
+            HashSet::new(),
+            true,
+        )
+        .unwrap()
+        .with_native(NativeLayout::Compressed(ZErofsCompressor::Lz4), 0)
+        .unwrap();
+
+        let build_blob = |tar_path: &Path| {
+            let mut blob_bytes = Vec::new();
+            let image = build_image_from_tar_layer(&options, tar_path, &mut blob_bytes).unwrap();
+            let path = dir
+                .path()
+                .join(BlobId::from(image.full_blob_digest).to_string());
+            fs::write(&path, &blob_bytes).unwrap();
+            path
+        };
+
+        let lower_blob = build_blob(&lower_tar);
+        let upper_blob = build_blob(&upper_tar);
+        let bootstrap =
+            merge_sources_to_bootstrap_bytes(&[lower_blob, upper_blob], WhiteoutSpec::Oci).unwrap();
+        let boot_path = dir.path().join("merged.boot");
+        fs::write(&boot_path, &bootstrap).unwrap();
+
+        let reader = ErofsReader::open_metadata_only(&boot_path).unwrap();
+        let root_nid = reader.superblock().root_nid();
+        let root = reader.inode(root_nid).unwrap();
+        let d1_nid = reader
+            .lookup_dir_entry(root_nid, &root, b"d1")
+            .unwrap()
+            .unwrap();
+        let d1 = reader.inode(d1_nid).unwrap();
+        assert_eq!(
+            d1.mode() & 0o7777,
+            0o700,
+            "lower dir mode must be preserved"
+        );
+        assert_eq!(d1.uid(), 1000, "lower dir uid must be preserved");
+        assert_eq!(d1.gid(), 1001, "lower dir gid must be preserved");
+        let xattrs = reader.read_xattrs(d1_nid, &d1).unwrap();
+        assert!(
+            !xattrs.iter().any(is_implicit_dir_xattr),
+            "implicit_dir marker must be stripped from merged bootstrap"
+        );
+        assert!(reader
+            .lookup_dir_entry(d1_nid, &d1, b"lower")
+            .unwrap()
+            .is_some());
+        assert!(reader
+            .lookup_dir_entry(d1_nid, &d1, b"upper")
+            .unwrap()
+            .is_some());
     }
 }

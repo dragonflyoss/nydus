@@ -82,6 +82,9 @@ pub(super) struct Member {
 
 pub(super) enum Kind {
     Dir,
+    /// An implicit parent directory synthesized because a member referenced a
+    /// path below it without an explicit directory header in this layer.
+    ImplicitDir,
     /// A regular file of this size, whose data is passed along.
     Reg(u64),
     Symlink(Vec<u8>),
@@ -1062,7 +1065,7 @@ impl Tree {
                     if emit_all || setgid {
                         out.push(Member {
                             path: components(&dir),
-                            kind: Kind::Dir,
+                            kind: Kind::ImplicitDir,
                             mode: 0o755,
                             uid: 0,
                             gid: node.borrow().gid,
@@ -1486,7 +1489,7 @@ mod tests {
     fn describe(m: &Member) -> String {
         let path = |p: &[Vec<u8>]| text(&p.join(&b'/'));
         let (kind, extra) = match &m.kind {
-            Kind::Dir => ('5', String::new()),
+            Kind::Dir | Kind::ImplicitDir => ('5', String::new()),
             Kind::Reg(_) => ('0', String::new()),
             Kind::Symlink(target) => ('2', text(target)),
             Kind::Link(target) => ('1', path(target)),

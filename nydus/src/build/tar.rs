@@ -16,7 +16,9 @@ use nydus_core::build::inode::{
     flatten_tree, InodeData, InodeInfo, NamedChildren, NodeAttrs, TreeNode,
 };
 use nydus_error::{Context, Error, Result};
-use nydus_format::erofs::{ErofsChunkAddr, XattrEntry, EROFS_XATTR_INDEX_SECURITY};
+use nydus_format::erofs::{
+    ErofsChunkAddr, XattrEntry, EROFS_XATTR_INDEX_SECURITY, EROFS_XATTR_INDEX_TRUSTED,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
@@ -24,6 +26,17 @@ use std::path::Path;
 
 /// Name suffix of `security.capability`, the file capabilities xattr.
 const XATTR_CAPABILITY_SUFFIX: &[u8] = b"capability";
+
+/// Internal xattr stamped on directories synthesized implicitly for a tar
+/// layer (when a child appeared without an explicit parent directory header).
+/// `merge` uses this marker to preserve lower-layer explicit directory
+/// metadata and strips it from the merged bootstrap.
+pub(crate) const IMPLICIT_DIR_XATTR_NAME: &[u8] = b"trusted.nydus.implicit_dir";
+pub(crate) const IMPLICIT_DIR_XATTR_SUFFIX: &[u8] = b"nydus.implicit_dir";
+
+pub(crate) fn is_implicit_dir_xattr(entry: &XattrEntry) -> bool {
+    entry.name_index == EROFS_XATTR_INDEX_TRUSTED && entry.suffix == IMPLICIT_DIR_XATTR_SUFFIX
+}
 
 /// One filesystem object accumulated from the layer streams.
 struct TarNode {
@@ -59,7 +72,7 @@ enum TarNodeData {
 }
 
 impl TarNode {
-    fn implicit_dir() -> Self {
+    fn root_dir() -> Self {
         TarNode {
             mode: 0o040755,
             uid: 0,
@@ -72,6 +85,14 @@ impl TarNode {
             link_group: None,
             data: TarNodeData::Dir(BTreeMap::new()),
         }
+    }
+
+    fn implicit_dir() -> Self {
+        let mut dir = Self::root_dir();
+        if let Some(marker) = XattrEntry::new(IMPLICIT_DIR_XATTR_NAME, b"1".to_vec()) {
+            dir.xattrs.push(marker);
+        }
+        dir
     }
 
     fn is_dir(&self) -> bool {
@@ -247,7 +268,7 @@ pub fn build_tar_layer_tree<W: Write>(
     chunk_size: u32,
 ) -> Result<Vec<InodeInfo>> {
     let chunk_size_bits = chunk_size.trailing_zeros();
-    let mut root = TarNode::implicit_dir();
+    let mut root = TarNode::root_dir();
     let mut groups = LinkGroups::default();
     let mut link_counts = HashMap::new();
 
@@ -342,7 +363,8 @@ fn apply_member<W: Write>(
             }
             return Ok(());
         }
-        Kind::Dir => {
+        Kind::Dir | Kind::ImplicitDir => {
+            let is_implicit = matches!(kind, Kind::ImplicitDir);
             let parent = ensure_dir(root, parent_comps);
             let TarNodeData::Dir(children) = &mut parent.data else {
                 unreachable!("ensure_dir returns a directory");
@@ -358,7 +380,17 @@ fn apply_member<W: Write>(
             dir.gid = gid;
             dir.mtime = mtime;
             dir.mtime_nsec = mtime_nsec;
-            dir.xattrs = xattrs;
+            if is_implicit {
+                let mut xattrs = xattrs;
+                if let Some(marker) = XattrEntry::new(IMPLICIT_DIR_XATTR_NAME, b"1".to_vec()) {
+                    xattrs.push(marker);
+                    xattrs
+                        .sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
+                }
+                dir.xattrs = xattrs;
+            } else {
+                dir.xattrs = xattrs;
+            }
             return Ok(());
         }
         Kind::Reg(size) => {
