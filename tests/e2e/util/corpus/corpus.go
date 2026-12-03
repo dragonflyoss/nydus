@@ -217,10 +217,10 @@ func (c *Corpus) Chown(t testing.TB, name string, uid, gid int) {
 	assert.NoError(t, os.Lchown(c.path(name), uid, gid))
 }
 
-// SetXattr sets an extended attribute.
+// SetXattr sets an extended attribute without following symlinks.
 func (c *Corpus) SetXattr(t testing.TB, name, key string, value []byte) {
 	t.Helper()
-	assert.NoError(t, unix.Setxattr(c.path(name), key, value, 0))
+	assert.NoError(t, unix.Lsetxattr(c.path(name), key, value, 0))
 }
 
 // setTimes sets the access and modification time, without following symlinks.

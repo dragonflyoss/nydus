@@ -81,6 +81,44 @@ func stressSecurity(t testing.TB, c *Corpus) {
 	c.CreateFile(t, "security/acl_many_entries", []byte("x"))
 	c.setACL(t, "security/acl_many_entries", big, false)
 
+	// Explicit ACL enforcement fixtures (fstests generic/099, generic/105):
+	// uid 10001 granted read; uid 10002 explicitly denied; other denied.
+	enforceFileACL := []aclEntry{
+		{Tag: aclUserObj, Perm: 6, ID: aclUndefined},
+		{Tag: aclUser, Perm: 4, ID: 10001},
+		{Tag: aclUser, Perm: 0, ID: 10002},
+		{Tag: aclGroupObj, Perm: 0, ID: aclUndefined},
+		{Tag: aclMask, Perm: 4, ID: aclUndefined},
+		{Tag: aclOther, Perm: 0, ID: aclUndefined},
+	}
+	c.CreateFile(t, "security/acl_enforce_file", []byte("acl-secret"))
+	c.Chmod(t, "security/acl_enforce_file", 0o600)
+	c.setACL(t, "security/acl_enforce_file", enforceFileACL, false)
+
+	// Directory with named-user ACL lacking x perm (uid 10001: r--, uid 10002: r-x).
+	enforceDirACL := []aclEntry{
+		{Tag: aclUserObj, Perm: 7, ID: aclUndefined},
+		{Tag: aclUser, Perm: 4, ID: 10001},
+		{Tag: aclUser, Perm: 5, ID: 10002},
+		{Tag: aclGroupObj, Perm: 0, ID: aclUndefined},
+		{Tag: aclMask, Perm: 5, ID: aclUndefined},
+		{Tag: aclOther, Perm: 0, ID: aclUndefined},
+	}
+	c.CreateDir(t, "security/acl_dir_noexec")
+	c.CreateFile(t, "security/acl_dir_noexec/child", []byte("inside"))
+	c.Chmod(t, "security/acl_dir_noexec/child", 0o644)
+	c.Chmod(t, "security/acl_dir_noexec", 0o700)
+	c.setACL(t, "security/acl_dir_noexec", enforceDirACL, false)
+
+	// World-writable sticky directory with a symlink owned by uid 10001
+	// pointing to a root-owned file (fstests generic/597 fs.protected_symlinks).
+	c.CreateDir(t, "security/sticky_sym_dir")
+	c.CreateFile(t, "security/sticky_sym_dir/target", []byte("protected-target"))
+	c.Chmod(t, "security/sticky_sym_dir/target", 0o644)
+	c.CreateSymlink(t, "security/sticky_sym_dir/sym_by_10001", "target")
+	c.Chown(t, "security/sticky_sym_dir/sym_by_10001", 10001, 10001)
+	c.Chmod(t, "security/sticky_sym_dir", 0o1777)
+
 	for i := range 20 {
 		name := fmt.Sprintf("security/caps_%02d", i)
 		c.CreateFile(t, name, []byte(name))
@@ -335,6 +373,29 @@ func stressXattrs(t testing.TB, c *Corpus, rng *mathrand.Rand) {
 	for i := range 120 {
 		c.SetXattr(t, "xattr/many", fmt.Sprintf("user.m%03d", i), []byte{byte(i)})
 	}
+
+	// fstests generic/337: CRC32C-colliding xattr names.
+	c.CreateFile(t, "xattr/crc_collide", []byte("crc"))
+	c.SetXattr(t, "xattr/crc_collide", "user.foobar", []byte("v1"))
+	c.SetXattr(t, "xattr/crc_collide", "user.WvG1c1Td", []byte("v2"))
+	c.SetXattr(t, "xattr/crc_collide", "user.J3__T_Km3dVsW_", []byte("v3"))
+
+	// fstests generic/454: NFC vs NFD raw-byte distinct xattr keys.
+	c.CreateFile(t, "xattr/nfc_nfd", []byte("uni"))
+	c.SetXattr(t, "xattr/nfc_nfd", "user.caf\xc3\xa9", []byte("nfc"))
+	c.SetXattr(t, "xattr/nfc_nfd", "user.cafe\xcc\x81", []byte("nfd"))
+
+	// fstests generic/523 & generic/611: slash in xattr name & 1-byte name.
+	c.CreateFile(t, "xattr/slash", []byte("s"))
+	c.SetXattr(t, "xattr/slash", "user.boo/hoo", []byte("slashval"))
+	c.CreateFile(t, "xattr/onebyte", []byte("o"))
+	c.SetXattr(t, "xattr/onebyte", "user.a", []byte("1"))
+
+	// fstests generic/754: symlinks (32..1024B) carrying xattrs retain uncorrupted targets.
+	c.CreateSymlink(t, "xattr/symlink_32", strings.Repeat("s", 32))
+	c.SetXattr(t, "xattr/symlink_32", "trusted.sym", []byte("t32"))
+	c.CreateSymlink(t, "xattr/symlink_1024", strings.Repeat("l", 1024))
+	c.SetXattr(t, "xattr/symlink_1024", "trusted.sym", []byte("t1024"))
 }
 
 // stressNames covers the full 1..255 byte range plus the byte sequences that
@@ -357,6 +418,9 @@ func stressNames(t testing.TB, c *Corpus) {
 	for _, name := range []string{"pre", "pre0", "preA", "prea", "pre_", "pre~"} {
 		c.CreateFile(t, "names/"+name, []byte(name))
 	}
+	// fstests generic/453: distinct NFC vs NFD raw-byte filenames.
+	c.CreateFile(t, "names/caf\xc3\xa9", []byte("nfc"))
+	c.CreateFile(t, "names/cafe\xcc\x81", []byte("nfd"))
 }
 
 // stressRawNames uses names that are not valid UTF-8. A Linux filename is any

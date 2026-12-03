@@ -111,6 +111,30 @@ func TestCorruptImage(t *testing.T) {
 					assert.Equal(t, 1, exitErr.ExitCode())
 				}
 			}
+
+			// fstests generic/743: MADV_POPULATE_READ on a corrupt file must return
+			// an error (EIO/EINVAL) promptly rather than looping VM_FAULT_RETRY.
+			if tc.blob {
+				fd, err := unix.Open(filepath.Join(mnt, "victim"), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+				if err == nil {
+					defer func() { _ = unix.Close(fd) }()
+					data, merr := unix.Mmap(fd, 0, 4096, unix.PROT_READ, unix.MAP_SHARED)
+					if merr == nil {
+						defer func() { _ = unix.Munmap(data) }()
+						done := make(chan error, 1)
+						go func() {
+							// MADV_POPULATE_READ = 22 (Linux 5.14+).
+							done <- unix.Madvise(data, 22)
+						}()
+						select {
+						case err := <-done:
+							assert.Error(t, err)
+						case <-time.After(5 * time.Second):
+							t.Fatal("kernel bug (fstests generic/743): MADV_POPULATE_READ hung >5s on corrupt compressed EROFS data (infinite VM_FAULT_RETRY loop)")
+						}
+					}
+				}
+			}
 		})
 	}
 }

@@ -69,6 +69,7 @@ var semanticCases = []testCase{
 	{name: "DirectIO", test: testDirectIO, applies: func(m *mounted) bool {
 		return m.directIO(m.Path(directIOFile))
 	}},
+	{name: "FstestsRO", test: testFstestsRO},
 	{name: "Concurrency", test: testConcurrency},
 	{name: "Attributes", test: testAttributes},
 }
@@ -89,7 +90,7 @@ var ownCases = []struct {
 }{
 	{name: "BackendFailure", test: testBackendFailure, daemonOnly: true},
 	{name: "Lifecycle", test: testLifecycle},
-	{name: "FileHandle", test: testFileHandle, daemonOnly: true},
+	{name: "FileHandle", test: testFileHandle},
 }
 
 func semanticImage(t *testing.T) fixture.Image {
