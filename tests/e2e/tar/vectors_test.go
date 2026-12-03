@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
-	"github.com/stretchr/testify/assert"
 )
 
 func TestVectors(t *testing.T) {

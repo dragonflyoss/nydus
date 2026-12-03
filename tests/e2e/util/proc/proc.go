@@ -6,10 +6,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"golang.org/x/sys/unix"
 )
 
 // Sample is a point-in-time view of a process.
@@ -130,4 +134,59 @@ func ExpectGone(t testing.TB, pids []int, timeout time.Duration) {
 
 		<-tick.C
 	}
+}
+
+// RunAsFSID runs fn on an OS-locked thread whose filesystem UID and GID have
+// been switched to uid and gid, restoring both to 0 before returning. The
+// thread stays locked if restoring root credentials fails so it is never
+// returned to the Go scheduler in a degraded state.
+func RunAsFSID(t testing.TB, uid, gid int, fn func() error) error {
+	t.Helper()
+	runtime.LockOSThread()
+
+	defer func() {
+		_ = unix.Setfsuid(0)
+		_ = unix.Setfsgid(0)
+
+		if fsuid, fsgid, err := threadFSIDs(); err == nil && fsuid == 0 && fsgid == 0 {
+			runtime.UnlockOSThread()
+		}
+	}()
+
+	_ = unix.Setfsgid(gid)
+	_ = unix.Setfsuid(uid)
+
+	fsuid, fsgid, err := threadFSIDs()
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+	if !assert.Equal(t, uid, fsuid) {
+		t.FailNow()
+	}
+	if !assert.Equal(t, gid, fsgid) {
+		t.FailNow()
+	}
+
+	return fn()
+}
+
+func threadFSIDs() (fsuid, fsgid int, err error) {
+	status, err := Status("/proc/thread-self/status")
+	if err != nil {
+		return -1, -1, err
+	}
+
+	ids := make([]int, 2)
+
+	for i, key := range []string{"Uid", "Gid"} {
+		fields := strings.Fields(status[key])
+		if len(fields) != 4 {
+			return -1, -1, fmt.Errorf("unexpected %s line %q", key, status[key])
+		}
+		if ids[i], err = strconv.Atoi(fields[3]); err != nil {
+			return -1, -1, err
+		}
+	}
+
+	return ids[0], ids[1], nil
 }

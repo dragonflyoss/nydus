@@ -231,10 +231,16 @@ pub const EROFS_DEVICESLOT_SIZE: usize = 128;
 /// The block address of a hole in a chunk-based file.
 pub const EROFS_NULL_ADDR: u64 = u64::MAX;
 
-/// Nydus internal xattr suffix for prefetch blobs
-/// (`trusted.nydus.prefetch.blobs`).
-pub const NYDUS_XATTR_SUFFIX_PREFETCH_BLOBS: &[u8] = b"nydus.prefetch.blobs";
+/// Nydus internal xattr suffix prefix behind `trusted.` (`trusted.nydus.*`).
+pub const NYDUS_XATTR_SUFFIX_PREFIX: &[u8] = b"nydus.";
 
-/// Nydus internal xattr suffix marking an image built without xattrs
+/// Nydus internal xattr key for prefetch blobs (`trusted.nydus.prefetch.blobs`).
+pub const NYDUS_XATTR_PREFETCH_BLOBS: &[u8] = b"prefetch.blobs";
+
+/// Nydus internal xattr key marking an image built without xattrs
 /// (`trusted.nydus.no_xattr`).
-pub const NYDUS_XATTR_SUFFIX_NO_XATTR: &[u8] = b"nydus.no_xattr";
+pub const NYDUS_XATTR_NO_XATTR: &[u8] = b"no_xattr";
+
+/// Nydus internal xattr key marking a directory synthesized implicitly for
+/// a tar layer (`trusted.nydus.dir.implicit`).
+pub const NYDUS_XATTR_DIR_IMPLICIT: &[u8] = b"dir.implicit";

@@ -190,4 +190,109 @@ func testZeroCopy(t *testing.T, m *mounted) {
 
 		assert.EqualValues(t, 2, stx.Size)
 	})
+
+	t.Run("DirtyPipe", func(t *testing.T) {
+		t.Parallel()
+		want := m.wantBytes(t, rel)
+		path := m.Path(rel)
+
+		var pipeFDs [2]int
+		if !assert.NoError(t, unix.Pipe2(pipeFDs[:], unix.O_CLOEXEC)) {
+			t.FailNow()
+		}
+
+		defer func() {
+			_ = unix.Close(pipeFDs[0])
+			_ = unix.Close(pipeFDs[1])
+		}()
+
+		pipeSize, err := unix.FcntlInt(uintptr(pipeFDs[1]), unix.F_GETPIPE_SZ, 0)
+		if !assert.NoError(t, err) || pipeSize <= 0 {
+			pipeSize = 65536
+		}
+
+		fill := make([]byte, 4096)
+		for written := 0; written < pipeSize; {
+			n, werr := unix.Write(pipeFDs[1], fill[:min(len(fill), pipeSize-written)])
+			if !assert.NoError(t, werr) {
+				t.FailNow()
+			}
+
+			written += n
+		}
+
+		for drained := 0; drained < pipeSize; {
+			n, rerr := unix.Read(pipeFDs[0], fill[:min(len(fill), pipeSize-drained)])
+			if !assert.NoError(t, rerr) {
+				t.FailNow()
+			}
+
+			drained += n
+		}
+
+		roFD := openRO(t, path)
+		off := int64(0)
+		n, err := unix.Splice(roFD, &off, pipeFDs[1], nil, 1, 0)
+		if !assert.NoError(t, err) || !assert.EqualValues(t, 1, n) {
+			t.FailNow()
+		}
+
+		_, err = unix.Write(pipeFDs[1], []byte("DIRTYPIPE_CORRUPTION"))
+		assert.NoError(t, err)
+
+		gotWarm, err := os.ReadFile(path)
+		assert.NoError(t, err)
+		assert.True(t, bytes.Equal(want, gotWarm))
+
+		assert.NoError(t, unix.Fadvise(roFD, 0, 0, unix.FADV_DONTNEED))
+		gotCold := make([]byte, len(want))
+		rn, rerr := unix.Pread(roFD, gotCold, 0)
+		assert.NoError(t, rerr)
+		assert.True(t, bytes.Equal(want, gotCold[:rn]))
+	})
+
+	t.Run("CopyFileRangeEdges", func(t *testing.T) {
+		t.Parallel()
+		smallRel := "files/small_100b"
+		want := m.wantBytes(t, smallRel)
+		srcFD := openRO(t, m.Path(smallRel))
+
+		roDst := openRO(t, m.Path(rel))
+		srcOff, dstOff := int64(0), int64(0)
+		_, cerr := unix.CopyFileRange(srcFD, &srcOff, roDst, &dstOff, 10, 0)
+		assert.ErrorIs(t, cerr, unix.EBADF)
+
+		dstPath := filepath.Join(t.TempDir(), "dst")
+		dstFD, err := unix.Open(dstPath, unix.O_RDWR|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC, 0o644)
+		if !assert.NoError(t, err) {
+			t.FailNow()
+		}
+
+		defer func() { _ = unix.Close(dstFD) }()
+
+		_, cerr = unix.CopyFileRange(srcFD, &srcOff, dstFD, &dstOff, 10, 1)
+		assert.ErrorIs(t, cerr, unix.EINVAL)
+
+		ro, wo := int64(0), int64(0)
+		n, cerr := unix.CopyFileRange(srcFD, &ro, dstFD, &wo, 1, 0)
+		if errors.Is(cerr, unix.EXDEV) {
+			return
+		}
+		if assert.NoError(t, cerr) {
+			assert.Equal(t, 1, n)
+		}
+
+		for _, off := range []int64{1, 50, int64(len(want) - 1)} {
+			ro, wo = off, off
+			n, cerr = unix.CopyFileRange(srcFD, &ro, dstFD, &wo, 1, 0)
+			if assert.NoError(t, cerr) {
+				assert.Equal(t, 1, n)
+			}
+		}
+
+		eofOff, endDst := int64(len(want)+10), int64(0)
+		n, cerr = unix.CopyFileRange(srcFD, &eofOff, dstFD, &endDst, 16, 0)
+		assert.NoError(t, cerr)
+		assert.Zero(t, n)
+	})
 }

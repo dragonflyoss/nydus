@@ -17,7 +17,7 @@ use nydus_core::build::inode::{
 };
 use nydus_error::{Context, Error, Result};
 use nydus_format::erofs::{
-    ErofsChunkAddr, XattrEntry, EROFS_XATTR_INDEX_SECURITY, EROFS_XATTR_INDEX_TRUSTED,
+    ErofsChunkAddr, XattrEntry, EROFS_XATTR_INDEX_SECURITY, NYDUS_XATTR_DIR_IMPLICIT,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -26,17 +26,6 @@ use std::path::Path;
 
 /// Name suffix of `security.capability`, the file capabilities xattr.
 const XATTR_CAPABILITY_SUFFIX: &[u8] = b"capability";
-
-/// Internal xattr stamped on directories synthesized implicitly for a tar
-/// layer (when a child appeared without an explicit parent directory header).
-/// `merge` uses this marker to preserve lower-layer explicit directory
-/// metadata and strips it from the merged bootstrap.
-pub(crate) const IMPLICIT_DIR_XATTR_NAME: &[u8] = b"trusted.nydus.implicit_dir";
-pub(crate) const IMPLICIT_DIR_XATTR_SUFFIX: &[u8] = b"nydus.implicit_dir";
-
-pub(crate) fn is_implicit_dir_xattr(entry: &XattrEntry) -> bool {
-    entry.name_index == EROFS_XATTR_INDEX_TRUSTED && entry.suffix == IMPLICIT_DIR_XATTR_SUFFIX
-}
 
 /// One filesystem object accumulated from the layer streams.
 struct TarNode {
@@ -89,9 +78,8 @@ impl TarNode {
 
     fn implicit_dir() -> Self {
         let mut dir = Self::root_dir();
-        if let Some(marker) = XattrEntry::new(IMPLICIT_DIR_XATTR_NAME, b"1".to_vec()) {
-            dir.xattrs.push(marker);
-        }
+        dir.xattrs
+            .push(XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, b"1"));
         dir
     }
 
@@ -343,7 +331,7 @@ fn apply_member<W: Write>(
         mtime_nsec,
         xattrs,
     } = member;
-    let xattrs = erofs_xattrs(xattrs);
+    let mut xattrs = erofs_xattrs(xattrs);
     let (name, parent_comps) = path
         .split_last()
         .expect("normalized members are below the root");
@@ -381,16 +369,10 @@ fn apply_member<W: Write>(
             dir.mtime = mtime;
             dir.mtime_nsec = mtime_nsec;
             if is_implicit {
-                let mut xattrs = xattrs;
-                if let Some(marker) = XattrEntry::new(IMPLICIT_DIR_XATTR_NAME, b"1".to_vec()) {
-                    xattrs.push(marker);
-                    xattrs
-                        .sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
-                }
-                dir.xattrs = xattrs;
-            } else {
-                dir.xattrs = xattrs;
+                xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, b"1"));
+                xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
             }
+            dir.xattrs = xattrs;
             return Ok(());
         }
         Kind::Reg(size) => {

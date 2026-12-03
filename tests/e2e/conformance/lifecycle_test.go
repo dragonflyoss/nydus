@@ -7,10 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
-	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/unix"
+
+	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
+	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 )
 
 func testLifecycle(t *testing.T, a mount.Adapter) {

@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -164,6 +163,27 @@ func metadata(t *testing.T, m *mounted) {
 
 		assert.Positive(t, big.Blksize)
 	})
+
+	t.Run("StatxAttributesMask", func(t *testing.T) {
+		t.Parallel()
+		var stx unix.Statx_t
+		if !assert.NoError(t, unix.Statx(unix.AT_FDCWD, m.Path("files/small_100b"), 0, unix.STATX_ALL, &stx)) {
+			t.FailNow()
+		}
+
+		assert.Zero(t, stx.Attributes&^stx.Attributes_mask)
+	})
+
+	t.Run("FstatHardlinkCount", func(t *testing.T) {
+		t.Parallel()
+		fd := openRO(t, m.Path("hardlinks/original"))
+		var st unix.Stat_t
+		if !assert.NoError(t, unix.Fstat(fd, &st)) {
+			t.FailNow()
+		}
+
+		assert.EqualValues(t, 4, st.Nlink)
+	})
 }
 
 func inodeIdentity(t *testing.T, m *mounted) {
@@ -280,6 +300,11 @@ func permissions(t *testing.T, m *mounted) {
 		}
 	})
 
+	asUser := func(t *testing.T, fn func() error) error {
+		t.Helper()
+		return proc.RunAsFSID(t, unprivilegedUID, unprivilegedUID, fn)
+	}
+
 	openAs := func(t *testing.T, path string) error {
 		return asUser(t, func() error { return openErr(path, unix.O_RDONLY, 0) })
 	}
@@ -352,57 +377,143 @@ func permissions(t *testing.T, m *mounted) {
 
 		assert.NoError(t, access("perms/r_x", unix.X_OK))
 	})
-}
 
-func asUser(t *testing.T, fn func() error) error {
-	t.Helper()
-	runtime.LockOSThread()
+	t.Run("ACLEnforcement", func(t *testing.T) {
+		t.Parallel()
+		filePath := m.Path("security/acl_enforce_file")
+		assert.NoError(t, proc.RunAsFSID(t, 10001, 10001, func() error {
+			data, err := os.ReadFile(filePath)
+			if err != nil {
+				return err
+			}
 
-	defer func() {
-		_ = unix.Setfsuid(0)
-		_ = unix.Setfsgid(0)
+			assert.Equal(t, "acl-secret", string(data))
 
-		if fsuid, fsgid, err := threadFsids(); err == nil && fsuid == 0 && fsgid == 0 {
-			runtime.UnlockOSThread()
+			return nil
+		}))
+
+		for _, uid := range []int{10002, 10003} {
+			assert.ErrorIs(t, proc.RunAsFSID(t, uid, uid, func() error {
+				return openErr(filePath, unix.O_RDONLY, 0)
+			}), unix.EACCES)
 		}
-	}()
 
-	_ = unix.Setfsgid(unprivilegedUID)
-	_ = unix.Setfsuid(unprivilegedUID)
+		childPath := m.Path("security/acl_dir_noexec/child")
+		assert.ErrorIs(t, proc.RunAsFSID(t, 10001, 10001, func() error {
+			return openErr(childPath, unix.O_RDONLY, 0)
+		}), unix.EACCES)
+		assert.NoError(t, proc.RunAsFSID(t, 10002, 10002, func() error {
+			return openErr(childPath, unix.O_RDONLY, 0)
+		}))
+		assert.NoError(t, openErr(childPath, unix.O_RDONLY, 0))
 
-	fsuid, fsgid, err := threadFsids()
-	if !assert.NoError(t, err) {
-		t.FailNow()
-	}
-	if !assert.Equal(t, unprivilegedUID, fsuid) {
-		t.FailNow()
-	}
-	if !assert.Equal(t, unprivilegedUID, fsgid) {
-		t.FailNow()
-	}
-
-	return fn()
-}
-
-func threadFsids() (fsuid, fsgid int, err error) {
-	status, err := proc.Status("/proc/thread-self/status")
-	if err != nil {
-		return -1, -1, err
-	}
-
-	ids := make([]int, 2)
-
-	for i, key := range []string{"Uid", "Gid"} {
-		fields := strings.Fields(status[key])
-		if len(fields) != 4 {
-			return -1, -1, fmt.Errorf("unexpected %s line %q", key, status[key])
+		manyPath := m.Path("security/acl_many_entries")
+		sz, err := unix.Llistxattr(manyPath, nil)
+		if assert.NoError(t, err) && assert.Positive(t, sz) {
+			for _, small := range []int{1, 9, 11, sz - 1} {
+				if small > 0 && small < sz {
+					_, lerr := unix.Llistxattr(manyPath, make([]byte, small))
+					assert.ErrorIs(t, lerr, unix.ERANGE)
+				}
+			}
 		}
-		if ids[i], err = strconv.Atoi(fields[3]); err != nil {
-			return -1, -1, err
-		}
-	}
 
-	return ids[0], ids[1], nil
+		aclVal := fstest.Xattr(t, manyPath, "system.posix_acl_access")
+		assert.GreaterOrEqual(t, len(aclVal), 4+64*8)
+	})
+
+	t.Run("DACCapabilities", func(t *testing.T) {
+		t.Parallel()
+		noPermFile := m.Path("perms/other_owner_none")
+		noExecChild := m.Path("perms/r_only_dir/listed")
+
+		withCaps := func(dropOverride, dropReadSearch bool, fn func()) {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+
+			hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+			var orig [2]unix.CapUserData
+			if !assert.NoError(t, unix.Capget(&hdr, &orig[0])) {
+				return
+			}
+
+			modified := orig
+			if dropOverride {
+				modified[0].Effective &^= 1 << unix.CAP_DAC_OVERRIDE
+			}
+			if dropReadSearch {
+				modified[0].Effective &^= 1 << unix.CAP_DAC_READ_SEARCH
+			}
+			if !assert.NoError(t, unix.Capset(&hdr, &modified[0])) {
+				return
+			}
+
+			defer func() { _ = unix.Capset(&hdr, &orig[0]) }()
+			fn()
+		}
+
+		withCaps(true, true, func() {
+			assert.ErrorIs(t, openErr(noPermFile, unix.O_RDONLY, 0), unix.EACCES)
+			assert.ErrorIs(t, openErr(noExecChild, unix.O_RDONLY, 0), unix.EACCES)
+		})
+		withCaps(true, false, func() {
+			assert.NoError(t, openErr(noPermFile, unix.O_RDONLY, 0))
+			assert.NoError(t, openErr(noExecChild, unix.O_RDONLY, 0))
+		})
+		withCaps(false, true, func() {
+			assert.NoError(t, openErr(noPermFile, unix.O_RDONLY, 0))
+			assert.NoError(t, openErr(noExecChild, unix.O_RDONLY, 0))
+		})
+	})
+
+	t.Run("ProtectedSymlinks", func(t *testing.T) {
+		t.Parallel()
+		protBytes, err := os.ReadFile("/proc/sys/fs/protected_symlinks")
+		if err != nil || strings.TrimSpace(string(protBytes)) != "1" {
+			return
+		}
+
+		symPath := m.Path("security/sticky_sym_dir/sym_by_10001")
+		assert.ErrorIs(t, proc.RunAsFSID(t, 10002, 10002, func() error {
+			return openErr(symPath, unix.O_RDONLY, 0)
+		}), unix.EACCES)
+		assert.NoError(t, proc.RunAsFSID(t, 10001, 10001, func() error {
+			data, rerr := os.ReadFile(symPath)
+			if rerr != nil {
+				return rerr
+			}
+
+			assert.Equal(t, "protected-target", string(data))
+
+			return nil
+		}))
+	})
+
+	t.Run("CharDeviceNode", func(t *testing.T) {
+		t.Parallel()
+		var sfs unix.Statfs_t
+		if !assert.NoError(t, unix.Statfs(m.Root, &sfs)) {
+			t.FailNow()
+		}
+
+		fd, err := unix.Open(m.Path("inode/chr_orig"), unix.O_WRONLY|unix.O_CLOEXEC, 0)
+		if sfs.Flags&unix.ST_NODEV != 0 {
+			assert.ErrorIs(t, err, unix.EACCES)
+			if err == nil {
+				_ = unix.Close(fd)
+			}
+
+			return
+		}
+		if !assert.NoError(t, err) {
+			t.FailNow()
+		}
+
+		n, werr := unix.Write(fd, []byte("discarded"))
+		assert.NoError(t, werr)
+		assert.Equal(t, 9, n)
+		assert.NoError(t, unix.Close(fd))
+	})
 }
 
 func statfs(t *testing.T, m *mounted) {
@@ -509,6 +620,56 @@ func locks(t *testing.T, m *mounted) {
 
 		assert.NoError(t, err)
 		assert.NoError(t, unix.Fdatasync(fd))
+	})
+
+	t.Run("FlockProcLocks", func(t *testing.T) {
+		t.Parallel()
+		lockPath := m.Path("files/tiny_2b")
+		var st unix.Stat_t
+		if !assert.NoError(t, unix.Stat(lockPath, &st)) {
+			t.FailNow()
+		}
+
+		fd := openRO(t, lockPath)
+		if !assert.NoError(t, unix.Flock(fd, unix.LOCK_SH|unix.LOCK_NB)) {
+			t.FailNow()
+		}
+
+		defer func() { assert.NoError(t, unix.Flock(fd, unix.LOCK_UN)) }()
+
+		locks, err := os.ReadFile("/proc/locks")
+		if !assert.NoError(t, err) {
+			t.FailNow()
+		}
+
+		pidToken := fmt.Sprintf(" %d ", os.Getpid())
+		inoToken := fmt.Sprintf(":%d ", st.Ino)
+		found := false
+
+		for line := range strings.SplitSeq(string(locks), "\n") {
+			if strings.Contains(line, "FLOCK") && strings.Contains(line, pidToken) && strings.Contains(line, inoToken) {
+				found = true
+				break
+			}
+		}
+
+		assert.True(t, found)
+	})
+
+	t.Run("ReadLease", func(t *testing.T) {
+		t.Parallel()
+		fd := openRO(t, m.Path("files/ten_blocks"))
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETLEASE, unix.F_RDLCK); err != nil {
+			assert.Contains(t, []error{unix.EAGAIN, unix.EINVAL, unix.EOPNOTSUPP}, err)
+			return
+		}
+
+		lease, err := unix.FcntlInt(uintptr(fd), unix.F_GETLEASE, 0)
+		assert.NoError(t, err)
+		assert.Equal(t, unix.F_RDLCK, lease)
+
+		_, err = unix.FcntlInt(uintptr(fd), unix.F_SETLEASE, unix.F_UNLCK)
+		assert.NoError(t, err)
 	})
 }
 

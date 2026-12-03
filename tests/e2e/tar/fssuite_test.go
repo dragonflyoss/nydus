@@ -18,6 +18,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/archive"
 	"github.com/containerd/continuity/fs"
 	"github.com/containerd/continuity/fs/fstest"
+
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
@@ -101,19 +102,14 @@ func (a *nydusMergeApplier) Apply(ctx context.Context, change fstest.Applier) (s
 
 	tarBytes := diff.Bytes()
 	if a.stripUnchangedParents && a.stepIdx > 1 {
-		tarBytes, err = stripUnchangedParentDirs(tarBytes, a.prevTree, nextTree)
+		tarBytes, err = a.stripUnchangedParentDirs(tarBytes, nextTree)
 		if err != nil {
 			return "", nil, err
 		}
 	}
 
-	step := &stepTB{TB: a.t}
-	var root string
 	var blob string
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
+	root, release, err := runStep(a.t, func(step testing.TB) string {
 		layout := fixture.MustLayout(step, "tar-erofs-lz4")
 		layerBoot := filepath.Join(a.work, fmt.Sprintf("layer-%02d.boot", a.stepIdx))
 		blob, _ = fixture.BuildTar(step, a.blobDir, layerBoot, bytes.NewReader(tarBytes), layout)
@@ -128,27 +124,20 @@ func (a *nydusMergeApplier) Apply(ctx context.Context, change fstest.Applier) (s
 
 		mnt := filepath.Join(step.TempDir(), "mnt")
 		mount.EROFS(step, mnt, boot, blobs)
-		root = mnt
-	}()
 
-	<-done
-
-	if step.Failed() {
-		err := step.err()
-		step.release()
+		return mnt
+	})
+	if err != nil {
 		return "", nil, err
 	}
 
 	a.blobs = append(a.blobs, blob)
 	a.prevTree = nextTree
 
-	return root, step.release, nil
+	return root, release, nil
 }
 
-// stripUnchangedParentDirs removes explicit directory headers from an
-// incremental diff tar when the directory already existed in prevTree with the
-// same permissions and ownership, matching containerd's TestOverlayApplyNoParents.
-func stripUnchangedParentDirs(data []byte, prevTree, nextTree string) ([]byte, error) {
+func (a *nydusMergeApplier) stripUnchangedParentDirs(data []byte, nextTree string) ([]byte, error) {
 	tr := tar.NewReader(bytes.NewReader(data))
 	var out bytes.Buffer
 	tw := tar.NewWriter(&out)
@@ -165,7 +154,7 @@ func stripUnchangedParentDirs(data []byte, prevTree, nextTree string) ([]byte, e
 		if hdr.Typeflag == tar.TypeDir {
 			clean := filepath.Clean(hdr.Name)
 			if clean != "." && clean != "/" {
-				pInfo, pErr := os.Lstat(filepath.Join(prevTree, clean))
+				pInfo, pErr := os.Lstat(filepath.Join(a.prevTree, clean))
 				nInfo, nErr := os.Lstat(filepath.Join(nextTree, clean))
 				if pErr == nil && nErr == nil && pInfo.IsDir() && nInfo.IsDir() &&
 					pInfo.Mode().Perm() == nInfo.Mode().Perm() &&
@@ -249,18 +238,24 @@ func (a *nydusLayerApplier) Apply(ctx context.Context, change fstest.Applier) (s
 		return "", nil, err
 	}
 
-	step := &stepTB{TB: a.t}
-	var root string
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
+	return runStep(a.t, func(step testing.TB) string {
 		img, err := fixture.PackTar(step, &layer, step.TempDir(), tarLayout{}.compressor, tarLayout{}.chunkSize)
 		if err != nil {
 			step.Fatal(err)
 		}
 
-		root = mount.Mount(step, mount.FUSE{}, img, mount.Options{Mode: mount.Blob}).Root
+		return mount.Mount(step, mount.FUSE{}, img, mount.Options{Mode: mount.Blob}).Root
+	})
+}
+
+func runStep(t *testing.T, fn func(step testing.TB) string) (string, func(), error) {
+	step := &stepTB{TB: t}
+	var root string
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		root = fn(step)
 	}()
 
 	<-done
@@ -268,6 +263,7 @@ func (a *nydusLayerApplier) Apply(ctx context.Context, change fstest.Applier) (s
 	if step.Failed() {
 		err := step.err()
 		step.release()
+
 		return "", nil, err
 	}
 

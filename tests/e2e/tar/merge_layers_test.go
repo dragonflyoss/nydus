@@ -3,12 +3,10 @@ package tar
 import (
 	"archive/tar"
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,24 +15,22 @@ import (
 	"github.com/containerd/containerd/v2/pkg/archive"
 	"github.com/containerd/containerd/v2/pkg/archive/tartest"
 	contfstest "github.com/containerd/continuity/fs/fstest"
+	"github.com/stretchr/testify/assert"
+	"golang.org/x/sys/unix"
+
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
-	"github.com/stretchr/testify/assert"
-	"golang.org/x/sys/unix"
 )
 
-// TestMultiLayerTarMergeEROFS tests true multi-layer OCI tar -> erofs-lz4 ->
-// nydus merge -> kernel EROFS mount against containerd's sequential
-// archive.Apply reference tree (with real whiteout execution).
 func TestMultiLayerTarMergeEROFS(t *testing.T) {
 	t.Parallel()
 	layout := fixture.MustLayout(t, "tar-erofs-lz4")
 	mount.MustHaveEROFS(t, layout)
 
-	tc := tartest.TarContext{}.WithUIDGID(0, 0).WithModTime(time.Unix(1700000000, 0))
 	mtime := time.Unix(1700000000, 0)
+	tc := tartest.TarContext{}.WithUIDGID(0, 0).WithModTime(mtime)
 
 	tarOf := func(t *testing.T, writers ...tartest.WriterToTar) []byte {
 		t.Helper()
@@ -42,6 +38,7 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 		if !assert.NoError(t, err) {
 			t.FailNow()
 		}
+
 		return b
 	}
 
@@ -51,10 +48,11 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 		if !assert.NoError(t, err) {
 			t.FailNow()
 		}
+
 		return b
 	}
 
-	reg := func(name string, body string, mode int64) tarEntry {
+	reg := func(name, body string, mode int64) tarEntry {
 		return tarEntry{
 			hdr:  tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: mode, Size: int64(len(body)), ModTime: mtime},
 			body: []byte(body),
@@ -75,10 +73,10 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 		for i := 0; i < len(kv); i += 2 {
 			e.hdr.PAXRecords["SCHILY.xattr."+kv[i]] = kv[i+1]
 		}
+
 		return e
 	}
 
-	// Build repeated opaque whiteout case from containerd TestRepeatedOpaqueWhiteout (tar_test.go:1470-1526).
 	repeatedOpaqueEntries := []tarEntry{dir("dir/", 0o755)}
 	for i := range 200 {
 		repeatedOpaqueEntries = append(repeatedOpaqueEntries,
@@ -87,10 +85,8 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 		)
 	}
 
-	// Multi-block (>4KiB) merged directory entries.
-	var lowerBigDir, upperBigDir []tarEntry
-	lowerBigDir = append(lowerBigDir, dir("bigdir/", 0o755))
-	upperBigDir = append(upperBigDir, dir("bigdir/", 0o755))
+	lowerBigDir := []tarEntry{dir("bigdir/", 0o755)}
+	upperBigDir := []tarEntry{dir("bigdir/", 0o755)}
 	for i := range 200 {
 		lowerBigDir = append(lowerBigDir, reg(fmt.Sprintf("bigdir/a-%03d-%s", i, strings.Repeat("x", 40)), "lo", 0o644))
 	}
@@ -101,27 +97,22 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 		upperBigDir = append(upperBigDir, reg(fmt.Sprintf("bigdir/b-%03d-%s", i, strings.Repeat("y", 40)), "hi", 0o644))
 	}
 
-	// POSIX ACLs (minimal + extended user 1000 r--).
-	aclAccess := string([]byte{
-		2, 0, 0, 0, // version 2
-		0x01, 0x00, 0x06, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_USER_OBJ rw-
-		0x02, 0x00, 0x04, 0x00, 0xe8, 0x03, 0x00, 0x00, // ACL_USER 1000 r--
-		0x04, 0x00, 0x04, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_GROUP_OBJ r--
-		0x10, 0x00, 0x04, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_MASK r--
-		0x20, 0x00, 0x04, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_OTHER r--
-	})
-	capNetBind := string([]byte{1, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	aclAccess := string(fstest.EncodePOSIXACL([]fstest.ACLEntry{
+		{Tag: fstest.ACLUserObj, Perm: 6, ID: fstest.ACLUndefined},
+		{Tag: fstest.ACLUser, Perm: 4, ID: 1000},
+		{Tag: fstest.ACLGroupObj, Perm: 4, ID: fstest.ACLUndefined},
+		{Tag: fstest.ACLMask, Perm: 4, ID: fstest.ACLUndefined},
+		{Tag: fstest.ACLOther, Perm: 4, ID: fstest.ACLUndefined},
+	}))
+	capNetBind := string(fstest.EncodeFileCaps(1<<unix.CAP_NET_BIND_SERVICE, 0))
 
-	type mergeCase struct {
+	tests := []struct {
 		name         string
 		layers       [][]byte
 		expectReject bool
 		checkXattrs  bool
 		checkNlink   bool
-	}
-
-	cases := []mergeCase{
-		// --- Containerd TestBreakouts 2-layer whiteout cases ---
+	}{
 		{
 			name: "WhiteoutSymlink",
 			layers: [][]byte{
@@ -189,9 +180,9 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 			name: "WhiteoutOnlyAndEmptyLayers",
 			layers: [][]byte{
 				tarEntries(t, dir("d/", 0o755), reg("d/a", "a", 0o644), reg("d/b", "b", 0o644)),
-				make([]byte, 2*512), // empty middle layer
+				make([]byte, 2*512),
 				tarEntries(t, dir("d/", 0o755), reg("d/.wh.a", "", 0o644)),
-				make([]byte, 2*512), // empty top layer
+				make([]byte, 2*512),
 			},
 		},
 		{
@@ -218,8 +209,6 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 			},
 			expectReject: true,
 		},
-
-		// --- Cross-layer hardlink in standalone OCI tar must be rejected ---
 		{
 			name: "SymlinkOverrideDirectoryCrossLayerHardlinkRejected",
 			layers: [][]byte{
@@ -236,7 +225,6 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 			},
 			expectReject: true,
 		},
-		// --- Valid 2-layer symlink overriding directory (without cross-layer hardlink) ---
 		{
 			name: "SymlinkOverrideDirectory",
 			layers: [][]byte{
@@ -288,8 +276,6 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 				),
 			},
 		},
-
-		// --- Implicit parent dir metadata preservation across layers (TestOverlayApplyNoParents) ---
 		{
 			name: "ImplicitParentPreservesLowerMeta",
 			layers: [][]byte{
@@ -297,13 +283,10 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 					withXattr(tarEntry{hdr: tar.Header{Name: "d1/", Typeflag: tar.TypeDir, Mode: 0o700, Uid: 1000, Gid: 1001, ModTime: mtime}}, "user.dir", "lower"),
 					reg("d1/lower.txt", "lo", 0o644),
 				),
-				// Upper layer writes d1/upper.txt WITHOUT an explicit d1/ directory header!
 				tarEntries(t, reg("d1/upper.txt", "hi", 0o644)),
 			},
 			checkXattrs: true,
 		},
-
-		// --- Cross-layer hardlink group shrinking & non-regular hardlinks ---
 		{
 			name: "HardlinksAcrossLayers",
 			layers: [][]byte{
@@ -324,11 +307,6 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 			},
 			checkNlink: true,
 		},
-
-		// --- Xattrs, POSIX ACLs, special bits, non-UTF8, >4KiB multi-block dirs ---
-		// Note: In layered OCI / Linux overlayfs, an upper explicit directory's xattr
-		// set replaces (not union-merges) the lower directory's xattrs; verify xdir
-		// explicitly in the loop below.
 		{
 			name: "XattrACLSpecialBitsNonUTF8AndBigDir",
 			layers: [][]byte{
@@ -348,7 +326,7 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 		},
 	}
 
-	for _, tc := range cases {
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			work := env.WorkDir(t)
@@ -361,25 +339,18 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 			var buildErr error
 			for i, layer := range tc.layers {
 				boot := filepath.Join(work, fmt.Sprintf("l%d.boot", i))
-				args := append([]string{"build", "--blob-dir", blobDir, "--bootstrap", boot}, layout.Args...)
-				args = append(args, "--source-type", "tar", "/dev/stdin")
-				before := fixture.ListDir(t, blobDir)
-				cmd := env.Command(t, env.Nydus(t), args...)
-				cmd.Stdin = bytes.NewReader(layer)
-				out, err := cmd.CombinedOutput()
-				if err != nil {
-					buildErr = fmt.Errorf("layer %d build: %w: %s", i, err, out)
+				var blob string
+				blob, buildErr = tryBuildTarLayer(t, blobDir, boot, layer, layout)
+				if buildErr != nil {
 					break
 				}
-				for name := range fixture.ListDir(t, blobDir) {
-					if !before[name] && !strings.HasSuffix(name, ".blob.meta") {
-						blobs = append(blobs, filepath.Join(blobDir, name))
-					}
+				if blob != "" {
+					blobs = append(blobs, blob)
 				}
 			}
 
 			if tc.expectReject {
-				assert.Error(t, buildErr, "expected invalid layer to be rejected")
+				assert.Error(t, buildErr)
 				return
 			}
 			if !assert.NoError(t, buildErr) {
@@ -392,35 +363,37 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 			mnt := filepath.Join(work, "kernel")
 			mount.EROFS(t, mnt, mergedBoot, blobs)
 
-			// Apply layers sequentially to reference directory using containerd archive.Apply.
 			ref := filepath.Join(work, "ref")
 			if !assert.NoError(t, os.Mkdir(ref, 0o755)) {
 				t.FailNow()
 			}
-			for i, layer := range tc.layers {
-				_, err := archive.Apply(context.Background(), ref, bytes.NewReader(layer))
-				if !assert.NoError(t, err, "archive.Apply layer %d", i) {
+
+			for _, layer := range tc.layers {
+				if _, err := archive.Apply(t.Context(), ref, bytes.NewReader(layer)); !assert.NoError(t, err) {
 					t.FailNow()
 				}
 			}
 
-			if err := contfstest.CheckDirectoryEqual(ref, mnt); err != nil {
-				t.Errorf("merged EROFS tree differs from sequential archive.Apply:\n%v", err)
-			}
+			assert.NoError(t, contfstest.CheckDirectoryEqual(ref, mnt))
 
 			if tc.checkXattrs || tc.checkNlink {
-				want := fstest.ScanTree(t, ref)
-				got := fstest.ScanTree(t, mnt)
-				// CompareTree compares paths, mode, uid, gid, content, xattrs, nlink;
-				// ignore mtime because archive.Apply updates parent dir mtime when writing children.
-				compareEntriesIgnoringDirMtime(t, want, got, tc.checkNlink)
+				zeroDirMtime := func(entries []fstest.Entry) []fstest.Entry {
+					for i := range entries {
+						if entries[i].Type == fstest.TypeDir {
+							entries[i].MtimeSec = 0
+							entries[i].MtimeNsec = 0
+						}
+					}
+
+					return entries
+				}
+
+				fstest.CompareTree(t, zeroDirMtime(fstest.ScanTree(t, ref)), zeroDirMtime(fstest.ScanTree(t, mnt)), fstest.CompareOptions{Nlink: tc.checkNlink})
 			}
 		})
 	}
 }
 
-// TestDeepLayerStackMergeEROFS merges 12 erofs-lz4 tar layers and mounts them
-// natively on kernel EROFS over 12 extra loop devices.
 func TestDeepLayerStackMergeEROFS(t *testing.T) {
 	t.Parallel()
 	layout := fixture.MustLayout(t, "tar-erofs-lz4")
@@ -429,16 +402,14 @@ func TestDeepLayerStackMergeEROFS(t *testing.T) {
 	const numLayers = 12
 	work := env.WorkDir(t)
 	blobDir := filepath.Join(work, "blobs")
-	if !assert.NoError(t, os.MkdirAll(blobDir, 0o755)) {
-		t.FailNow()
-	}
 	ref := filepath.Join(work, "ref")
-	if !assert.NoError(t, os.Mkdir(ref, 0o755)) {
+	if !assert.NoError(t, os.MkdirAll(blobDir, 0o755)) || !assert.NoError(t, os.Mkdir(ref, 0o755)) {
 		t.FailNow()
 	}
 
 	mtime := time.Unix(1700000000, 0)
 	var blobs []string
+
 	for i := range numLayers {
 		entries := []tarEntry{
 			{hdr: tar.Header{Name: "layers/", Typeflag: tar.TypeDir, Mode: 0o755, ModTime: mtime}},
@@ -461,8 +432,7 @@ func TestDeepLayerStackMergeEROFS(t *testing.T) {
 		if !assert.NoError(t, err) {
 			t.FailNow()
 		}
-		_, err = archive.Apply(context.Background(), ref, bytes.NewReader(data))
-		if !assert.NoError(t, err) {
+		if _, err = archive.Apply(t.Context(), ref, bytes.NewReader(data)); !assert.NoError(t, err) {
 			t.FailNow()
 		}
 
@@ -480,8 +450,6 @@ func TestDeepLayerStackMergeEROFS(t *testing.T) {
 	assert.NoError(t, contfstest.CheckDirectoryEqual(ref, mnt))
 }
 
-// TestLargeFileMergedEROFS merges a >4GiB file in a lower erofs-lz4 tar layer
-// with upper-layer additions and verifies >4GiB reads on kernel EROFS.
 func TestLargeFileMergedEROFS(t *testing.T) {
 	t.Parallel()
 	layout := fixture.MustLayout(t, "tar-erofs-lz4")
@@ -497,6 +465,7 @@ func TestLargeFileMergedEROFS(t *testing.T) {
 	content := &markedZeros{size: bigSize, marks: []int64{0, 1<<32 - 8, 1 << 32, bigSize - 8}}
 	pr, pw := io.Pipe()
 	defer func() { _ = pr.Close() }()
+
 	go func() {
 		tw := tar.NewWriter(pw)
 		err := tw.WriteHeader(&tar.Header{
@@ -509,6 +478,7 @@ func TestLargeFileMergedEROFS(t *testing.T) {
 		if err == nil {
 			err = tw.Close()
 		}
+
 		_ = pw.CloseWithError(err)
 	}()
 
@@ -521,6 +491,7 @@ func TestLargeFileMergedEROFS(t *testing.T) {
 	if !assert.NoError(t, err) {
 		t.FailNow()
 	}
+
 	blob2, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l2.boot"), bytes.NewReader(upperTar), layout)
 
 	mergedBoot := filepath.Join(work, "merged.boot")
@@ -537,12 +508,14 @@ func TestLargeFileMergedEROFS(t *testing.T) {
 	if !assert.NoError(t, err) {
 		t.FailNow()
 	}
+
 	defer func() { _ = f.Close() }()
 
 	var st unix.Stat_t
 	if !assert.NoError(t, unix.Fstat(int(f.Fd()), &st)) {
 		t.FailNow()
 	}
+
 	assert.Equal(t, bigSize, st.Size)
 
 	for _, mark := range content.marks {
@@ -555,75 +528,34 @@ func TestLargeFileMergedEROFS(t *testing.T) {
 		if !assert.Equal(t, int(min(int64(len(got)), bigSize-off)), n) {
 			t.FailNow()
 		}
+
 		content.fill(want[:n], off)
 		assert.True(t, bytes.Equal(want[:n], got[:n]))
 	}
 }
 
-func compareEntriesIgnoringDirMtime(t *testing.T, want, got []fstest.Entry, checkNlink bool) {
-	t.Helper()
-	norm := func(in []fstest.Entry) []fstest.Entry {
-		out := make([]fstest.Entry, len(in))
-		copy(out, in)
-		for i := range out {
-			if out[i].Type == fstest.TypeDir {
-				out[i].MtimeSec = 0
-				out[i].MtimeNsec = 0
-			}
-			// Drop internal trusted.nydus.* if present.
-			if out[i].Xattrs != nil {
-				filtered := map[string]fstest.Bytes{}
-				for k, v := range out[i].Xattrs {
-					if !strings.HasPrefix(k, "trusted.nydus.") {
-						filtered[k] = v
-					}
-				}
-				if len(filtered) == 0 {
-					out[i].Xattrs = nil
-				} else {
-					out[i].Xattrs = filtered
-				}
-			}
-		}
-		return out
-	}
-	fstest.CompareTree(t, norm(want), norm(got), fstest.CompareOptions{Nlink: checkNlink})
-}
-
-// TestMultiLayerTarMergeBoundariesEROFS documents and pins the intentional
-// OCI per-layer boundaries where independent tar-to-EROFS conversion + nydus
-// merge differs from flat containerd archive.Apply:
-//  1. CrossLayerHardlinkRejected: OCI forbids hardlinks referencing a lower layer.
-//  2. WhiteoutThroughLowerSymlink: an upper whiteout under a path that was a
-//     symlink in layer 0 cannot follow the lower symlink during independent
-//     layer build; the upper implicit dir replaces the lower symlink cleanly.
-//  3. SameLayerFileThenWhiteout: a regular file followed by .wh.<name> in the
-//     same layer retains the file in the layer (whiteouts target lower layers).
 func TestMultiLayerTarMergeBoundariesEROFS(t *testing.T) {
 	t.Parallel()
 	layout := fixture.MustLayout(t, "tar-erofs-lz4")
-	mount.MustHaveEROFS(t, fixture.MustLayout(t, "erofs-lz4"))
+	mount.MustHaveEROFS(t, layout)
+
 	tc := tartest.TarContext{}.WithUIDGID(0, 0).WithModTime(time.Unix(1700000000, 0))
 
 	t.Run("CrossLayerHardlinkRejected", func(t *testing.T) {
 		t.Parallel()
 		work := env.WorkDir(t)
+		blobDir := filepath.Join(work, "blobs")
+		if !assert.NoError(t, os.MkdirAll(blobDir, 0o755)) {
+			t.FailNow()
+		}
+
 		upperTar, err := io.ReadAll(tartest.TarFromWriterTo(tc.Link("etc/passwd", "etc/link")))
 		if !assert.NoError(t, err) {
 			t.FailNow()
 		}
-		// Independent layer build must reject a dangling cross-layer hardlink.
-		cmd := exec.Command(env.Nydus(t), "build",
-			"--source-type", "tar",
-			"--source", "-",
-			"--bootstrap", filepath.Join(work, "l1.boot"),
-			"--blob-dir", filepath.Join(work, "blobs"),
-			"--compressor", "lz4",
-			"--fs-version", "erofs",
-		)
-		cmd.Stdin = bytes.NewReader(upperTar)
-		out, berr := cmd.CombinedOutput()
-		assert.Error(t, berr, "cross-layer hardlink must be rejected by per-layer tar build; out=%s", string(out))
+
+		_, err = tryBuildTarLayer(t, blobDir, filepath.Join(work, "l1.boot"), upperTar, layout)
+		assert.Error(t, err)
 	})
 
 	t.Run("WhiteoutThroughLowerSymlink", func(t *testing.T) {
@@ -638,17 +570,20 @@ func TestMultiLayerTarMergeBoundariesEROFS(t *testing.T) {
 		if !assert.NoError(t, err) {
 			t.FailNow()
 		}
+
 		l1, err := io.ReadAll(tartest.TarFromWriterTo(tc.File("sym/.wh.keep", nil, 0o644)))
 		if !assert.NoError(t, err) {
 			t.FailNow()
 		}
+
 		b0, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l0.boot"), bytes.NewReader(l0), layout)
 		b1, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l1.boot"), bytes.NewReader(l1), layout)
 		merged := filepath.Join(work, "merged.boot")
 		env.Run(t, env.Nydus(t), "merge", "--bootstrap", merged, b0, b1)
+
 		mnt := filepath.Join(work, "mnt")
 		mount.EROFS(t, mnt, merged, []string{b0, b1})
-		// real/keep must NOT be deleted through the symlink.
+
 		got, rerr := os.ReadFile(filepath.Join(mnt, "real/keep"))
 		assert.NoError(t, rerr)
 		assert.Equal(t, "safe", string(got))
@@ -662,6 +597,7 @@ func TestMultiLayerTarMergeBoundariesEROFS(t *testing.T) {
 		if !assert.NoError(t, err) {
 			t.FailNow()
 		}
+
 		l1, err := io.ReadAll(tartest.TarFromWriterTo(tartest.TarAll(
 			tc.File("bar", []byte("upper"), 0o644),
 			tc.File(".wh.bar", nil, 0o644),
@@ -669,17 +605,42 @@ func TestMultiLayerTarMergeBoundariesEROFS(t *testing.T) {
 		if !assert.NoError(t, err) {
 			t.FailNow()
 		}
+
 		b0, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l0.boot"), bytes.NewReader(l0), layout)
 		b1, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l1.boot"), bytes.NewReader(l1), layout)
 		merged := filepath.Join(work, "merged.boot")
 		env.Run(t, env.Nydus(t), "merge", "--bootstrap", merged, b0, b1)
+
 		mnt := filepath.Join(work, "mnt")
 		mount.EROFS(t, mnt, merged, []string{b0, b1})
-		// Whiteout marker is stripped and does not leak as a file; upper "bar" survives.
+
 		_, werr := os.Lstat(filepath.Join(mnt, ".wh.bar"))
 		assert.ErrorIs(t, werr, os.ErrNotExist)
+
 		got, rerr := os.ReadFile(filepath.Join(mnt, "bar"))
 		assert.NoError(t, rerr)
 		assert.Equal(t, "upper", string(got))
 	})
+}
+
+func tryBuildTarLayer(t *testing.T, blobDir, boot string, layer []byte, layout fixture.Layout) (string, error) {
+	t.Helper()
+	args := append([]string{"build", "--blob-dir", blobDir, "--bootstrap", boot}, layout.Args...)
+	args = append(args, "--source-type", "tar", "/dev/stdin")
+	before := fixture.ListDir(t, blobDir)
+
+	cmd := env.Command(t, env.Nydus(t), args...)
+	cmd.Stdin = bytes.NewReader(layer)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("build tar layer: %w: %s", err, out)
+	}
+
+	for name := range fixture.ListDir(t, blobDir) {
+		if !before[name] && !strings.HasSuffix(name, ".blob.meta") {
+			return filepath.Join(blobDir, name), nil
+		}
+	}
+
+	return "", nil
 }

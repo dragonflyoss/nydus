@@ -5,32 +5,27 @@ import (
 	"os"
 	"testing"
 
-	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
-	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/unix"
+
+	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
+	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 )
 
 func testFileHandle(t *testing.T, a mount.Adapter) {
 	_, isFUSE := a.(mount.FUSE)
 	traits := mount.TraitsOf(a)
-	if !isFUSE && !traits.Daemonless {
-		t.Skip("file handle cold-cache decode runs on FUSE and kernel EROFS")
-	}
 
-	layout := semanticLayout
-	if traits.Daemonless {
-		layout = "erofs-lz4"
-	}
-	img := fixture.Build(t, fixture.Stress, fixture.MustLayout(t, layout))
+	img := semanticImageFor(t, a)
 	m := &mounted{Mounted: mount.Mount(t, a, img, mount.Options{}), adapter: a}
-	mountFd := openDir(t, m.Root)
+	mountFD := openDir(t, m.Root)
 
 	type target struct {
 		rel    string
 		handle unix.FileHandle
 		ino    uint64
 	}
+
 	var targets []target
 
 	for _, rel := range []string{"files/small_100b", "dirs/a/b/c", "dirs/a/b/c/d/e/f/deep_file"} {
@@ -84,17 +79,14 @@ func testFileHandle(t *testing.T, a mount.Adapter) {
 	}
 
 	for range rounds {
-		unix.Sync()
-		if !assert.NoError(t, os.WriteFile("/proc/sys/vm/drop_caches", []byte("2"), 0o644)) {
-			t.FailNow()
-		}
+		fstest.DropCaches(t, "2")
 
 		var before float64
 		if isFUSE {
 			before = m.API.Metrics(t).Sum("nydus_fs_op_total", `operation="lookup"`)
 		}
 
-		decodeAll(t, mountFd, m)
+		decodeAll(t, mountFD, m)
 
 		if isFUSE && m.API.Metrics(t).Sum("nydus_fs_op_total", `operation="lookup"`) > before {
 			evicted = true
@@ -104,11 +96,9 @@ func testFileHandle(t *testing.T, a mount.Adapter) {
 
 	assert.True(t, evicted)
 
-	// fstests generic/477: decode saved file handles after a full unmount/remount cycle.
 	if traits.Daemonless {
 		m.Unmount()
-		m2 := &mounted{Mounted: mount.Mount(t, a, img, mount.Options{}), adapter: a}
-		mountFd2 := openDir(t, m2.Root)
-		decodeAll(t, mountFd2, m2)
+		remounted := &mounted{Mounted: mount.Mount(t, a, img, mount.Options{}), adapter: a}
+		decodeAll(t, openDir(t, remounted.Root), remounted)
 	}
 }

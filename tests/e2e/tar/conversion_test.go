@@ -17,12 +17,13 @@ import (
 
 	"github.com/containerd/containerd/v2/pkg/archive"
 	"github.com/containerd/continuity/fs"
+	"github.com/stretchr/testify/assert"
+	"golang.org/x/sys/unix"
+
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
-	"github.com/stretchr/testify/assert"
-	"golang.org/x/sys/unix"
 )
 
 type tarLayout struct {
@@ -72,7 +73,7 @@ func (l tarLayout) checkTarConversion(t *testing.T, data []byte) tarOutcome {
 	img, packErr := fixture.PackTar(t, bytes.NewReader(data), work, l.compressor, l.chunkSize)
 
 	if goErr != nil {
-		requireRejected(t, packErr, goErr)
+		requireRejected(t, packErr)
 		return tarRejected
 	}
 
@@ -88,7 +89,7 @@ func (l tarLayout) checkTarConversion(t *testing.T, data []byte) tarOutcome {
 			return tarUnjudged
 		}
 
-		requireRejected(t, packErr, err)
+		requireRejected(t, packErr)
 		return tarRejected
 	}
 
@@ -104,18 +105,18 @@ func (l tarLayout) checkTarConversion(t *testing.T, data []byte) tarOutcome {
 	}
 
 	if img.Layout.Native {
-		if l.kernelOnly {
+		verifyKernel := func(t *testing.T) {
+			t.Helper()
 			mount.MustHaveEROFS(t, img.Layout)
 			kernel := filepath.Join(work, "kernel")
 			mount.EROFS(t, kernel, img.Bootstrap, img.Blobs)
 			fstest.DiffTree(t, reference, kernel)
+		}
+
+		if l.kernelOnly {
+			verifyKernel(t)
 		} else {
-			t.Run("Kernel", func(t *testing.T) {
-				mount.MustHaveEROFS(t, img.Layout)
-				kernel := filepath.Join(work, "kernel")
-				mount.EROFS(t, kernel, img.Bootstrap, img.Blobs)
-				fstest.DiffTree(t, reference, kernel)
-			})
+			t.Run("Kernel", verifyKernel)
 		}
 	}
 
@@ -130,9 +131,9 @@ func requireVerdict(t *testing.T, outcome tarOutcome) {
 	}
 }
 
-func requireRejected(t *testing.T, packErr, reason error) {
+func requireRejected(t *testing.T, packErr error) {
 	t.Helper()
-	if !assert.Errorf(t, packErr, "reference rejected tar: %v", reason) {
+	if !assert.Error(t, packErr) {
 		t.FailNow()
 	}
 
@@ -194,17 +195,6 @@ func gunzipLayer(data []byte) ([]byte, error) {
 
 var errTarUnsupported = errors.New("reference depends on the host filesystem")
 
-// extractReference unpacks a single layer tarball into dir using containerd's
-// archive.Apply.
-//
-// Linux's filename_lookup() does not reset nd.total_link_count when an
-// RCU-walk aborts with -ECHILD (e.g. because a concurrent mount/umount in a
-// parallel subtest bumped mount_lock) and falls back to ref-walk. A valid path
-// that traverses up to MAXSYMLINKS (40) symlinks — such as
-// parent-symlink-follows-40 — can therefore fail lstat(2) with a spurious
-// ELOOP. When archive.Apply returns ELOOP, re-probe the failing path before
-// wiping dir: a genuine loop or >40-link chain returns ELOOP on every probe,
-// while a spurious RCU-retry ELOOP succeeds on re-probe and we retry cleanly.
 func extractReference(data []byte, dir string) error {
 	const maxSpuriousRetries = 64
 
@@ -418,9 +408,13 @@ func TestGzipTarEROFS(t *testing.T) {
 	gzipBytes := func(in []byte) []byte {
 		var b bytes.Buffer
 		gw := gzip.NewWriter(&b)
-		_, werr := gw.Write(in)
-		assert.NoError(t, werr)
-		assert.NoError(t, gw.Close())
+		if _, werr := gw.Write(in); !assert.NoError(t, werr) {
+			t.FailNow()
+		}
+		if !assert.NoError(t, gw.Close()) {
+			t.FailNow()
+		}
+
 		return b.Bytes()
 	}
 
@@ -431,15 +425,17 @@ func TestGzipTarEROFS(t *testing.T) {
 	corruptCRC := append([]byte(nil), single...)
 	corruptCRC[len(corruptCRC)-6] ^= 0xff
 
-	for _, tc := range []struct {
+	tests := []struct {
 		name string
 		data []byte
 	}{
-		{"single-member", single},
-		{"multi-member", multiMember},
-		{"truncated", truncated},
-		{"corrupt-crc", corruptCRC},
-	} {
+		{name: "single-member", data: single},
+		{name: "multi-member", data: multiMember},
+		{name: "truncated", data: truncated},
+		{name: "corrupt-crc", data: corruptCRC},
+	}
+
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			requireVerdict(t, erofsLZ4Layout.checkTarConversion(t, tc.data))

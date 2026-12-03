@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"sync"
 	"testing"
 
-	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/unix"
+
+	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
 )
 
 func testDirents(t *testing.T, m *mounted) {
@@ -167,6 +169,37 @@ func testDirents(t *testing.T, m *mounted) {
 		}
 
 		assert.Equal(t, want, fstest.DrainDirents(t, fd, 4096))
+	})
+
+	t.Run("InvalidSeekCookies", func(t *testing.T) {
+		t.Parallel()
+		dirFD := openDir(t, m.Path("wide/short"))
+		buf := make([]byte, 4096)
+
+		for _, cookie := range []int64{0, 1, 7, 4095, 4096, 1 << 20, 1<<62 - 1} {
+			_, _ = unix.Seek(dirFD, cookie, unix.SEEK_SET)
+			_, _ = unix.Getdents(dirFD, buf)
+		}
+	})
+
+	t.Run("ConcurrentSeekAndGetdents", func(t *testing.T) {
+		t.Parallel()
+		dirFD := openDir(t, m.Path("wide/short"))
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for i := range 200 {
+				_, _ = unix.Seek(dirFD, int64(i*17), unix.SEEK_SET)
+			}
+		})
+		wg.Go(func() {
+			buf := make([]byte, 4096)
+			for range 200 {
+				_, _ = unix.Getdents(dirFD, buf)
+			}
+		})
+
+		wg.Wait()
 	})
 }
 

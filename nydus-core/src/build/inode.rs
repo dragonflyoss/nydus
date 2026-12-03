@@ -6,8 +6,8 @@ use nydus_format::erofs::{
     ErofsInodeExtended, XattrEntry, EROFS_BLKSZBITS, EROFS_BLOCK_SIZE, EROFS_CHUNK_INDEX_SIZE,
     EROFS_FT_DIR, EROFS_INODE_CHUNK_BASED, EROFS_INODE_COMPACT_SIZE, EROFS_INODE_COMPRESSED_FULL,
     EROFS_INODE_EXTENDED_SIZE, EROFS_INODE_FLAT_INLINE, EROFS_INODE_FLAT_PLAIN,
-    EROFS_XATTR_ENTRY_HEADER_SIZE, EROFS_XATTR_IBODY_HEADER_SIZE, EROFS_XATTR_INDEX_TRUSTED,
-    NYDUS_XATTR_SUFFIX_NO_XATTR, NYDUS_XATTR_SUFFIX_PREFETCH_BLOBS,
+    EROFS_XATTR_ENTRY_HEADER_SIZE, EROFS_XATTR_IBODY_HEADER_SIZE, NYDUS_XATTR_NO_XATTR,
+    NYDUS_XATTR_PREFETCH_BLOBS,
 };
 use nydus_format::utils::align_up_usize;
 use std::collections::{HashMap, HashSet};
@@ -325,7 +325,7 @@ pub(crate) fn has_inline_data(inode: &InodeInfo) -> bool {
     }
 }
 
-/// Set the root directory's trusted.nydus.prefetch_blobs xattr to a comma-separated list of
+/// Set the root directory's trusted.nydus.prefetch.blobs xattr to a comma-separated list of
 /// unique non-zero blob indexes.
 pub fn set_root_prefetch_blobs_xattr(inode: &mut InodeInfo, blob_indexes: &[u16]) -> Result<()> {
     let mut prefetch_blob_indexes = Vec::new();
@@ -354,11 +354,9 @@ pub fn set_root_prefetch_blobs_xattr(inode: &mut InodeInfo, blob_indexes: &[u16]
         .xattrs
         .retain(|entry| !entry.is_nydus_prefetch_blobs());
 
-    inode.xattrs.push(XattrEntry {
-        name_index: EROFS_XATTR_INDEX_TRUSTED,
-        suffix: NYDUS_XATTR_SUFFIX_PREFETCH_BLOBS.to_vec(),
-        value: value.into_bytes(),
-    });
+    inode
+        .xattrs
+        .push(XattrEntry::new_nydus(NYDUS_XATTR_PREFETCH_BLOBS, value));
 
     Ok(())
 }
@@ -366,11 +364,8 @@ pub fn set_root_prefetch_blobs_xattr(inode: &mut InodeInfo, blob_indexes: &[u16]
 fn set_root_no_xattr_marker(root: &mut InodeInfo, no_xattr: bool) {
     root.xattrs.retain(|entry| !entry.is_nydus_no_xattr());
     if no_xattr {
-        root.xattrs.push(XattrEntry {
-            name_index: EROFS_XATTR_INDEX_TRUSTED,
-            suffix: NYDUS_XATTR_SUFFIX_NO_XATTR.to_vec(),
-            value: b"1".to_vec(),
-        });
+        root.xattrs
+            .push(XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"1"));
     }
     root.xattrs.sort_by(|left, right| {
         (left.name_index, &left.suffix).cmp(&(right.name_index, &right.suffix))
@@ -533,12 +528,12 @@ fn flatten_tree_node<C, N: TreeNode<C>>(
 
     if !*has_visible_xattrs {
         *has_visible_xattrs = if inode_index == 0 {
-            attrs.xattrs.iter().any(|entry| {
-                !(entry.name_index == EROFS_XATTR_INDEX_TRUSTED
-                    && entry.suffix.starts_with(b"nydus."))
-            })
+            attrs.xattrs.iter().any(|entry| !entry.is_nydus())
         } else {
-            !attrs.xattrs.is_empty()
+            attrs
+                .xattrs
+                .iter()
+                .any(|entry| !entry.is_nydus_dir_implicit())
         };
     }
 
@@ -1212,7 +1207,7 @@ fn read_xattrs_from_path(path: &Path) -> Result<Vec<XattrEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nydus_format::erofs::{ErofsInode, EROFS_XATTR_INDEX_USER};
+    use nydus_format::erofs::{ErofsInode, EROFS_XATTR_INDEX_TRUSTED, EROFS_XATTR_INDEX_USER};
 
     fn root_inode_with_xattrs(xattrs: Vec<XattrEntry>) -> InodeInfo {
         InodeInfo {
@@ -1280,11 +1275,7 @@ mod tests {
     #[test]
     fn set_root_prefetch_blobs_xattr_replaces_and_deduplicates_value() {
         let mut inode = root_inode_with_xattrs(vec![
-            XattrEntry {
-                name_index: EROFS_XATTR_INDEX_TRUSTED,
-                suffix: NYDUS_XATTR_SUFFIX_PREFETCH_BLOBS.to_vec(),
-                value: b"old".to_vec(),
-            },
+            XattrEntry::new_nydus(NYDUS_XATTR_PREFETCH_BLOBS, b"old"),
             XattrEntry {
                 name_index: EROFS_XATTR_INDEX_USER,
                 suffix: b"keep".to_vec(),
@@ -1321,7 +1312,7 @@ mod tests {
             let markers: Vec<_> = root
                 .xattrs
                 .iter()
-                .filter(|entry| entry.suffix == NYDUS_XATTR_SUFFIX_NO_XATTR)
+                .filter(|entry| entry.is_nydus_no_xattr())
                 .collect();
             assert_eq!(markers.len(), usize::from(enabled));
             assert!(markers.iter().all(|entry| entry.value == b"1"));
@@ -1330,9 +1321,10 @@ mod tests {
                     && entry.suffix == b"visible"
                     && entry.value.is_empty()
             }));
-            assert!(root.xattrs.iter().any(|entry| {
-                entry.suffix == NYDUS_XATTR_SUFFIX_PREFETCH_BLOBS && entry.value == b"1"
-            }));
+            assert!(root
+                .xattrs
+                .iter()
+                .any(|entry| entry.is_nydus_prefetch_blobs() && entry.value == b"1"));
         }
     }
 
@@ -1386,34 +1378,47 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("bootstrap");
-        for (at_root, name_index, suffix, visible) in [
+        for (at_root, entry, visible) in [
             (
                 true,
-                EROFS_XATTR_INDEX_TRUSTED,
-                b"nydus.prefetch.blobs".as_slice(),
+                XattrEntry::new_nydus(NYDUS_XATTR_PREFETCH_BLOBS, Vec::new()),
                 false,
             ),
-            (true, EROFS_XATTR_INDEX_USER, b"visible".as_slice(), true),
-            (true, EROFS_XATTR_INDEX_TRUSTED, b"visible".as_slice(), true),
-            (false, EROFS_XATTR_INDEX_USER, b"visible".as_slice(), true),
+            (
+                true,
+                XattrEntry {
+                    name_index: EROFS_XATTR_INDEX_USER,
+                    suffix: b"visible".to_vec(),
+                    value: Vec::new(),
+                },
+                true,
+            ),
+            (
+                true,
+                XattrEntry {
+                    name_index: EROFS_XATTR_INDEX_TRUSTED,
+                    suffix: b"visible".to_vec(),
+                    value: Vec::new(),
+                },
+                true,
+            ),
             (
                 false,
-                EROFS_XATTR_INDEX_TRUSTED,
-                NYDUS_XATTR_SUFFIX_NO_XATTR,
+                XattrEntry {
+                    name_index: EROFS_XATTR_INDEX_USER,
+                    suffix: b"visible".to_vec(),
+                    value: Vec::new(),
+                },
+                true,
+            ),
+            (
+                false,
+                XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, Vec::new()),
                 true,
             ),
         ] {
-            let entry = XattrEntry {
-                name_index,
-                suffix: suffix.to_vec(),
-                value: Vec::new(),
-            };
             let mut root = XattrTestNode {
-                xattrs: vec![XattrEntry {
-                    name_index: EROFS_XATTR_INDEX_TRUSTED,
-                    suffix: NYDUS_XATTR_SUFFIX_NO_XATTR.to_vec(),
-                    value: b"stale".to_vec(),
-                }],
+                xattrs: vec![XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"stale")],
                 children: Some(vec![(
                     b"child".to_vec(),
                     XattrTestNode {
@@ -1436,9 +1441,10 @@ mod tests {
             let mut inodes = flatten_tree(root, &mut visited).unwrap();
             assert_eq!(visited, 2);
             assert_eq!(
-                inodes[0].xattrs.iter().any(|entry| {
-                    entry.suffix == NYDUS_XATTR_SUFFIX_NO_XATTR && entry.value == b"1"
-                }),
+                inodes[0]
+                    .xattrs
+                    .iter()
+                    .any(|entry| entry.is_nydus_no_xattr() && entry.value == b"1"),
                 !visible,
             );
             assert!(inodes[usize::from(!at_root)].xattrs.contains(&entry));
@@ -1504,9 +1510,10 @@ mod tests {
                 assert_eq!(visited, if child_count == 0 { 1 } else { 2 });
                 assert_eq!(inodes.len(), visited);
                 assert_eq!(
-                    inodes[0].xattrs.iter().any(|entry| {
-                        entry.suffix == NYDUS_XATTR_SUFFIX_NO_XATTR && entry.value == b"1"
-                    }),
+                    inodes[0]
+                        .xattrs
+                        .iter()
+                        .any(|entry| entry.is_nydus_no_xattr() && entry.value == b"1"),
                     child_count == 0 || !with_xattr,
                 );
             }

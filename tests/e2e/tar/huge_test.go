@@ -11,11 +11,12 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"golang.org/x/sys/unix"
+
 	"github.com/dragonflyoss/nydus/tests/e2e/util/corpus"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
-	"github.com/stretchr/testify/assert"
-	"golang.org/x/sys/unix"
 )
 
 func TestHugeSparseCorpus(t *testing.T) {

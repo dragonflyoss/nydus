@@ -271,7 +271,7 @@ fn erofs_ft_to_kind(ft: u8) -> FileType {
 }
 
 fn should_hide_xattr(ino: u64, entry: &XattrEntry) -> bool {
-    (ino == FUSE_ROOT_ID && entry.is_nydus()) || crate::build::tar::is_implicit_dir_xattr(entry)
+    (ino == FUSE_ROOT_ID && entry.is_nydus()) || entry.is_nydus_dir_implicit()
 }
 
 impl Filesystem for ErofsFs {
@@ -728,8 +728,7 @@ mod tests {
     use nydus_core::build::inode::{build_tree, resolve_chunk_addrs};
     use nydus_format::erofs::{
         XattrEntry, EROFS_BLOCK_SIZE, EROFS_DIRENT_SIZE, EROFS_INODE_FLAT_INLINE,
-        EROFS_INODE_FLAT_PLAIN, EROFS_XATTR_INDEX_TRUSTED, EROFS_XATTR_INDEX_USER,
-        NYDUS_XATTR_SUFFIX_NO_XATTR,
+        EROFS_INODE_FLAT_PLAIN, NYDUS_XATTR_NO_XATTR,
     };
     use nydus_format::utils::bytes::{read_u32_at, read_u64_at};
     use std::collections::HashSet;
@@ -770,55 +769,25 @@ mod tests {
         resolve_chunk_addrs(&mut inodes, &writer).unwrap();
         let bootstrap = directory.path().join("bootstrap");
 
-        for (name_index, suffix, value, expected) in [
+        for (root_xattr, expected) in [
+            (XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"1"), true),
+            (XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"0"), false),
+            (XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b""), false),
             (
-                EROFS_XATTR_INDEX_TRUSTED,
-                NYDUS_XATTR_SUFFIX_NO_XATTR,
-                b"1".as_slice(),
-                true,
-            ),
-            (
-                EROFS_XATTR_INDEX_TRUSTED,
-                NYDUS_XATTR_SUFFIX_NO_XATTR,
-                b"0".as_slice(),
+                XattrEntry::new(b"user.nydus.no_xattr", b"1".to_vec()).unwrap(),
                 false,
             ),
-            (
-                EROFS_XATTR_INDEX_TRUSTED,
-                NYDUS_XATTR_SUFFIX_NO_XATTR,
-                b"".as_slice(),
-                false,
-            ),
-            (
-                EROFS_XATTR_INDEX_USER,
-                NYDUS_XATTR_SUFFIX_NO_XATTR,
-                b"1".as_slice(),
-                false,
-            ),
-            (
-                EROFS_XATTR_INDEX_TRUSTED,
-                b"nydus.other".as_slice(),
-                b"1".as_slice(),
-                false,
-            ),
+            (XattrEntry::new_nydus(b"other", b"1"), false),
         ] {
-            inodes[0].xattrs = vec![XattrEntry {
-                name_index,
-                suffix: suffix.to_vec(),
-                value: value.to_vec(),
-            }];
-            inodes[1].xattrs = vec![XattrEntry {
-                name_index: EROFS_XATTR_INDEX_TRUSTED,
-                suffix: NYDUS_XATTR_SUFFIX_NO_XATTR.to_vec(),
-                value: b"1".to_vec(),
-            }];
+            inodes[0].xattrs = vec![root_xattr];
+            inodes[1].xattrs = vec![XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"1")];
             let bytes = BootstrapBuilder::new(&mut inodes).build().unwrap();
             fs::write(&bootstrap, bytes).unwrap();
             let reader = ErofsReader::open_metadata_only(&bootstrap).unwrap();
             let filesystem = ErofsFs::new(Arc::new(reader)).unwrap();
             assert_eq!(filesystem.no_xattr, expected);
         }
-        let marker = XattrEntry::new(b"trusted.nydus.no_xattr", b"1".to_vec()).unwrap();
+        let marker = XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"1");
         assert!(should_hide_xattr(FUSE_ROOT_ID, &marker));
         assert!(!should_hide_xattr(FUSE_ROOT_ID + 1, &marker));
     }

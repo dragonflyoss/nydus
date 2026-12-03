@@ -22,11 +22,12 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"golang.org/x/sys/unix"
+
 	"github.com/dragonflyoss/nydus/tests/e2e/util/corpus"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
-	"github.com/stretchr/testify/assert"
-	"golang.org/x/sys/unix"
 )
 
 func TestGoTarCorpus(t *testing.T) {
@@ -503,8 +504,6 @@ func goParseNumeric() []tarCase {
 		"\xf5\xec\xd1\xc7\x7e\x5f\x26\x48\x81\x9f\x8f\x9b",
 		"0000000\x00", " \x0000000\x00", " \x0000003\x00", "00000000227\x00", "032033\x00 ", "320330\x00 ",
 		"0000660\x00 ", "\x00 0000660\x00 ", "0123\x7e\x5f\x264123",
-		// Remaining octal cases from Go's TestParseNumeric (strconv_test.go:84-86),
-		// truncated to the 12-byte mtime field width.
 		"0123456789ab", "0123456789\x00a", "01234567\x0089a",
 	} {
 		field := widenNumeric(in, 12)
@@ -513,21 +512,19 @@ func goParseNumeric() []tarCase {
 		archives = append(archives, append(hdr, make([]byte, 2*512)...))
 	}
 
-	// Exercise numeric parsing in 8-byte uid/gid/mode fields and 12-byte size field
-	// (mtime alone clamps negative/overflow values to 0).
 	for _, tc := range []struct {
 		off, width int
 		in         string
 		body       []byte
 	}{
-		{100, 8, "000644\x009", nil},                      // mode: NUL-terminated octal with trailing non-octal
-		{108, 8, "0001750\x00", nil},                      // uid: 1000
-		{108, 8, "0012\x00xyz", nil},                      // uid: NUL-terminated octal with trailing garbage
-		{108, 8, "\x80\x00\x00\x00\x00\x01\x86\xa0", nil}, // uid: base-256 100000
-		{116, 8, "0012\x00xyz", nil},                      // gid: NUL-terminated octal with trailing garbage
-		{116, 8, "\xff\xff\xff\xff\xff\xff\xff\xff", nil}, // gid: negative base-256 (-1)
-		{124, 12, "00000000003\x00", []byte("abc")},       // size: 3
-		{124, 12, "000003\x0089ab", []byte("abc")},        // size: NUL-terminated octal with trailing garbage
+		{100, 8, "000644\x009", nil},
+		{108, 8, "0001750\x00", nil},
+		{108, 8, "0012\x00xyz", nil},
+		{108, 8, "\x80\x00\x00\x00\x00\x01\x86\xa0", nil},
+		{116, 8, "0012\x00xyz", nil},
+		{116, 8, "\xff\xff\xff\xff\xff\xff\xff\xff", nil},
+		{124, 12, "00000000003\x00", []byte("abc")},
+		{124, 12, "000003\x0089ab", []byte("abc")},
 	} {
 		field := widenNumeric(tc.in, tc.width)
 		gnu := len(tc.in) > 0 && tc.in[0]&0x80 != 0
@@ -616,7 +613,6 @@ func goParsePAXRecord() []tarCase {
 }
 
 func goMergePAX() []tarCase {
-	// Mirrors Go's TestMergePAX (reader_test.go:953-1005) plus invalid PAX uid/size.
 	var archives [][]byte
 	for _, records := range []map[string]string{
 		{"path": "a/b/c", "uid": "1000", "mtime": "1350244992.023960108"},
@@ -731,15 +727,11 @@ func goReadOldGNUSparseMap() []tarCase {
 	addSized(complete(makeInput(true, "", 6, six...), 6), complete(makeInput(true, "16", 6, six...), 6))
 	add(complete(makeInput(true, "", 1024, entries([2]int64{10 << 30, 512}, [2]int64{20 << 30, 512})...), 1024))
 
-	// Index 12 from Go's TestReadOldGNUSparseMap (reader_test.go:1149-1159):
-	// >1MiB of chained extended sparse blocks must fail with errSparseTooLong.
 	tooManyBlocks := rawTarHeader("sparse", tar.TypeGNUSparse, 0, true, func(blk []byte) {
 		blk[482] = 0x80
 	})
 	extBlk := make([]byte, 512)
 	extBlk[504] = 0x80
-	// 2049 * 512 = 1 MiB + 512 bytes exceeds MAX_SPECIAL_FILE (1 MiB) and triggers
-	// Go's maxSpecialFileSize / errSparseTooLong limit cleanly without allocating 500 MiB.
 	tooManyBlocks = append(tooManyBlocks, bytes.Repeat(extBlk, 2050)...)
 	add(tooManyBlocks)
 

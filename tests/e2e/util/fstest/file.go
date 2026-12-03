@@ -160,6 +160,16 @@ func DropPageCache(t testing.TB, path string) {
 	assert.NoError(t, unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED))
 }
 
+// DropCaches syncs dirty data and writes level ("1", "2", or "3") to
+// /proc/sys/vm/drop_caches to evict kernel page, dentry, and inode caches.
+func DropCaches(t testing.TB, level string) {
+	t.Helper()
+	unix.Sync()
+	if !assert.NoError(t, os.WriteFile("/proc/sys/vm/drop_caches", []byte(level), 0o644)) {
+		t.FailNow()
+	}
+}
+
 // ReadMapped runs read, which reads memory mapped from a file of a mount, and
 // fails t when a page cannot be read. A filesystem that fails to supply a
 // mapped page raises SIGBUS, which otherwise ends the test binary and every

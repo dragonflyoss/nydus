@@ -38,7 +38,15 @@ func TestStress(t *testing.T) {
 			img := fixture.Get(t, name)
 			mnt := mountEROFS(t, img.Bootstrap, img.Blobs)
 
-			files := regularFiles(t, img.Want)
+			var files []fstest.Entry
+			for _, e := range img.Want {
+				if e.Type == fstest.TypeReg && e.Size > 0 {
+					files = append(files, e)
+				}
+			}
+			if !assert.NotEmpty(t, files) {
+				t.FailNow()
+			}
 			seed := uint64(time.Now().UnixNano())
 			t.Logf("reading %d files with seed %d", len(files), seed)
 
@@ -102,21 +110,4 @@ func TestStress(t *testing.T) {
 			}
 		})
 	}
-}
-
-func regularFiles(t testing.TB, entries []fstest.Entry) []fstest.Entry {
-	t.Helper()
-	var out []fstest.Entry
-
-	for _, e := range entries {
-		if e.Type == fstest.TypeReg && e.Size > 0 {
-			out = append(out, e)
-		}
-	}
-
-	if !assert.NotEmpty(t, out) {
-		t.FailNow()
-	}
-
-	return out
 }

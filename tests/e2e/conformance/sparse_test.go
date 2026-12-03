@@ -3,14 +3,25 @@ package conformance
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"testing"
+	"unsafe"
+
+	"github.com/stretchr/testify/assert"
+	"golang.org/x/sys/unix"
 
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
-	"github.com/stretchr/testify/assert"
-	"golang.org/x/sys/unix"
+)
+
+const (
+	fsIocFiemap      = 0xc020660b
+	fibmapIoctl      = 0x00000001
+	fiemapHeaderSize = 32
+	fiemapExtentSize = 56
+	fiemapMaxExtents = 32
 )
 
 func testSparse(t *testing.T, m *mounted) {
@@ -145,6 +156,41 @@ func testSparse(t *testing.T, m *mounted) {
 				assert.ErrorIs(t, err, unix.ENXIO)
 			}
 		}
+	})
+
+	t.Run("ExtentIoctls", func(t *testing.T) {
+		t.Parallel()
+		rel := string(files[0].Path)
+		if m.Image.Corpus == fixture.Stress {
+			rel = "sparse/alternating_016"
+		}
+
+		fd := openRO(t, m.Path(rel))
+		buf := make([]byte, fiemapHeaderSize+fiemapMaxExtents*fiemapExtentSize)
+		binary.LittleEndian.PutUint64(buf[8:16], ^uint64(0))
+		binary.LittleEndian.PutUint32(buf[24:28], fiemapMaxExtents)
+
+		_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), fsIocFiemap, uintptr(unsafe.Pointer(&buf[0])))
+		if errno == 0 {
+			mapped := binary.LittleEndian.Uint32(buf[20:24])
+			assert.Positive(t, mapped)
+
+			selfBuf, merr := unix.Mmap(fd, 0, 4096, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE)
+			if assert.NoError(t, merr) {
+				defer func() { _ = unix.Munmap(selfBuf) }()
+				clear(selfBuf[:fiemapHeaderSize])
+				binary.LittleEndian.PutUint64(selfBuf[8:16], ^uint64(0))
+				binary.LittleEndian.PutUint32(selfBuf[24:28], fiemapMaxExtents)
+				_, _, selfErr := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), fsIocFiemap, uintptr(unsafe.Pointer(&selfBuf[0])))
+				assert.Zero(t, selfErr)
+			}
+		} else {
+			assert.Contains(t, []unix.Errno{unix.EOPNOTSUPP, unix.ENOTTY, unix.EINVAL}, errno)
+		}
+
+		var blk uint32
+		_, _, fibErr := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), fibmapIoctl, uintptr(unsafe.Pointer(&blk)))
+		assert.Contains(t, []unix.Errno{0, unix.EINVAL, unix.EOPNOTSUPP, unix.ENOTTY}, fibErr)
 	})
 
 	if m.Image.Corpus != fixture.Huge {

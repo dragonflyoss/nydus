@@ -19,9 +19,11 @@ import (
 )
 
 const (
-	corruptReadTimeout  = 30 * time.Second
-	corruptReadAttempts = 2
-	corruptVictimFile   = "victim"
+	corruptReadTimeout    = 30 * time.Second
+	corruptMadviseTimeout = 5 * time.Second
+	corruptReadAttempts   = 2
+	corruptVictimFile     = "victim"
+	madvPopulateRead      = 22
 )
 
 func TestCorruptImage(t *testing.T) {
@@ -88,7 +90,16 @@ func TestCorruptImage(t *testing.T) {
 				target = img.Blob(t)
 			}
 
-			overwriteBytes(t, target, tc.off, tc.size, 0xff)
+			f, err := os.OpenFile(target, os.O_WRONLY, 0)
+			if !assert.NoError(t, err) {
+				t.FailNow()
+			}
+
+			_, writeErr := f.WriteAt(bytes.Repeat([]byte{0xff}, tc.size), tc.off)
+			closeErr := f.Close()
+			if !assert.NoError(t, writeErr) || !assert.NoError(t, closeErr) {
+				t.FailNow()
+			}
 
 			mnt := filepath.Join(env.WorkDir(t), "mnt")
 			if err := mount.TryEROFS(t, mnt, img.Bootstrap, img.Blobs); err != nil {
@@ -112,43 +123,34 @@ func TestCorruptImage(t *testing.T) {
 				}
 			}
 
-			// fstests generic/743: MADV_POPULATE_READ on a corrupt file must return
-			// an error (EIO/EINVAL) promptly rather than looping VM_FAULT_RETRY.
 			if tc.blob {
-				fd, err := unix.Open(filepath.Join(mnt, "victim"), unix.O_RDONLY|unix.O_CLOEXEC, 0)
-				if err == nil {
-					defer func() { _ = unix.Close(fd) }()
-					data, merr := unix.Mmap(fd, 0, 4096, unix.PROT_READ, unix.MAP_SHARED)
-					if merr == nil {
-						defer func() { _ = unix.Munmap(data) }()
-						done := make(chan error, 1)
-						go func() {
-							// MADV_POPULATE_READ = 22 (Linux 5.14+).
-							done <- unix.Madvise(data, 22)
-						}()
-						select {
-						case err := <-done:
-							assert.Error(t, err)
-						case <-time.After(5 * time.Second):
-							t.Fatal("kernel bug (fstests generic/743): MADV_POPULATE_READ hung >5s on corrupt compressed EROFS data (infinite VM_FAULT_RETRY loop)")
-						}
-					}
+				fd, err := unix.Open(filepath.Join(mnt, corruptVictimFile), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+				if err != nil {
+					return
+				}
+
+				defer func() { _ = unix.Close(fd) }()
+
+				data, merr := unix.Mmap(fd, 0, erofs.BlockSize, unix.PROT_READ, unix.MAP_SHARED)
+				if merr != nil {
+					return
+				}
+
+				defer func() { _ = unix.Munmap(data) }()
+
+				done := make(chan error, 1)
+				go func() {
+					done <- unix.Madvise(data, madvPopulateRead)
+				}()
+
+				select {
+				case err := <-done:
+					assert.Error(t, err)
+
+				case <-time.After(corruptMadviseTimeout):
+					t.Fatal("MADV_POPULATE_READ hung on corrupt compressed EROFS data")
 				}
 			}
 		})
-	}
-}
-
-func overwriteBytes(t testing.TB, path string, off int64, size int, fill byte) {
-	t.Helper()
-	f, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if !assert.NoError(t, err) {
-		t.FailNow()
-	}
-
-	_, writeErr := f.WriteAt(bytes.Repeat([]byte{fill}, size), off)
-	closeErr := f.Close()
-	if !assert.NoError(t, writeErr) || !assert.NoError(t, closeErr) {
-		t.FailNow()
 	}
 }

@@ -20,18 +20,46 @@ const (
 	directReadSize  = 2 * directBlockSize
 )
 
-var directReads = []struct {
-	name string
-	open func(t *testing.T, path string) int
-	read func(fd int, buf []byte, off int64) (int, error)
-}{
-	{name: "Pread", open: openDirect, read: unix.Pread},
-	{name: "SetFlag", open: openSetDirect, read: unix.Pread},
-	{name: "AIO", open: openDirect, read: fstest.AIORead},
-	{name: "IoUring", open: openDirect, read: fstest.IOUringRead},
-}
-
 func testDirectIO(t *testing.T, m *mounted) {
+	openSetDirect := func(t *testing.T, path string) int {
+		t.Helper()
+		fd := openRO(t, path)
+		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+		if !assert.NoError(t, err) {
+			t.FailNow()
+		}
+
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFL, flags|unix.O_DIRECT); !assert.NoError(t, err) {
+			t.FailNow()
+		}
+
+		return fd
+	}
+
+	readDirect := func(t *testing.T, read func(int, []byte, int64) (int, error), fd int, buf []byte, off int64) int {
+		t.Helper()
+		n, err := read(fd, buf, off)
+		if errors.Is(err, fstest.ErrIOUringUnavailable) {
+			env.Skipf(t, "%v", err)
+		}
+		if !assert.NoError(t, err) {
+			t.FailNow()
+		}
+
+		return n
+	}
+
+	reads := []struct {
+		name string
+		open func(t *testing.T, path string) int
+		read func(fd int, buf []byte, off int64) (int, error)
+	}{
+		{name: "Pread", open: openDirect, read: unix.Pread},
+		{name: "SetFlag", open: openSetDirect, read: unix.Pread},
+		{name: "AIO", open: openDirect, read: fstest.AIORead},
+		{name: "IoUring", open: openDirect, read: fstest.IOUringRead},
+	}
+
 	views := []struct {
 		name string
 		root func(t *testing.T) string
@@ -46,7 +74,7 @@ func testDirectIO(t *testing.T, m *mounted) {
 			path := filepath.Join(view.root(t), directIOFile)
 			want := m.wantBytes(t, directIOFile)
 
-			for _, r := range directReads {
+			for _, r := range reads {
 				t.Run(r.name, func(t *testing.T) {
 					fd := r.open(t, path)
 					buf := fstest.AlignedBuffer(t, 3*directBlockSize)
@@ -70,32 +98,4 @@ func testDirectIO(t *testing.T, m *mounted) {
 			}
 		})
 	}
-}
-
-func readDirect(t *testing.T, read func(int, []byte, int64) (int, error), fd int, buf []byte, off int64) int {
-	t.Helper()
-	n, err := read(fd, buf, off)
-	if errors.Is(err, fstest.ErrIOUringUnavailable) {
-		env.Skipf(t, "%v", err)
-	}
-	if !assert.NoError(t, err) {
-		t.FailNow()
-	}
-
-	return n
-}
-
-func openSetDirect(t *testing.T, path string) int {
-	t.Helper()
-	fd := openRO(t, path)
-	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
-	if !assert.NoError(t, err) {
-		t.FailNow()
-	}
-
-	if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFL, flags|unix.O_DIRECT); !assert.NoError(t, err) {
-		t.FailNow()
-	}
-
-	return fd
 }

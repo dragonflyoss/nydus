@@ -9,14 +9,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"golang.org/x/sys/unix"
+
 	"github.com/dragonflyoss/nydus/tests/e2e/experimental/fanotify"
 	"github.com/dragonflyoss/nydus/tests/e2e/experimental/nbd"
 	"github.com/dragonflyoss/nydus/tests/e2e/experimental/ublk"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
-	"github.com/stretchr/testify/assert"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -69,7 +70,6 @@ var semanticCases = []testCase{
 	{name: "DirectIO", test: testDirectIO, applies: func(m *mounted) bool {
 		return m.directIO(m.Path(directIOFile))
 	}},
-	{name: "FstestsRO", test: testFstestsRO},
 	{name: "Concurrency", test: testConcurrency},
 	{name: "Attributes", test: testAttributes},
 }
@@ -84,13 +84,29 @@ var dataCases = []testCase{
 }
 
 var ownCases = []struct {
-	name       string
-	test       func(t *testing.T, a mount.Adapter)
-	daemonOnly bool
+	name    string
+	test    func(t *testing.T, a mount.Adapter)
+	applies func(a mount.Adapter) bool
 }{
-	{name: "BackendFailure", test: testBackendFailure, daemonOnly: true},
-	{name: "Lifecycle", test: testLifecycle},
-	{name: "FileHandle", test: testFileHandle},
+	{
+		name: "BackendFailure",
+		test: testBackendFailure,
+		applies: func(a mount.Adapter) bool {
+			return !mount.TraitsOf(a).Daemonless
+		},
+	},
+	{
+		name: "Lifecycle",
+		test: testLifecycle,
+	},
+	{
+		name: "FileHandle",
+		test: testFileHandle,
+		applies: func(a mount.Adapter) bool {
+			_, isFUSE := a.(mount.FUSE)
+			return isFUSE || mount.TraitsOf(a).Daemonless
+		},
+	},
 }
 
 func semanticImage(t *testing.T) fixture.Image {
@@ -126,7 +142,7 @@ func testAdapter(t *testing.T, a mount.Adapter) {
 	}
 
 	for _, c := range ownCases {
-		if c.daemonOnly && daemonless {
+		if c.applies != nil && !c.applies(a) {
 			continue
 		}
 

@@ -16,10 +16,14 @@ import (
 // io_uring_setup(2) with ENOSYS or EPERM.
 var ErrIOUringUnavailable = errors.New("io_uring is not available")
 
+// RWFNowait is the Linux RWF_NOWAIT per-I/O flag from include/uapi/linux/fs.h.
+const RWFNowait = 0x00000008
+
 // Linux native AIO and io_uring UAPI constants from
 // include/uapi/linux/aio_abi.h and include/uapi/linux/io_uring.h.
 const (
-	iocbCmdPread = 0
+	iocbCmdPread  = 0
+	iocbCmdPwrite = 1
 
 	ioUringOffSQRing       = 0
 	ioUringOffCQRing       = 0x8000000
@@ -140,6 +144,16 @@ func AlignedBuffer(t testing.TB, size int) []byte {
 // AIORead issues a single pread(2)-equivalent read on fd at off into buf
 // through the Linux native AIO interface.
 func AIORead(fd int, buf []byte, off int64) (int, error) {
+	return aio(fd, buf, off, iocbCmdPread)
+}
+
+// AIOWrite issues a single pwrite(2)-equivalent write of buf to fd at off
+// through the Linux native AIO interface.
+func AIOWrite(fd int, buf []byte, off int64) (int, error) {
+	return aio(fd, buf, off, iocbCmdPwrite)
+}
+
+func aio(fd int, buf []byte, off int64, opcode uint16) (int, error) {
 	if len(buf) == 0 {
 		return 0, nil
 	}
@@ -152,7 +166,7 @@ func AIORead(fd int, buf []byte, off int64) (int, error) {
 	defer func() { _, _, _ = unix.Syscall(unix.SYS_IO_DESTROY, ctx, 0, 0) }()
 
 	cb := iocb{
-		opcode: iocbCmdPread,
+		opcode: opcode,
 		fd:     uint32(fd),
 		buf:    uint64(uintptr(unsafe.Pointer(&buf[0]))),
 		nbytes: uint64(len(buf)),
@@ -191,6 +205,13 @@ func AIORead(fd int, buf []byte, off int64) (int, error) {
 // io_uring_setup(2) with ENOSYS or EPERM, the returned error wraps
 // ErrIOUringUnavailable.
 func IOUringRead(fd int, buf []byte, off int64) (int, error) {
+	return IOUringReadFlags(fd, buf, off, 0)
+}
+
+// IOUringReadFlags issues a single preadv2(2)-equivalent read on fd at off
+// into buf with rw_flags set to opFlags (such as RWFNowait) through a
+// one-entry io_uring.
+func IOUringReadFlags(fd int, buf []byte, off int64, opFlags uint32) (int, error) {
 	if len(buf) == 0 {
 		return 0, nil
 	}
@@ -242,11 +263,12 @@ func IOUringRead(fd int, buf []byte, off int64) (int, error) {
 
 	sqe := (*ioUringSQE)(unsafe.Pointer(&sqes[0]))
 	*sqe = ioUringSQE{
-		opcode: ioUringOpReadv,
-		fd:     int32(fd),
-		off:    uint64(off),
-		addr:   uint64(uintptr(unsafe.Pointer(&iovecMem[0]))),
-		length: 1,
+		opcode:  ioUringOpReadv,
+		fd:      int32(fd),
+		off:     uint64(off),
+		addr:    uint64(uintptr(unsafe.Pointer(&iovecMem[0]))),
+		length:  1,
+		opFlags: opFlags,
 	}
 
 	*(*uint32)(unsafe.Pointer(&sq[params.sqOff.array])) = 0

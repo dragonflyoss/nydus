@@ -2,11 +2,15 @@ package conformance
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/unix"
+
+	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
+	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
 )
 
 func testReadPaths(t *testing.T, m *mounted) {
@@ -112,5 +116,39 @@ func testReadPaths(t *testing.T, m *mounted) {
 		}
 
 		assert.True(t, bytes.Equal(want[8100:], third[:n-100]))
+	})
+
+	t.Run("IOUringNowait", func(t *testing.T) {
+		t.Parallel()
+		rel := "files/ten_blocks"
+		want := m.wantBytes(t, rel)
+		fd := openRO(t, m.Path(rel))
+		buf := make([]byte, 4096)
+
+		_ = unix.Fadvise(fd, 0, 0, unix.FADV_DONTNEED)
+		n, err := fstest.IOUringReadFlags(fd, buf, 0, fstest.RWFNowait)
+		if errors.Is(err, fstest.ErrIOUringUnavailable) {
+			env.Skipf(t, "%v", err)
+		}
+		if err != nil {
+			assert.True(t, errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EOPNOTSUPP))
+		} else {
+			assert.Equal(t, len(buf), n)
+			assert.True(t, bytes.Equal(want[:len(buf)], buf))
+		}
+
+		warm := make([]byte, len(buf))
+		rn, rerr := unix.Pread(fd, warm, 0)
+		assert.NoError(t, rerr)
+		assert.Equal(t, len(buf), rn)
+
+		clear(buf)
+		n, err = fstest.IOUringReadFlags(fd, buf, 0, fstest.RWFNowait)
+		if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EOPNOTSUPP) {
+			if assert.NoError(t, err) {
+				assert.Equal(t, len(buf), n)
+				assert.True(t, bytes.Equal(want[:len(buf)], buf))
+			}
+		}
 	})
 }

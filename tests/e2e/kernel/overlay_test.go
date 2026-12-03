@@ -4,15 +4,144 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
-	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
-	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
-	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
+
+	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
+	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
+	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
+	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 )
+
+const overlayfsSuperMagic = 0x794c7630
+
+type overlayMount struct {
+	merged string
+	upper  string
+	work   string
+	lowers []string
+	opts   string
+}
+
+func (o *overlayMount) remount(t testing.TB) {
+	t.Helper()
+	mount.Unmount(o.merged)
+	if !assert.NoError(t, unix.Mount("overlay", o.merged, "overlay", 0, o.opts)) {
+		t.FailNow()
+	}
+}
+
+func setupOverlayUpper(t testing.TB, kind string) (upper, work string) {
+	t.Helper()
+	base := filepath.Join(env.WorkDir(t), "rw")
+	if !assert.NoError(t, os.MkdirAll(base, 0o755)) {
+		t.FailNow()
+	}
+
+	switch kind {
+	case "tmpfs":
+		if !assert.NoError(t, unix.Mount("tmpfs", base, "tmpfs", 0, "")) {
+			t.FailNow()
+		}
+
+		t.Cleanup(func() { mount.Unmount(base) })
+
+	case "tmpfs-small":
+		if !assert.NoError(t, unix.Mount("tmpfs", base, "tmpfs", 0, "size=4M")) {
+			t.FailNow()
+		}
+
+		t.Cleanup(func() { mount.Unmount(base) })
+
+	default:
+		var sfs unix.Statfs_t
+		if unix.Statfs(base, &sfs) == nil && sfs.Type == overlayfsSuperMagic {
+			if !assert.NoError(t, unix.Mount("tmpfs", base, "tmpfs", 0, "")) {
+				t.FailNow()
+			}
+
+			t.Cleanup(func() { mount.Unmount(base) })
+		}
+	}
+
+	upper = filepath.Join(base, "upper")
+	work = filepath.Join(base, "work")
+	if !assert.NoError(t, os.MkdirAll(upper, 0o755)) || !assert.NoError(t, os.MkdirAll(work, 0o755)) {
+		t.FailNow()
+	}
+
+	return upper, work
+}
+
+func mountOverlayWith(t testing.TB, lowers []string, upperKind, extraOpts string) *overlayMount {
+	t.Helper()
+	env.MustHaveFilesystem(t, "overlay")
+	upper, work := setupOverlayUpper(t, upperKind)
+	workDir := env.WorkDir(t)
+
+	for p := workDir; p != "/" && p != "."; p = filepath.Dir(p) {
+		if strings.HasPrefix(filepath.Base(p), "Test") || p == workDir {
+			_ = os.Chmod(p, 0o755)
+		} else {
+			break
+		}
+	}
+
+	merged := filepath.Join(workDir, "merged")
+	if !assert.NoError(t, os.MkdirAll(merged, 0o755)) {
+		t.FailNow()
+	}
+
+	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", strings.Join(lowers, ":"), upper, work)
+	if extraOpts != "" {
+		opts += "," + extraOpts
+	}
+	if !assert.NoError(t, unix.Mount("overlay", merged, "overlay", 0, opts)) {
+		t.FailNow()
+	}
+
+	t.Cleanup(func() { mount.Unmount(merged) })
+
+	return &overlayMount{merged: merged, upper: upper, work: work, lowers: lowers, opts: opts}
+}
+
+func buildCustomEROFS(t testing.TB, name string, populate func(src string)) (fixture.Image, string) {
+	t.Helper()
+	layout := fixture.MustLayout(t, "erofs-lz4")
+	mount.MustHaveEROFS(t, layout)
+
+	dir := filepath.Join(env.WorkDir(t), name)
+	src := filepath.Join(dir, "src")
+	if !assert.NoError(t, os.MkdirAll(src, 0o755)) {
+		t.FailNow()
+	}
+
+	populate(src)
+	img := fixture.BuildImage(t, dir, src, layout)
+	mnt := mountEROFS(t, img.Bootstrap, mount.DeviceFiles(t, img.Bootstrap, img.BlobDir, ""))
+
+	return img, mnt
+}
+
+func assertDirentInos(t *testing.T, dir string) {
+	t.Helper()
+	for _, entry := range fstest.ReadDirents(t, dir, 8192) {
+		if entry.Name == "." || entry.Name == ".." {
+			continue
+		}
+
+		var st unix.Stat_t
+		if !assert.NoError(t, unix.Lstat(filepath.Join(dir, entry.Name), &st)) {
+			t.FailNow()
+		}
+
+		assert.Equal(t, st.Ino, entry.Ino)
+	}
+}
 
 func TestOverlayUpperReuse(t *testing.T) {
 	t.Parallel()

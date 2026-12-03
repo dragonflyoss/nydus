@@ -7,11 +7,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"golang.org/x/sys/unix"
+
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/erofs"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
-	"github.com/stretchr/testify/assert"
-	"golang.org/x/sys/unix"
 )
 
 // Kernel mounts a native image with the kernel EROFS driver alone, over
@@ -85,12 +86,35 @@ func EROFS(t testing.TB, mnt, bootstrap string, devices []string) {
 	}
 }
 
+// EROFSWithFlags mounts bootstrap at mnt with extra mount flags on top of
+// MS_RDONLY, failing t when the kernel refuses it, and returns the primary
+// loop device path.
+func EROFSWithFlags(t testing.TB, mnt, bootstrap string, devices []string, flags uintptr) string {
+	t.Helper()
+	primary, err := TryEROFSWithFlags(t, mnt, bootstrap, devices, flags)
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
+	return primary
+}
+
 // TryEROFS mounts bootstrap at mnt with the kernel EROFS driver, over
 // read-only loop devices of the bootstrap and of devices, its extra devices
 // in device table order, and returns the error of a mount the kernel refuses.
 // The mount and the loop devices are released when t ends. The caller has
 // checked MustHaveEROFS.
 func TryEROFS(t testing.TB, mnt, bootstrap string, devices []string) error {
+	t.Helper()
+	_, err := TryEROFSWithFlags(t, mnt, bootstrap, devices, 0)
+
+	return err
+}
+
+// TryEROFSWithFlags mounts bootstrap at mnt as TryEROFS does, applying extra
+// mount flags in addition to MS_RDONLY, and returns the primary loop device
+// path along with any mount error.
+func TryEROFSWithFlags(t testing.TB, mnt, bootstrap string, devices []string, flags uintptr) (string, error) {
 	t.Helper()
 	losetup := env.LookPath(t, "losetup")
 
@@ -115,13 +139,13 @@ func TryEROFS(t testing.TB, mnt, bootstrap string, devices []string) error {
 		opts = append(opts, "device="+attach(path))
 	}
 
-	if err := unix.Mount(primary, mnt, "erofs", unix.MS_RDONLY, strings.Join(opts, ",")); err != nil {
-		return err
+	if err := unix.Mount(primary, mnt, "erofs", unix.MS_RDONLY|flags, strings.Join(opts, ",")); err != nil {
+		return primary, err
 	}
 
 	t.Cleanup(func() { Unmount(mnt) })
 
-	return nil
+	return primary, nil
 }
 
 // DeviceFiles returns the files in dir backing the extra devices of
