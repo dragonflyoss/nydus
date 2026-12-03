@@ -28,7 +28,10 @@ import (
 type tarLayout struct {
 	compressor string
 	chunkSize  uint32
+	kernelOnly bool
 }
+
+var erofsLZ4Layout = tarLayout{compressor: "erofs-lz4", kernelOnly: true}
 
 var tarLayouts = map[string]tarLayout{
 	"none":       {compressor: "none"},
@@ -93,18 +96,27 @@ func (l tarLayout) checkTarConversion(t *testing.T, data []byte) tarOutcome {
 		t.FailNow()
 	}
 
-	mnt := mount.Mount(t, mount.FUSE{}, img, mount.Options{Mode: mount.Blob})
-	fstest.DiffTree(t, reference, mnt.Root)
+	if !l.kernelOnly {
+		mnt := mount.Mount(t, mount.FUSE{}, img, mount.Options{Mode: mount.Blob})
+		fstest.DiffTree(t, reference, mnt.Root)
 
-	mnt.Unmount()
+		mnt.Unmount()
+	}
 
 	if img.Layout.Native {
-		t.Run("Kernel", func(t *testing.T) {
+		if l.kernelOnly {
 			mount.MustHaveEROFS(t, img.Layout)
 			kernel := filepath.Join(work, "kernel")
 			mount.EROFS(t, kernel, img.Bootstrap, img.Blobs)
 			fstest.DiffTree(t, reference, kernel)
-		})
+		} else {
+			t.Run("Kernel", func(t *testing.T) {
+				mount.MustHaveEROFS(t, img.Layout)
+				kernel := filepath.Join(work, "kernel")
+				mount.EROFS(t, kernel, img.Bootstrap, img.Blobs)
+				fstest.DiffTree(t, reference, kernel)
+			})
+		}
 	}
 
 	return tarConverted
@@ -231,7 +243,16 @@ func extractReference(data []byte, dir string) error {
 func TestLargeFiles(t *testing.T) {
 	t.Parallel()
 	mount.FUSE{}.Require(t)
+	testLargeFiles(t, tarLayout{})
+}
 
+func TestLargeFilesEROFS(t *testing.T) {
+	t.Parallel()
+	mount.MustHaveEROFS(t, fixture.MustLayout(t, "erofs-lz4"))
+	testLargeFiles(t, erofsLZ4Layout)
+}
+
+func testLargeFiles(t *testing.T, layout tarLayout) {
 	for _, c := range []struct {
 		name   string
 		size   int64
@@ -264,7 +285,8 @@ func TestLargeFiles(t *testing.T) {
 				_ = pw.CloseWithError(err)
 			}()
 
-			img, err := fixture.PackTar(t, pr, t.TempDir(), "", 0)
+			work := t.TempDir()
+			img, err := fixture.PackTar(t, pr, work, layout.compressor, layout.chunkSize)
 			if !assert.NoError(t, err) {
 				t.FailNow()
 			}
@@ -277,8 +299,15 @@ func TestLargeFiles(t *testing.T) {
 				t.FailNow()
 			}
 
-			mnt := mount.Mount(t, mount.FUSE{}, img, mount.Options{Mode: mount.Blob})
-			f, err := os.Open(mnt.Path("big"))
+			var root string
+			if layout.kernelOnly {
+				root = filepath.Join(work, "kernel")
+				mount.EROFS(t, root, img.Bootstrap, img.Blobs)
+			} else {
+				root = mount.Mount(t, mount.FUSE{}, img, mount.Options{Mode: mount.Blob}).Root
+			}
+
+			f, err := os.Open(filepath.Join(root, "big"))
 			if !assert.NoError(t, err) {
 				t.FailNow()
 			}
@@ -290,6 +319,11 @@ func TestLargeFiles(t *testing.T) {
 			}
 			if !assert.Equal(t, c.size, fi.Size()) {
 				t.FailNow()
+			}
+
+			var ust unix.Stat_t
+			if assert.NoError(t, unix.Fstat(int(f.Fd()), &ust)) {
+				assert.Equal(t, c.size, ust.Size)
 			}
 
 			for _, mark := range append(content.marks, 3<<30, c.size/2+1) {
@@ -306,6 +340,51 @@ func TestLargeFiles(t *testing.T) {
 				content.fill(want[:n], off)
 				assert.True(t, bytes.Equal(want[:n], got[:n]))
 			}
+		})
+	}
+}
+
+func TestGzipTarEROFS(t *testing.T) {
+	t.Parallel()
+	mount.MustHaveEROFS(t, fixture.MustLayout(t, "erofs-lz4"))
+
+	plain, err := writeGoTar(
+		tarEntry{hdr: tar.Header{Name: "dir/", Typeflag: tar.TypeDir, Mode: 0o755, ModTime: time.Unix(1700000000, 0)}},
+		tarEntry{hdr: tar.Header{Name: "dir/hello.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: 12, ModTime: time.Unix(1700000000, 0)}, body: []byte("hello erofs\n")},
+		tarEntry{hdr: tar.Header{Name: "dir/link.txt", Typeflag: tar.TypeLink, Linkname: "dir/hello.txt", Mode: 0o644, ModTime: time.Unix(1700000000, 0)}},
+	)
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
+	gzipBytes := func(in []byte) []byte {
+		var b bytes.Buffer
+		gw := gzip.NewWriter(&b)
+		_, werr := gw.Write(in)
+		assert.NoError(t, werr)
+		assert.NoError(t, gw.Close())
+		return b.Bytes()
+	}
+
+	single := gzipBytes(plain)
+	half := len(plain) / 2
+	multiMember := append(gzipBytes(plain[:half]), gzipBytes(plain[half:])...)
+	truncated := single[:len(single)-12]
+	corruptCRC := append([]byte(nil), single...)
+	corruptCRC[len(corruptCRC)-6] ^= 0xff
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"single-member", single},
+		{"multi-member", multiMember},
+		{"truncated", truncated},
+		{"corrupt-crc", corruptCRC},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			requireVerdict(t, erofsLZ4Layout.checkTarConversion(t, tc.data))
 		})
 	}
 }

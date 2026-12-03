@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 	"github.com/stretchr/testify/assert"
 )
@@ -13,7 +14,16 @@ import (
 func TestVectors(t *testing.T) {
 	t.Parallel()
 	mount.FUSE{}.Require(t)
+	runVectorSuite(t, tarLayout{}, true)
+}
 
+func TestVectorsEROFS(t *testing.T) {
+	t.Parallel()
+	mount.MustHaveEROFS(t, fixture.MustLayout(t, "erofs-lz4"))
+	runVectorSuite(t, erofsLZ4Layout, false)
+}
+
+func runVectorSuite(t *testing.T, defaultLayout tarLayout, runLayoutsMatrix bool) {
 	t.Run("HeaderAllowedFormats", func(t *testing.T) {
 		t.Parallel()
 		for i, v := range goHeaderAllowedFormats() {
@@ -41,7 +51,7 @@ func TestVectors(t *testing.T) {
 							t.FailNow()
 						}
 
-						assert.Equal(t, tarRejected, (tarLayout{}).checkTarConversion(t, buf.Bytes()))
+						assert.Equal(t, tarRejected, defaultLayout.checkTarConversion(t, buf.Bytes()))
 						return
 					}
 
@@ -50,18 +60,23 @@ func TestVectors(t *testing.T) {
 						t.FailNow()
 					}
 
-					requireVerdict(t, (tarLayout{}).checkTarConversion(t, data))
+					requireVerdict(t, defaultLayout.checkTarConversion(t, data))
 				})
 			}
 		}
 	})
 
 	matrix := encodeTarVectors(t, tarEdgeMatrix())
+	emptyCases := []tarCase{
+		{"zero-bytes", nil},
+		{"eof-blocks", make([]byte, 2*512)},
+	}
 	for _, group := range []struct {
 		name  string
 		cases []tarCase
 		load  func(*testing.T) []tarCase
 	}{
+		{"EmptyTar", emptyCases, nil},
 		{"HeaderRoundTrip", encodeTarVectors(t, goHeaderRoundTrip()), nil},
 		{"Writer", encodeTarVectors(t, goWriterVectors()), nil},
 		{"SplitUSTARPath", encodeTarVectors(t, goSplitUSTARPath()), nil},
@@ -70,6 +85,7 @@ func TestVectors(t *testing.T) {
 		{"ParsePAXTime", goParsePAXTime(), nil},
 		{"ParsePAXRecord", goParsePAXRecord(), nil},
 		{"ParsePAX", goParsePAX(), nil},
+		{"MergePAX", goMergePAX(), nil},
 		{"GNUSparsePAXHeaders", goGNUSparsePAXHeaders(), nil},
 		{"ReadOldGNUSparseMap", goReadOldGNUSparseMap(), nil},
 		{"FileReader", goFileReader(), nil},
@@ -92,26 +108,28 @@ func TestVectors(t *testing.T) {
 			for _, c := range cases {
 				t.Run(c.name, func(t *testing.T) {
 					t.Parallel()
-					requireVerdict(t, (tarLayout{}).checkTarConversion(t, c.data))
+					requireVerdict(t, defaultLayout.checkTarConversion(t, c.data))
 				})
 			}
 		})
 	}
 
-	t.Run("Layouts", func(t *testing.T) {
-		t.Parallel()
-		for name, layout := range tarLayouts {
-			t.Run(name, func(t *testing.T) {
-				t.Parallel()
-				for _, c := range matrix {
-					t.Run(c.name, func(t *testing.T) {
-						t.Parallel()
-						requireVerdict(t, layout.checkTarConversion(t, c.data))
-					})
-				}
-			})
-		}
-	})
+	if runLayoutsMatrix {
+		t.Run("Layouts", func(t *testing.T) {
+			t.Parallel()
+			for name, layout := range tarLayouts {
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					for _, c := range matrix {
+						t.Run(c.name, func(t *testing.T) {
+							t.Parallel()
+							requireVerdict(t, layout.checkTarConversion(t, c.data))
+						})
+					}
+				})
+			}
+		})
+	}
 }
 
 type tarEntry struct {

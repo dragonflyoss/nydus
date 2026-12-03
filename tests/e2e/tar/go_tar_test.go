@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/dragonflyoss/nydus/tests/e2e/util/corpus"
+	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/unix"
@@ -31,6 +32,16 @@ import (
 func TestGoTarCorpus(t *testing.T) {
 	t.Parallel()
 	mount.FUSE{}.Require(t)
+	runGoTarCorpus(t, tarLayout{})
+}
+
+func TestGoTarCorpusEROFS(t *testing.T) {
+	t.Parallel()
+	mount.MustHaveEROFS(t, fixture.MustLayout(t, "erofs-lz4"))
+	runGoTarCorpus(t, erofsLZ4Layout)
+}
+
+func runGoTarCorpus(t *testing.T, layout tarLayout) {
 	testdata := corpus.GoTarTestdata(t)
 	archives, err := filepath.Glob(filepath.Join(testdata, "*.tar*"))
 	if !assert.NoError(t, err) {
@@ -48,7 +59,7 @@ func TestGoTarCorpus(t *testing.T) {
 
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			requireVerdict(t, (tarLayout{}).checkTarConversion(t, corpus.ReadGoTarArchive(t, path)))
+			requireVerdict(t, layout.checkTarConversion(t, corpus.ReadGoTarArchive(t, path)))
 		})
 	}
 }
@@ -492,11 +503,42 @@ func goParseNumeric() []tarCase {
 		"\xf5\xec\xd1\xc7\x7e\x5f\x26\x48\x81\x9f\x8f\x9b",
 		"0000000\x00", " \x0000000\x00", " \x0000003\x00", "00000000227\x00", "032033\x00 ", "320330\x00 ",
 		"0000660\x00 ", "\x00 0000660\x00 ", "0123\x7e\x5f\x264123",
+		// Remaining octal cases from Go's TestParseNumeric (strconv_test.go:84-86),
+		// truncated to the 12-byte mtime field width.
+		"0123456789ab", "0123456789\x00a", "01234567\x0089a",
 	} {
 		field := widenNumeric(in, 12)
 		gnu := len(in) > 0 && in[0]&0x80 != 0
 		hdr := rawTarHeader("f", tar.TypeReg, 0, gnu, func(blk []byte) { copy(blk[136:148], field) })
 		archives = append(archives, append(hdr, make([]byte, 2*512)...))
+	}
+
+	// Exercise numeric parsing in 8-byte uid/gid/mode fields and 12-byte size field
+	// (mtime alone clamps negative/overflow values to 0).
+	for _, tc := range []struct {
+		off, width int
+		in         string
+		body       []byte
+	}{
+		{100, 8, "000644\x009", nil},                      // mode: NUL-terminated octal with trailing non-octal
+		{108, 8, "0001750\x00", nil},                      // uid: 1000
+		{108, 8, "0012\x00xyz", nil},                      // uid: NUL-terminated octal with trailing garbage
+		{108, 8, "\x80\x00\x00\x00\x00\x01\x86\xa0", nil}, // uid: base-256 100000
+		{116, 8, "0012\x00xyz", nil},                      // gid: NUL-terminated octal with trailing garbage
+		{116, 8, "\xff\xff\xff\xff\xff\xff\xff\xff", nil}, // gid: negative base-256 (-1)
+		{124, 12, "00000000003\x00", []byte("abc")},       // size: 3
+		{124, 12, "000003\x0089ab", []byte("abc")},        // size: NUL-terminated octal with trailing garbage
+	} {
+		field := widenNumeric(tc.in, tc.width)
+		gnu := len(tc.in) > 0 && tc.in[0]&0x80 != 0
+		hdr := rawTarHeader("f", tar.TypeReg, int64(len(tc.body)), gnu, func(blk []byte) {
+			copy(blk[tc.off:tc.off+tc.width], field)
+		})
+		out := append(hdr, tc.body...)
+		if len(tc.body) > 0 {
+			out = append(out, make([]byte, -len(tc.body)&511)...)
+		}
+		archives = append(archives, append(out, make([]byte, 2*512)...))
 	}
 
 	return numberedTarCases(archives)
@@ -559,14 +601,34 @@ func goParsePAXRecord() []tarCase {
 	var archives [][]byte
 
 	for _, in := range []string{
-		"6 k=v\n\n", "19 path=/etc/hosts\n", "210 path=" + longName + "\nabc", "110 path=" + medName + "\n",
-		"9 foo=ba\n", "11 foo=bar\n\x00", "18 foo=b=\nar=\n==\x00\n", "27 foo=hello9 foo=ba\nworld\n",
-		"27 ☺☻☹=日a本b語ç\nmeow mix", "17 \x00hello=\x00world\n", "1 k=1\n", "6 k~1\n", "6_k=1\n", "6 k=1 ",
+		"6 k=v\n", "6 k=v\n\n", "19 path=/etc/hosts\n", "210 path=" + longName + "\n", "210 path=" + longName + "\nabc",
+		"110 path=" + medName + "\n",
+		"9 foo=ba\n", "11 foo=bar\n", "11 foo=bar\n\x00", "18 foo=b=\nar=\n==\x00\n", "27 foo=hello9 foo=ba\nworld\n",
+		"27 ☺☻☹=日a本b語ç\n", "27 ☺☻☹=日a本b語ç\nmeow mix", "17 \x00hello=\x00world\n", "1 k=1\n", "6 k~1\n", "6_k=1\n", "6 k=1 ",
 		"632 k=1\n", "16 longkeyname=hahaha\n", "3 somelongkey=\n", "50 tooshort=\n",
 		"0000000000000000000000000000000030 mtime=1432668921.098285006\n30 ctime=2147483649.15163319",
 		"06 k=v\n", "00006 k=v\n", "000006 k=v\n", "000000 k=v\n", "0 k=v\n", "+0000005 x=\n",
 	} {
 		archives = append(archives, rawPAXArchive([]byte(in), "f", nil))
+	}
+
+	return numberedTarCases(archives)
+}
+
+func goMergePAX() []tarCase {
+	// Mirrors Go's TestMergePAX (reader_test.go:953-1005) plus invalid PAX uid/size.
+	var archives [][]byte
+	for _, records := range []map[string]string{
+		{"path": "a/b/c", "uid": "1000", "mtime": "1350244992.023960108"},
+		{"gid": "gtgergergersagersgers"},
+		{"missing": "missing", "SCHILY.xattr.user.key": "value"},
+		{"missing": "missing", "SCHILY.xattr.key": "value"},
+		{"uid": "not-a-number"},
+		{"size": "not-a-size"},
+		{"size": "-5"},
+		{"linkpath": "target/link"},
+	} {
+		archives = append(archives, rawPAXArchive(paxRecords(records), "f", nil))
 	}
 
 	return numberedTarCases(archives)
@@ -668,6 +730,18 @@ func goReadOldGNUSparseMap() []tarCase {
 	add(makeInput(true, "", 6, six...)[:3*512/2])
 	addSized(complete(makeInput(true, "", 6, six...), 6), complete(makeInput(true, "16", 6, six...), 6))
 	add(complete(makeInput(true, "", 1024, entries([2]int64{10 << 30, 512}, [2]int64{20 << 30, 512})...), 1024))
+
+	// Index 12 from Go's TestReadOldGNUSparseMap (reader_test.go:1149-1159):
+	// >1MiB of chained extended sparse blocks must fail with errSparseTooLong.
+	tooManyBlocks := rawTarHeader("sparse", tar.TypeGNUSparse, 0, true, func(blk []byte) {
+		blk[482] = 0x80
+	})
+	extBlk := make([]byte, 512)
+	extBlk[504] = 0x80
+	// 2049 * 512 = 1 MiB + 512 bytes exceeds MAX_SPECIAL_FILE (1 MiB) and triggers
+	// Go's maxSpecialFileSize / errSparseTooLong limit cleanly without allocating 500 MiB.
+	tooManyBlocks = append(tooManyBlocks, bytes.Repeat(extBlk, 2050)...)
+	add(tooManyBlocks)
 
 	return append(numberedTarCases(archives), sized...)
 }
@@ -898,13 +972,27 @@ func goRejectedHeaders() []tarCase {
 	}
 
 	atLimit := paxRecord("GOLANG.x", string(long[:maxSpecialFileSize-len("1048576 GOLANG.x=\n")]))
+	globalLong := func() []byte {
+		payload := paxRecords(map[string]string{"GOLANG.x": string(long)})
+		out := rawTarHeader("pax_global_header", tar.TypeXGlobalHeader, int64(len(payload)), false, nil)
+		out = append(out, payload...)
+		out = append(out, make([]byte, -len(payload)&511)...)
+		out = append(out, rawTarHeader("f", tar.TypeReg, 0, false, nil)...)
+		return append(out, make([]byte, 2*512)...)
+	}
+	regWithSlash := append(rawTarHeader("foo/", tar.TypeReg, 0, false, nil), make([]byte, 2*512)...)
 
 	return []tarCase{
 		{"pax-at-limit", rawPAXArchive([]byte(atLimit), "f", nil)},
 		{"gnu-long-name", gnuLong('L', tar.TypeReg)},
 		{"gnu-long-linkname", gnuLong('K', tar.TypeSymlink)},
 		{"pax-too-long", rawPAXArchive(paxRecords(map[string]string{"GOLANG.x": string(long)}), "f", nil)},
+		{"pax-global-too-long", globalLong()},
 		{"pax-nul-xattr-key", rawPAXArchive(paxRecords(map[string]string{"SCHILY.xattr.null\x00null\x00": "fizzbuzz"}), "f", nil)},
 		{"pax-nul-path", rawPAXArchive(paxRecords(map[string]string{"path": "null\x00.txt"}), "f", nil)},
+		{"pax-nul-linkpath", rawPAXArchive(paxRecords(map[string]string{"linkpath": "null\x00.link"}), "f", nil)},
+		{"pax-nul-uname", rawPAXArchive(paxRecords(map[string]string{"uname": "u\x00n"}), "f", nil)},
+		{"pax-nul-gname", rawPAXArchive(paxRecords(map[string]string{"gname": "g\x00n"}), "f", nil)},
+		{"raw-reg-trailing-slash", regWithSlash},
 	}
 }
