@@ -129,7 +129,10 @@ jobs:
         with:
           name: Nydus ${{ github.ref_name }}
           body: |
-            Binaries download mirror (sync within a few hours): https://registry.npmmirror.com/binary.html?path=nydus/${{ github.ref_name }}/
+            ## Downloads
+
+            - **GitHub**: see **Assets** below (`nydus`, `nydusify` static binaries)
+            - **Mirror**: [npmmirror](https://registry.npmmirror.com/binary.html?path=nydus/${{ github.ref_name }}/) (synced within a few hours)
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') }}
           files: nydus-tarball/*
