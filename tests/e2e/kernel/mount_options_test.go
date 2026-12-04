@@ -294,7 +294,7 @@ func TestMountOptions(t *testing.T) {
 			defer tick.Stop()
 
 			for {
-				assert.NoError(t, os.WriteFile(dropCachesPath, []byte("3"), 0))
+				assert.NoError(t, fstest.WriteDropCaches("3"))
 
 				select {
 				case <-ctx.Done():

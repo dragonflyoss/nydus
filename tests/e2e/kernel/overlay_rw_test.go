@@ -16,19 +16,23 @@ import (
 
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/erofs"
-	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
-	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/proc"
 )
 
 func TestOverlayReadWrite(t *testing.T) {
 	t.Parallel()
-	layout := fixture.MustLayout(t, "erofs-lz4")
-	mount.MustHaveEROFS(t, layout)
-	env.MustHaveFilesystem(t, "overlay")
+	for _, lower := range overlayLowers {
+		t.Run(lower.name, func(t *testing.T) {
+			t.Parallel()
+			lower.require(t)
+			runOverlayReadWrite(t, lower)
+		})
+	}
+}
 
-	_, lower := buildCustomEROFS(t, "genrw", func(src string) {
+func runOverlayReadWrite(t *testing.T, lower overlayLower) {
+	_, lowerDir := lower.build(t, "genrw", func(src string) {
 		if !assert.NoError(t, os.MkdirAll(filepath.Join(src, "d_old/sub"), 0o755)) ||
 			!assert.NoError(t, os.WriteFile(filepath.Join(src, "d_old/sub/f"), []byte("lower-sub"), 0o644)) ||
 			!assert.NoError(t, os.WriteFile(filepath.Join(src, "f_a"), []byte("alpha-lower"), 0o644)) ||
@@ -45,7 +49,8 @@ func TestOverlayReadWrite(t *testing.T) {
 
 	t.Run("RenameAt2WhiteoutAndDirOps", func(t *testing.T) {
 		t.Parallel()
-		ov := mountOverlayWith(t, []string{lower}, "ext4", "redirect_dir=on,index=off")
+		lower.guardDropCaches(t)
+		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "redirect_dir=on,index=off")
 
 		assert.ErrorIs(t, unix.Renameat2(unix.AT_FDCWD, filepath.Join(ov.merged, "f_a"),
 			unix.AT_FDCWD, filepath.Join(ov.merged, "f_b"), unix.RENAME_NOREPLACE), unix.EEXIST)
@@ -115,7 +120,7 @@ func TestOverlayReadWrite(t *testing.T) {
 
 	t.Run("OTmpfileAndUnlinkedOpen", func(t *testing.T) {
 		t.Parallel()
-		ov := mountOverlayWith(t, []string{lower}, "ext4", "index=off")
+		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=off")
 
 		linked := filepath.Join(ov.merged, "from_tmpfile")
 		fd, err := unix.Open(ov.merged, unix.O_RDWR|unix.O_TMPFILE|unix.O_CLOEXEC, 0o644)
@@ -165,7 +170,7 @@ func TestOverlayReadWrite(t *testing.T) {
 
 	t.Run("XattrReplaceAndSetattrCopyUp", func(t *testing.T) {
 		t.Parallel()
-		ov := mountOverlayWith(t, []string{lower}, "ext4", "index=off")
+		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=off")
 		xp := filepath.Join(ov.merged, "xattr_f")
 
 		bigVal := bytes.Repeat([]byte("X"), 2048)
@@ -229,7 +234,7 @@ func TestOverlayReadWrite(t *testing.T) {
 
 	t.Run("FallocatePunchZeroCollapseInsertCopyUp", func(t *testing.T) {
 		t.Parallel()
-		ov := mountOverlayWith(t, []string{lower}, "ext4", "index=off")
+		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=off")
 		fp := filepath.Join(ov.merged, "falloc_f")
 		fd, err := unix.Open(fp, unix.O_RDWR|unix.O_CLOEXEC, 0)
 		if !assert.NoError(t, err) {
@@ -283,7 +288,7 @@ func TestOverlayReadWrite(t *testing.T) {
 
 	t.Run("DirectIOAIOIoUringCopyUp", func(t *testing.T) {
 		t.Parallel()
-		ov := mountOverlayWith(t, []string{lower}, "ext4", "index=off")
+		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=off")
 		dp := filepath.Join(ov.merged, "dio_f")
 
 		fd, err := unix.Open(dp, unix.O_RDWR|unix.O_DIRECT|unix.O_CLOEXEC, 0)
@@ -357,7 +362,7 @@ func TestOverlayReadWrite(t *testing.T) {
 
 	t.Run("MmapWriteTruncateCopyUp", func(t *testing.T) {
 		t.Parallel()
-		ov := mountOverlayWith(t, []string{lower}, "ext4", "index=off")
+		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=off")
 		mp := filepath.Join(ov.merged, "mmap_f")
 
 		fd, err := unix.Open(mp, unix.O_RDWR|unix.O_CLOEXEC, 0)
@@ -413,7 +418,7 @@ func TestOverlayReadWrite(t *testing.T) {
 
 	t.Run("DirstressWideDirSGIDAndProtectedFiles", func(t *testing.T) {
 		t.Parallel()
-		ov := mountOverlayWith(t, []string{lower}, "ext4", "index=off")
+		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=off")
 
 		stressDir := filepath.Join(ov.merged, "dirstress")
 		if !assert.NoError(t, os.MkdirAll(stressDir, 0o755)) {

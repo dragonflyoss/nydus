@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"runtime/debug"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -160,12 +161,38 @@ func DropPageCache(t testing.TB, path string) {
 	assert.NoError(t, unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED))
 }
 
+// dropCachesPath is the procfs knob that evicts kernel page, dentry, and inode caches.
+const dropCachesPath = "/proc/sys/vm/drop_caches"
+
+// dropCachesMu serializes writes to dropCachesPath against parallel tests that
+// hold a shared read lock via BlockDropCaches to prevent global cache eviction.
+var dropCachesMu sync.RWMutex
+
+// WriteDropCaches writes level ("1", "2", or "3") to /proc/sys/vm/drop_caches
+// under dropCachesMu without syncing dirty data first.
+func WriteDropCaches(level string) error {
+	dropCachesMu.Lock()
+	defer dropCachesMu.Unlock()
+
+	return os.WriteFile(dropCachesPath, []byte(level), 0o644)
+}
+
+// BlockDropCaches prevents concurrent DropCaches and WriteDropCaches calls for
+// the duration of t while still allowing other callers of BlockDropCaches to
+// run in parallel. The caller must not call DropCaches or WriteDropCaches
+// within t or its subtests, which would deadlock dropCachesMu.
+func BlockDropCaches(t testing.TB) {
+	t.Helper()
+	dropCachesMu.RLock()
+	t.Cleanup(dropCachesMu.RUnlock)
+}
+
 // DropCaches syncs dirty data and writes level ("1", "2", or "3") to
 // /proc/sys/vm/drop_caches to evict kernel page, dentry, and inode caches.
 func DropCaches(t testing.TB, level string) {
 	t.Helper()
 	unix.Sync()
-	if !assert.NoError(t, os.WriteFile("/proc/sys/vm/drop_caches", []byte(level), 0o644)) {
+	if !assert.NoError(t, WriteDropCaches(level)) {
 		t.FailNow()
 	}
 }

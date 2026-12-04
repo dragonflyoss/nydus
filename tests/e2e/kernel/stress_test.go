@@ -3,7 +3,6 @@ package kernel
 import (
 	"context"
 	"math/rand/v2"
-	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -22,7 +21,6 @@ const (
 	stressMaxRead         = 2 << 20
 	stressDropInterval    = time.Second
 	defaultStressDuration = 30 * time.Second
-	dropCachesPath        = "/proc/sys/vm/drop_caches"
 )
 
 var stressLayouts = []string{"erofs-none", "erofs-lz4", "erofs-zstd"}
@@ -83,7 +81,7 @@ func TestStress(t *testing.T) {
 				defer tick.Stop()
 
 				for {
-					if err := os.WriteFile(dropCachesPath, []byte("3"), 0); err != nil {
+					if err := fstest.WriteDropCaches("3"); err != nil {
 						errs[stressReaders] = err
 						cancel()
 						return
