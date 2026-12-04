@@ -42,9 +42,22 @@ func TestContinuityFSSuiteNoParentsEROFS(t *testing.T) {
 	fstest.FSSuite(t, &nydusMergeApplier{t: t, stripUnchangedParents: true})
 }
 
+func TestContinuityFSSuiteMergeFUSE(t *testing.T) {
+	t.Parallel()
+	mount.FUSE{}.Require(t)
+	fstest.FSSuite(t, &nydusMergeApplier{t: t, useFUSE: true})
+}
+
+func TestContinuityFSSuiteNoParentsFUSE(t *testing.T) {
+	t.Parallel()
+	mount.FUSE{}.Require(t)
+	fstest.FSSuite(t, &nydusMergeApplier{t: t, stripUnchangedParents: true, useFUSE: true})
+}
+
 type nydusMergeApplier struct {
 	t                     *testing.T
 	stripUnchangedParents bool
+	useFUSE               bool
 	work                  string
 	blobDir               string
 	prevTree              string
@@ -107,6 +120,16 @@ func (a *nydusMergeApplier) Apply(ctx context.Context, change fstest.Applier) (s
 			return "", nil, err
 		}
 	}
+	if a.useFUSE {
+		// containerd/continuity's CheckDirectoryEqual fails if listxattr returns
+		// EOPNOTSUPP (which nydus-fuse does for no_xattr images). Matching
+		// nydusLayerApplier below, tag the first non-whiteout entry so merged
+		// FUSE mounts keep xattrs enabled.
+		tarBytes, err = tagFirstEntryXattr(tarBytes)
+		if err != nil {
+			return "", nil, err
+		}
+	}
 
 	var blob string
 	root, release, err := runStep(a.t, func(step testing.TB) string {
@@ -120,6 +143,12 @@ func (a *nydusMergeApplier) Apply(ctx context.Context, change fstest.Applier) (s
 			boot = filepath.Join(a.work, fmt.Sprintf("merged-%02d.boot", a.stepIdx))
 			args := append([]string{"merge", "--bootstrap", boot}, blobs...)
 			env.Run(step, env.Nydus(step), args...)
+		}
+
+		if a.useFUSE {
+			img := fixture.Image{Bootstrap: boot, BlobDir: a.blobDir, Blobs: blobs}
+
+			return mount.Mount(step, mount.FUSE{}, img, mount.Options{}).Root
 		}
 
 		mnt := filepath.Join(step.TempDir(), "mnt")
@@ -162,6 +191,48 @@ func (a *nydusMergeApplier) stripUnchangedParentDirs(data []byte, nextTree strin
 					continue
 				}
 			}
+		}
+
+		if err := tw.WriteHeader(hdr); err != nil {
+			return nil, err
+		}
+		if _, err := io.Copy(tw, tr); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+
+	return out.Bytes(), nil
+}
+
+func tagFirstEntryXattr(data []byte) ([]byte, error) {
+	tr := tar.NewReader(bytes.NewReader(data))
+	var out bytes.Buffer
+	tw := tar.NewWriter(&out)
+	tagged := false
+
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+
+		clean := filepath.Clean(hdr.Name)
+		base := filepath.Base(clean)
+		if !tagged && clean != "." && clean != "/" && !strings.HasPrefix(base, ".wh.") && hdr.Typeflag != tar.TypeLink {
+			hdr.Format = tar.FormatPAX
+			if hdr.PAXRecords == nil {
+				hdr.PAXRecords = map[string]string{}
+			}
+
+			hdr.PAXRecords["SCHILY.xattr.user.e2e"] = "1"
+			tagged = true
 		}
 
 		if err := tw.WriteHeader(hdr); err != nil {

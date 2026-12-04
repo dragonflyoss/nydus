@@ -360,9 +360,6 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 			mergedBoot := filepath.Join(work, "merged.boot")
 			env.Run(t, env.Nydus(t), append([]string{"merge", "--bootstrap", mergedBoot}, blobs...)...)
 
-			mnt := filepath.Join(work, "kernel")
-			mount.EROFS(t, mnt, mergedBoot, blobs)
-
 			ref := filepath.Join(work, "ref")
 			if !assert.NoError(t, os.Mkdir(ref, 0o755)) {
 				t.FailNow()
@@ -374,22 +371,26 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 				}
 			}
 
-			assert.NoError(t, contfstest.CheckDirectoryEqual(ref, mnt))
-
-			if tc.checkXattrs || tc.checkNlink {
-				zeroDirMtime := func(entries []fstest.Entry) []fstest.Entry {
-					for i := range entries {
-						if entries[i].Type == fstest.TypeDir {
-							entries[i].MtimeSec = 0
-							entries[i].MtimeNsec = 0
-						}
+			zeroDirMtime := func(entries []fstest.Entry) []fstest.Entry {
+				for i := range entries {
+					if entries[i].Type == fstest.TypeDir {
+						entries[i].MtimeSec = 0
+						entries[i].MtimeNsec = 0
 					}
-
-					return entries
 				}
 
-				fstest.CompareTree(t, zeroDirMtime(fstest.ScanTree(t, ref)), zeroDirMtime(fstest.ScanTree(t, mnt)), fstest.CompareOptions{Nlink: tc.checkNlink})
+				return entries
 			}
+
+			verifyMergedBoth(t, work, blobDir, mergedBoot, blobs, func(t *testing.T, mnt string, isFUSE bool) {
+				if !isFUSE {
+					assert.NoError(t, contfstest.CheckDirectoryEqual(ref, mnt))
+				}
+
+				if isFUSE || tc.checkXattrs || tc.checkNlink {
+					fstest.CompareTree(t, zeroDirMtime(fstest.ScanTree(t, ref)), zeroDirMtime(fstest.ScanTree(t, mnt)), fstest.CompareOptions{Nlink: isFUSE || tc.checkNlink})
+				}
+			})
 		})
 	}
 }
@@ -444,10 +445,24 @@ func TestDeepLayerStackMergeEROFS(t *testing.T) {
 	mergedBoot := filepath.Join(work, "merged.boot")
 	env.Run(t, env.Nydus(t), append([]string{"merge", "--bootstrap", mergedBoot}, blobs...)...)
 
-	mnt := filepath.Join(work, "kernel")
-	mount.EROFS(t, mnt, mergedBoot, blobs)
+	zeroDirMtime := func(entries []fstest.Entry) []fstest.Entry {
+		for i := range entries {
+			if entries[i].Type == fstest.TypeDir {
+				entries[i].MtimeSec = 0
+				entries[i].MtimeNsec = 0
+			}
+		}
 
-	assert.NoError(t, contfstest.CheckDirectoryEqual(ref, mnt))
+		return entries
+	}
+
+	verifyMergedBoth(t, work, blobDir, mergedBoot, blobs, func(t *testing.T, mnt string, isFUSE bool) {
+		if !isFUSE {
+			assert.NoError(t, contfstest.CheckDirectoryEqual(ref, mnt))
+		} else {
+			fstest.CompareTree(t, zeroDirMtime(fstest.ScanTree(t, ref)), zeroDirMtime(fstest.ScanTree(t, mnt)), fstest.CompareOptions{Nlink: true})
+		}
+	})
 }
 
 func TestLargeFileMergedEROFS(t *testing.T) {
@@ -497,41 +512,40 @@ func TestLargeFileMergedEROFS(t *testing.T) {
 	mergedBoot := filepath.Join(work, "merged.boot")
 	env.Run(t, env.Nydus(t), "merge", "--bootstrap", mergedBoot, blob1, blob2)
 
-	mnt := filepath.Join(work, "kernel")
-	mount.EROFS(t, mnt, mergedBoot, []string{blob1, blob2})
+	verifyMergedBoth(t, work, blobDir, mergedBoot, []string{blob1, blob2}, func(t *testing.T, mnt string, _ bool) {
+		gotUpper, err := os.ReadFile(filepath.Join(mnt, "upper.txt"))
+		assert.NoError(t, err)
+		assert.Equal(t, "hello", string(gotUpper))
 
-	gotUpper, err := os.ReadFile(filepath.Join(mnt, "upper.txt"))
-	assert.NoError(t, err)
-	assert.Equal(t, "hello", string(gotUpper))
-
-	f, err := os.Open(filepath.Join(mnt, "big.bin"))
-	if !assert.NoError(t, err) {
-		t.FailNow()
-	}
-
-	defer func() { _ = f.Close() }()
-
-	var st unix.Stat_t
-	if !assert.NoError(t, unix.Fstat(int(f.Fd()), &st)) {
-		t.FailNow()
-	}
-
-	assert.Equal(t, bigSize, st.Size)
-
-	for _, mark := range content.marks {
-		off := max(mark-16, 0)
-		want, got := make([]byte, 4096), make([]byte, 4096)
-		n, rerr := f.ReadAt(got, off)
-		if !errors.Is(rerr, io.EOF) {
-			assert.NoError(t, rerr)
-		}
-		if !assert.Equal(t, int(min(int64(len(got)), bigSize-off)), n) {
+		f, err := os.Open(filepath.Join(mnt, "big.bin"))
+		if !assert.NoError(t, err) {
 			t.FailNow()
 		}
 
-		content.fill(want[:n], off)
-		assert.True(t, bytes.Equal(want[:n], got[:n]))
-	}
+		defer func() { _ = f.Close() }()
+
+		var st unix.Stat_t
+		if !assert.NoError(t, unix.Fstat(int(f.Fd()), &st)) {
+			t.FailNow()
+		}
+
+		assert.Equal(t, bigSize, st.Size)
+
+		for _, mark := range content.marks {
+			off := max(mark-16, 0)
+			want, got := make([]byte, 4096), make([]byte, 4096)
+			n, rerr := f.ReadAt(got, off)
+			if !errors.Is(rerr, io.EOF) {
+				assert.NoError(t, rerr)
+			}
+			if !assert.Equal(t, int(min(int64(len(got)), bigSize-off)), n) {
+				t.FailNow()
+			}
+
+			content.fill(want[:n], off)
+			assert.True(t, bytes.Equal(want[:n], got[:n]))
+		}
+	})
 }
 
 func TestMultiLayerTarMergeBoundariesEROFS(t *testing.T) {
@@ -581,12 +595,11 @@ func TestMultiLayerTarMergeBoundariesEROFS(t *testing.T) {
 		merged := filepath.Join(work, "merged.boot")
 		env.Run(t, env.Nydus(t), "merge", "--bootstrap", merged, b0, b1)
 
-		mnt := filepath.Join(work, "mnt")
-		mount.EROFS(t, mnt, merged, []string{b0, b1})
-
-		got, rerr := os.ReadFile(filepath.Join(mnt, "real/keep"))
-		assert.NoError(t, rerr)
-		assert.Equal(t, "safe", string(got))
+		verifyMergedBoth(t, work, blobDir, merged, []string{b0, b1}, func(t *testing.T, mnt string, _ bool) {
+			got, rerr := os.ReadFile(filepath.Join(mnt, "real/keep"))
+			assert.NoError(t, rerr)
+			assert.Equal(t, "safe", string(got))
+		})
 	})
 
 	t.Run("SameLayerFileThenWhiteout", func(t *testing.T) {
@@ -611,15 +624,29 @@ func TestMultiLayerTarMergeBoundariesEROFS(t *testing.T) {
 		merged := filepath.Join(work, "merged.boot")
 		env.Run(t, env.Nydus(t), "merge", "--bootstrap", merged, b0, b1)
 
-		mnt := filepath.Join(work, "mnt")
-		mount.EROFS(t, mnt, merged, []string{b0, b1})
+		verifyMergedBoth(t, work, blobDir, merged, []string{b0, b1}, func(t *testing.T, mnt string, _ bool) {
+			_, werr := os.Lstat(filepath.Join(mnt, ".wh.bar"))
+			assert.ErrorIs(t, werr, os.ErrNotExist)
 
-		_, werr := os.Lstat(filepath.Join(mnt, ".wh.bar"))
-		assert.ErrorIs(t, werr, os.ErrNotExist)
+			got, rerr := os.ReadFile(filepath.Join(mnt, "bar"))
+			assert.NoError(t, rerr)
+			assert.Equal(t, "upper", string(got))
+		})
+	})
+}
 
-		got, rerr := os.ReadFile(filepath.Join(mnt, "bar"))
-		assert.NoError(t, rerr)
-		assert.Equal(t, "upper", string(got))
+func verifyMergedBoth(t *testing.T, work, blobDir, mergedBoot string, blobs []string, verify func(t *testing.T, mnt string, isFUSE bool)) {
+	t.Helper()
+	t.Run("EROFS", func(t *testing.T) {
+		mnt := filepath.Join(work, "kernel")
+		mount.EROFS(t, mnt, mergedBoot, blobs)
+		verify(t, mnt, false)
+	})
+	t.Run("FUSE", func(t *testing.T) {
+		mount.FUSE{}.Require(t)
+		img := fixture.Image{Bootstrap: mergedBoot, BlobDir: blobDir, Blobs: blobs}
+		mnt := mount.Mount(t, mount.FUSE{}, img, mount.Options{}).Root
+		verify(t, mnt, true)
 	})
 }
 
