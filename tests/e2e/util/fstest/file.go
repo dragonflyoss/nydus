@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"runtime/debug"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -160,12 +161,35 @@ func DropPageCache(t testing.TB, path string) {
 	assert.NoError(t, unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED))
 }
 
+// dropCachesMu coordinates tests that write /proc/sys/vm/drop_caches
+// (exclusive Lock) with parallel tests that cannot tolerate a stray global
+// cache eviction mid-test (shared RLock, e.g. Linux >= 6.16 FUSE+overlayfs
+// origin-decoding tests affected by fuse_get_dentry() d_time=0 -> ESTALE).
+var dropCachesMu sync.RWMutex
+
+// WriteDropCaches writes level ("1", "2", or "3") to /proc/sys/vm/drop_caches
+// under dropCachesMu.
+func WriteDropCaches(level string) error {
+	dropCachesMu.Lock()
+	defer dropCachesMu.Unlock()
+
+	return os.WriteFile("/proc/sys/vm/drop_caches", []byte(level), 0o644)
+}
+
+// HoldDropCaches blocks concurrent WriteDropCaches/DropCaches calls for the
+// duration of t while still allowing other guarded tests to run in parallel.
+func HoldDropCaches(t testing.TB) {
+	t.Helper()
+	dropCachesMu.RLock()
+	t.Cleanup(dropCachesMu.RUnlock)
+}
+
 // DropCaches syncs dirty data and writes level ("1", "2", or "3") to
 // /proc/sys/vm/drop_caches to evict kernel page, dentry, and inode caches.
 func DropCaches(t testing.TB, level string) {
 	t.Helper()
 	unix.Sync()
-	if !assert.NoError(t, os.WriteFile("/proc/sys/vm/drop_caches", []byte(level), 0o644)) {
+	if !assert.NoError(t, WriteDropCaches(level)) {
 		t.FailNow()
 	}
 }

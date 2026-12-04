@@ -15,7 +15,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
-	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 )
@@ -26,12 +25,17 @@ const (
 )
 
 func TestOverlayCacheEviction(t *testing.T) {
-	layout := fixture.MustLayout(t, "erofs-lz4")
-	mount.MustHaveEROFS(t, layout)
-	env.MustHaveFilesystem(t, "overlay")
+	for _, b := range overlayLowerBackends {
+		t.Run(b.name, func(t *testing.T) {
+			b.require(t)
+			runOverlayCacheEviction(t, b)
+		})
+	}
+}
 
+func runOverlayCacheEviction(t *testing.T, b overlayLowerBackend) {
 	t.Run("XinoStInoAndDInoAfterDropCaches", func(t *testing.T) {
-		_, lower1 := buildCustomEROFS(t, "l1", func(src string) {
+		_, lower1 := b.buildCustomLower(t, "l1", func(src string) {
 			if !assert.NoError(t, os.MkdirAll(filepath.Join(src, "dir1/sub"), 0o755)) ||
 				!assert.NoError(t, os.WriteFile(filepath.Join(src, "dir1/file1"), []byte("lower1-data"), 0o644)) ||
 				!assert.NoError(t, os.WriteFile(filepath.Join(src, "dir1/sub/deep"), []byte("deep-data"), 0o644)) ||
@@ -39,13 +43,19 @@ func TestOverlayCacheEviction(t *testing.T) {
 				t.FailNow()
 			}
 		})
-		_, lower2 := buildCustomEROFS(t, "l2", func(src string) {
+		_, lower2 := b.buildCustomLower(t, "l2", func(src string) {
 			if !assert.NoError(t, os.WriteFile(filepath.Join(src, "layer2_file"), []byte("lower2-data"), 0o644)) {
 				t.FailNow()
 			}
 		})
 
-		ov := mountOverlayWith(t, []string{lower1}, "ext4", "xino=on,redirect_dir=on")
+		// On a null-UUID lower fs (FUSE), overlayfs requires index=on to enable
+		// lower origin decoding (fs/overlayfs/super.c:ovl_lower_uuid_ok).
+		xinoOpts := "xino=on,redirect_dir=on"
+		if !b.hasUUID {
+			xinoOpts = "index=on,xino=on,redirect_dir=on"
+		}
+		ov := mountOverlayWith(t, []string{lower1}, "ext4", xinoOpts)
 		var stFileBefore, stDirBefore unix.Stat_t
 		if !assert.NoError(t, unix.Stat(filepath.Join(ov.merged, "dir1/file1"), &stFileBefore)) ||
 			!assert.NoError(t, unix.Stat(filepath.Join(ov.merged, "dir1"), &stDirBefore)) {
@@ -110,7 +120,7 @@ func TestOverlayCacheEviction(t *testing.T) {
 	})
 
 	t.Run("HardlinkIdentityAndNlinkAfterDropCaches", func(t *testing.T) {
-		_, lower := buildCustomEROFS(t, "hl", func(src string) {
+		_, lower := b.buildCustomLower(t, "hl", func(src string) {
 			p := filepath.Join(src, "hl_a")
 			if !assert.NoError(t, os.WriteFile(p, []byte("shared-content"), 0o644)) ||
 				!assert.NoError(t, os.Link(p, filepath.Join(src, "hl_b"))) ||
@@ -139,20 +149,35 @@ func TestOverlayCacheEviction(t *testing.T) {
 
 		checkLinks := func() {
 			for _, name := range []string{"hl_a", "hl_c", "hl_d"} {
+				p := filepath.Join(ov.merged, name)
+				f, err := os.Open(p)
+				if !assert.NoError(t, err) {
+					t.FailNow()
+				}
+
 				var st unix.Stat_t
-				if !assert.NoError(t, unix.Stat(filepath.Join(ov.merged, name), &st)) {
+				statErr := unix.Fstat(int(f.Fd()), &st)
+				got, readErr := io.ReadAll(f)
+				closeErr := f.Close()
+				if !assert.NoError(t, statErr) || !assert.NoError(t, readErr) || !assert.NoError(t, closeErr) {
 					t.FailNow()
 				}
 
 				assert.Equal(t, stA0.Ino, st.Ino)
 				assert.EqualValues(t, 3, st.Nlink)
-
-				got, err := os.ReadFile(filepath.Join(ov.merged, name))
-				if !assert.NoError(t, err) {
-					t.FailNow()
-				}
-
 				assert.Equal(t, "shared-content-updated", string(got))
+
+				// On EROFS (all kernels) and FUSE (Linux < 6.16), also verify immediate
+				// cached dentry revalidation on the decoded lower origin before hl_c
+				// splices the disconnected dentry (regression guard for FUSE lookup("/")).
+				if !fuseDisconnectedEpochBug(b) {
+					var st2 unix.Stat_t
+					if !assert.NoError(t, unix.Stat(p, &st2)) {
+						t.FailNow()
+					}
+
+					assert.Equal(t, stA0.Ino, st2.Ino)
+				}
 			}
 		}
 
@@ -167,7 +192,7 @@ func TestOverlayCacheEviction(t *testing.T) {
 	})
 
 	t.Run("ExportFSFileHandlesAfterDropCaches", func(t *testing.T) {
-		_, lower1 := buildCustomEROFS(t, "exp1", func(src string) {
+		_, lower1 := b.buildCustomLower(t, "exp1", func(src string) {
 			if !assert.NoError(t, os.MkdirAll(filepath.Join(src, "parent/child"), 0o755)) ||
 				!assert.NoError(t, os.WriteFile(filepath.Join(src, "pure_lower"), []byte("pure-lower"), 0o644)) ||
 				!assert.NoError(t, os.WriteFile(filepath.Join(src, "to_copyup"), []byte("copyup-base"), 0o644)) ||
@@ -177,7 +202,7 @@ func TestOverlayCacheEviction(t *testing.T) {
 				t.FailNow()
 			}
 		})
-		_, lower2 := buildCustomEROFS(t, "exp2", func(src string) {
+		_, lower2 := b.buildCustomLower(t, "exp2", func(src string) {
 			if !assert.NoError(t, os.WriteFile(filepath.Join(src, "upper_lower"), []byte("from-l2"), 0o644)) {
 				t.FailNow()
 			}
@@ -259,58 +284,62 @@ func TestOverlayCacheEviction(t *testing.T) {
 		fstest.DropCaches(t, "3")
 		decodeAll()
 
-		roMerged := filepath.Join(env.WorkDir(t), "ro_export")
-		if !assert.NoError(t, os.MkdirAll(roMerged, 0o755)) {
-			t.FailNow()
-		}
+		// RO multi-lower overlay with nfs_export=on requires distinct non-null
+		// superblock UUIDs on the lower layers (ovl_lower_uuid_ok).
+		if b.hasUUID {
+			roMerged := filepath.Join(env.WorkDir(t), "ro_export")
+			if !assert.NoError(t, os.MkdirAll(roMerged, 0o755)) {
+				t.FailNow()
+			}
 
-		roOpts := fmt.Sprintf("lowerdir=%s:%s,redirect_dir=nofollow,nfs_export=on", lower2, lower1)
-		if !assert.NoError(t, unix.Mount("overlay", roMerged, "overlay", unix.MS_RDONLY, roOpts)) {
-			t.FailNow()
-		}
+			roOpts := fmt.Sprintf("lowerdir=%s:%s,redirect_dir=nofollow,nfs_export=on", lower2, lower1)
+			if !assert.NoError(t, unix.Mount("overlay", roMerged, "overlay", unix.MS_RDONLY, roOpts)) {
+				t.FailNow()
+			}
 
-		t.Cleanup(func() { mount.Unmount(roMerged) })
+			t.Cleanup(func() { mount.Unmount(roMerged) })
 
-		h1, _, err := unix.NameToHandleAt(unix.AT_FDCWD, filepath.Join(roMerged, "pure_lower"), 0)
-		if !assert.NoError(t, err) {
-			t.FailNow()
-		}
-
-		h2, _, err := unix.NameToHandleAt(unix.AT_FDCWD, filepath.Join(roMerged, "upper_lower"), 0)
-		if !assert.NoError(t, err) {
-			t.FailNow()
-		}
-
-		fstest.DropCaches(t, "2")
-		roMFD, err := unix.Open(roMerged, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-		if !assert.NoError(t, err) {
-			t.FailNow()
-		}
-
-		defer func() { _ = unix.Close(roMFD) }()
-
-		for _, pair := range []struct {
-			handle unix.FileHandle
-			want   string
-		}{
-			{handle: h1, want: "pure-lower"},
-			{handle: h2, want: "from-l2"},
-		} {
-			fd, err := unix.OpenByHandleAt(roMFD, pair.handle, unix.O_RDONLY|unix.O_CLOEXEC)
+			h1, _, err := unix.NameToHandleAt(unix.AT_FDCWD, filepath.Join(roMerged, "pure_lower"), 0)
 			if !assert.NoError(t, err) {
 				t.FailNow()
 			}
 
-			f := os.NewFile(uintptr(fd), "ro")
-			got, err := io.ReadAll(f)
-			_ = f.Close()
-			assert.NoError(t, err)
-			assert.Equal(t, pair.want, string(got))
-		}
+			h2, _, err := unix.NameToHandleAt(unix.AT_FDCWD, filepath.Join(roMerged, "upper_lower"), 0)
+			if !assert.NoError(t, err) {
+				t.FailNow()
+			}
 
-		bad := unix.NewFileHandle(0x7f, []byte{0xde, 0xad, 0xbe, 0xef})
-		_, err = unix.OpenByHandleAt(roMFD, bad, unix.O_RDONLY|unix.O_CLOEXEC)
-		assert.Error(t, err)
+			fstest.DropCaches(t, "2")
+			roMFD, err := unix.Open(roMerged, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			if !assert.NoError(t, err) {
+				t.FailNow()
+			}
+
+			defer func() { _ = unix.Close(roMFD) }()
+
+			for _, pair := range []struct {
+				handle unix.FileHandle
+				want   string
+			}{
+				{handle: h1, want: "pure-lower"},
+				{handle: h2, want: "from-l2"},
+			} {
+				fd, err := unix.OpenByHandleAt(roMFD, pair.handle, unix.O_RDONLY|unix.O_CLOEXEC)
+				if !assert.NoError(t, err) {
+					t.FailNow()
+				}
+
+				f := os.NewFile(uintptr(fd), "ro")
+				got, err := io.ReadAll(f)
+				_ = f.Close()
+				assert.NoError(t, err)
+				assert.Equal(t, pair.want, string(got))
+			}
+
+			bad := unix.NewFileHandle(0x7f, []byte{0xde, 0xad, 0xbe, 0xef})
+			_, err = unix.OpenByHandleAt(roMFD, bad, unix.O_RDONLY|unix.O_CLOEXEC)
+			assert.Error(t, err)
+		}
 	})
 
 	t.Run("EROFSLayoutsMetacopyAndDropCaches", func(t *testing.T) {
@@ -324,7 +353,7 @@ func TestOverlayCacheEviction(t *testing.T) {
 		capNetBind := fstest.EncodeFileCaps(1<<unix.CAP_NET_BIND_SERVICE, 0)
 		compressedData := bytes.Repeat([]byte("nydus-erofs-lz4-metacopy-block-"), 8192)
 
-		_, lower := buildCustomEROFS(t, "layouts", func(src string) {
+		_, lower := b.buildCustomLower(t, "layouts", func(src string) {
 			if !assert.NoError(t, os.WriteFile(filepath.Join(src, "inline_100b"), bytes.Repeat([]byte("A"), 100), 0o644)) ||
 				!assert.NoError(t, os.WriteFile(filepath.Join(src, "lz4_256k"), compressedData, 0o644)) {
 				t.FailNow()
@@ -423,7 +452,7 @@ func TestOverlayCacheEviction(t *testing.T) {
 	})
 
 	t.Run("WhiteoutOpaqueNegDentryAfterDropCaches", func(t *testing.T) {
-		_, lower := buildCustomEROFS(t, "wh", func(src string) {
+		_, lower := b.buildCustomLower(t, "wh", func(src string) {
 			if !assert.NoError(t, os.MkdirAll(filepath.Join(src, "d"), 0o755)) ||
 				!assert.NoError(t, os.WriteFile(filepath.Join(src, "d/old1"), []byte("1"), 0o644)) ||
 				!assert.NoError(t, os.WriteFile(filepath.Join(src, "d/old2"), []byte("2"), 0o644)) ||
@@ -485,7 +514,7 @@ func TestOverlayCacheEviction(t *testing.T) {
 	})
 
 	t.Run("ConcurrentDropCachesStress", func(t *testing.T) {
-		_, lower := buildCustomEROFS(t, "stress_ov", func(src string) {
+		_, lower := b.buildCustomLower(t, "stress_ov", func(src string) {
 			for i := range 16 {
 				p := filepath.Join(src, fmt.Sprintf("f%02d", i))
 				if !assert.NoError(t, os.WriteFile(p, bytes.Repeat([]byte{byte('a' + i)}, 16384), 0o644)) {
@@ -497,7 +526,18 @@ func TestOverlayCacheEviction(t *testing.T) {
 			}
 		})
 
-		ov := mountOverlayWith(t, []string{lower}, "ext4", "index=on,xino=on,redirect_dir=on")
+		stressOpts := "index=on,xino=on,redirect_dir=on"
+		if fuseDisconnectedEpochBug(b) {
+			// On Linux >= 6.16 (through 7.0), fuse_get_dentry() leaves disconnected
+			// dentries at d_time=0 < fc->epoch=1, so any overlayfs origin decode
+			// after drop_caches permanently fails subsequent revalidations with ESTALE.
+			// Setting index=off,xino=off,redirect_dir=off satisfies ovl_allow_offline_changes
+			// and disables origin handle decoding for the null-UUID FUSE lowerdir while
+			// still stressing concurrent copy-up, reads, xattrs, renames, unlinks, and
+			// drop_caches=2/3 without ignoring any errors.
+			stressOpts = "index=off,xino=off,redirect_dir=off"
+		}
+		ov := mountOverlayWith(t, []string{lower}, "ext4", stressOpts)
 		ctx, cancel := context.WithTimeout(t.Context(), overlayDropStressDuration)
 		defer cancel()
 
@@ -512,7 +552,7 @@ func TestOverlayCacheEviction(t *testing.T) {
 					lvl = "3"
 				}
 
-				assert.NoError(t, os.WriteFile(dropCachesPath, []byte(lvl), 0o644))
+				assert.NoError(t, fstest.WriteDropCaches(lvl))
 
 				select {
 				case <-ctx.Done():

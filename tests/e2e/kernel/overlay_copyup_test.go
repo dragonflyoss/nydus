@@ -29,10 +29,16 @@ const (
 
 func TestOverlayCopyUp(t *testing.T) {
 	t.Parallel()
-	layout := fixture.MustLayout(t, "erofs-lz4")
-	mount.MustHaveEROFS(t, layout)
-	env.MustHaveFilesystem(t, "overlay")
+	for _, b := range overlayLowerBackends {
+		t.Run(b.name, func(t *testing.T) {
+			t.Parallel()
+			b.require(t)
+			runOverlayCopyUp(t, b)
+		})
+	}
+}
 
+func runOverlayCopyUp(t *testing.T, b overlayLowerBackend) {
 	capNetBind := fstest.EncodeFileCaps(1<<unix.CAP_NET_BIND_SERVICE, 0)
 	defaultDirACL := fstest.EncodePOSIXACL([]fstest.ACLEntry{
 		{Tag: fstest.ACLUserObj, Perm: 7, ID: fstest.ACLUndefined},
@@ -42,7 +48,7 @@ func TestOverlayCopyUp(t *testing.T) {
 		{Tag: fstest.ACLOther, Perm: 5, ID: fstest.ACLUndefined},
 	})
 
-	_, lower := buildCustomEROFS(t, "copyup", func(src string) {
+	_, lower := b.buildCustomLower(t, "copyup", func(src string) {
 		if !assert.NoError(t, os.WriteFile(filepath.Join(src, "base"), []byte("hello-lower"), 0o644)) ||
 			!assert.NoError(t, os.WriteFile(filepath.Join(src, "mode000"), []byte("secret"), 0o000)) ||
 			!assert.NoError(t, os.WriteFile(filepath.Join(src, "lockme"), []byte("lock-data"), 0o644)) ||
@@ -283,7 +289,7 @@ func TestOverlayCopyUp(t *testing.T) {
 		t.Parallel()
 		const totalSize = int64(64 << 20)
 
-		_, sparseLower := buildCustomEROFS(t, "ov_sparse64m", func(src string) {
+		_, sparseLower := b.buildCustomLower(t, "ov_sparse64m", func(src string) {
 			p := filepath.Join(src, "sparse64m")
 			f, err := os.Create(p)
 			if !assert.NoError(t, err) {
@@ -358,9 +364,15 @@ func TestOverlayCopyUp(t *testing.T) {
 			t.FailNow()
 		}
 
-		img := fixture.BuildImage(t, imgDir, srcDir, layout)
+		img := fixture.BuildImage(t, imgDir, srcDir, fixture.MustLayout(t, b.layoutName))
+		lowerSrc := b.mountImage(t, img)
 		usernsLower := filepath.Join(pubDir, "lower")
-		mount.EROFS(t, usernsLower, img.Bootstrap, mount.DeviceFiles(t, img.Bootstrap, img.BlobDir, ""))
+		if !assert.NoError(t, os.MkdirAll(usernsLower, 0o755)) ||
+			!assert.NoError(t, unix.Mount(lowerSrc, usernsLower, "", unix.MS_BIND, "")) {
+			t.FailNow()
+		}
+
+		t.Cleanup(func() { mount.Unmount(usernsLower) })
 		helperBin := copyTestBinaryForUserns(t, pubDir)
 
 		subBase := filepath.Join(pubDir, "ns_rw")
