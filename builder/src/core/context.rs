@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::convert::TryFrom;
 use std::fs::{remove_file, rename, File, OpenOptions};
-use std::io::{BufWriter, Cursor, Read, Seek, Write};
+use std::io::{BufWriter, Cursor, Seek, Write};
 use std::mem::size_of;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Display, Path, PathBuf};
@@ -201,31 +201,54 @@ impl Write for ArtifactMemoryWriter {
     }
 }
 
+/// BootstrapFileWriter provides a writer to allow writing bootstrap
+/// data in memory, then to a file once on finalize, because seeking a
+/// BufWriter flushes it.
+struct BootstrapFileWriter {
+    data: ArtifactMemoryWriter,
+    file: ArtifactWriter,
+    written: bool,
+}
+
+impl RafsIoWrite for BootstrapFileWriter {
+    fn as_any(&self) -> &dyn Any {
+        &self.file
+    }
+
+    fn finalize(&mut self, name: Option<String>) -> Result<()> {
+        if name.is_some() && !self.written {
+            self.file.write_all(self.data.0.get_ref())?;
+            self.written = true;
+        }
+        self.file.finalize(name)
+    }
+
+    fn as_bytes(&mut self) -> std::io::Result<Cow<'_, [u8]>> {
+        self.data.as_bytes()
+    }
+}
+
+impl Seek for BootstrapFileWriter {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.data.seek(pos)
+    }
+}
+
+impl Write for BootstrapFileWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.data.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.data.flush()
+    }
+}
+
 struct ArtifactFileWriter(pub ArtifactWriter);
 
 impl ArtifactFileWriter {
     pub fn finalize(&mut self, name: Option<String>) -> Result<()> {
         self.0.finalize(name)
-    }
-}
-
-impl RafsIoWrite for ArtifactFileWriter {
-    fn as_any(&self) -> &dyn Any {
-        &self.0
-    }
-
-    fn finalize(&mut self, name: Option<String>) -> Result<()> {
-        self.0.finalize(name)
-    }
-
-    fn as_bytes(&mut self) -> std::io::Result<Cow<'_, [u8]>> {
-        self.0.file.flush()?;
-        self.0.reader.seek_offset(0)?;
-
-        let mut buf = Vec::new();
-        self.0.reader.read_to_end(&mut buf)?;
-
-        Ok(Cow::Owned(buf))
     }
 }
 
@@ -287,7 +310,6 @@ impl Artifact for NoopArtifactWriter {
 pub struct ArtifactWriter {
     pos: usize,
     file: BufWriter<File>,
-    reader: File,
     storage: ArtifactStorage,
     // Keep this because tmp file will be removed automatically when it is dropped.
     // But we will rename/link the tmp file before it is removed.
@@ -327,14 +349,9 @@ impl ArtifactWriter {
                         .open(p)
                         .with_context(|| format!("failed to open file {}", p.display()))?,
                 );
-                let reader = OpenOptions::new()
-                    .read(true)
-                    .open(p)
-                    .with_context(|| format!("failed to open file {}", p.display()))?;
                 Ok(Self {
                     pos: 0,
                     file: b,
-                    reader,
                     storage,
                     tmp_file: None,
                 })
@@ -345,14 +362,9 @@ impl ArtifactWriter {
                 let tmp = TempFile::new_in(&p.0)
                     .with_context(|| format!("failed to create temp file in {}", p.0.display()))?;
                 let tmp2 = tmp.as_file().try_clone()?;
-                let reader = OpenOptions::new()
-                    .read(true)
-                    .open(tmp.as_path())
-                    .with_context(|| format!("failed to open file {}", tmp.as_path().display()))?;
                 Ok(Self {
                     pos: 0,
                     file: BufWriter::with_capacity(BUF_WRITER_CAPACITY, tmp2),
-                    reader,
                     storage,
                     tmp_file: Some(tmp),
                 })
@@ -1238,7 +1250,11 @@ impl BootstrapContext {
     /// Create a new instance of [BootstrapContext].
     pub fn new(storage: Option<ArtifactStorage>, layered: bool) -> Result<Self> {
         let writer = if let Some(storage) = storage {
-            Box::new(ArtifactFileWriter(ArtifactWriter::new(storage)?)) as Box<dyn RafsIoWrite>
+            Box::new(BootstrapFileWriter {
+                data: ArtifactMemoryWriter::default(),
+                file: ArtifactWriter::new(storage)?,
+                written: false,
+            }) as Box<dyn RafsIoWrite>
         } else {
             Box::<ArtifactMemoryWriter>::default() as Box<dyn RafsIoWrite>
         };
@@ -1757,5 +1773,51 @@ mod tests {
         assert!(writer.flush().is_ok());
         assert!(writer.finalize(None).is_ok());
         assert_eq!(writer.pos().unwrap(), 11);
+    }
+
+    #[test]
+    fn test_bootstrap_context_writes_file_on_finalize() {
+        let file = TempFile::new().unwrap();
+        let path = file.as_path().to_path_buf();
+        let storage = ArtifactStorage::SingleFile(path.clone());
+        let mut ctx = BootstrapContext::new(Some(storage), false).unwrap();
+        ctx.writer.seek_offset(4096).unwrap();
+        ctx.writer.write_all(b"inode").unwrap();
+        ctx.writer.seek_offset(0).unwrap();
+        ctx.writer.write_all(b"super").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+
+        ctx.writer.finalize(Some(String::default())).unwrap();
+        ctx.writer.finalize(Some(String::default())).unwrap();
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), 4096 + 5);
+        assert_eq!(&data[..5], b"super");
+        assert!(data[5..4096].iter().all(|&b| b == 0));
+        assert_eq!(&data[4096..], b"inode");
+
+        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
+        let mut dir_ctx = BootstrapContext::new(
+            Some(ArtifactStorage::FileDir((
+                dir.as_path().to_path_buf(),
+                String::new(),
+            ))),
+            false,
+        )
+        .unwrap();
+        dir_ctx.writer.write_all(b"merged").unwrap();
+        assert_eq!(dir_ctx.writer.as_bytes().unwrap().as_ref(), b"merged");
+        dir_ctx.writer.finalize(Some("boot".to_string())).unwrap();
+        assert_eq!(fs::read(dir.as_path().join("boot")).unwrap(), b"merged");
+
+        let dropped = TempFile::new().unwrap();
+        let dropped_path = dropped.as_path().to_path_buf();
+        let mut drop_ctx = BootstrapContext::new(
+            Some(ArtifactStorage::SingleFile(dropped_path.clone())),
+            false,
+        )
+        .unwrap();
+        drop_ctx.writer.write_all(b"unused").unwrap();
+        drop_ctx.writer.finalize(None).unwrap();
+        assert!(!dropped_path.exists());
     }
 }
