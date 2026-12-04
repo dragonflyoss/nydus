@@ -128,6 +128,11 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           name: Nydus ${{ github.ref_name }}
+          body: |
+            ## Downloads
+
+            - **GitHub**: see **Assets** below (`nydus`, `nydusify` static binaries)
+            - **Mirror**: [npmmirror](https://registry.npmmirror.com/binary.html?path=nydus/${{ github.ref_name }}/) (synced within a few hours)
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') }}
           files: nydus-tarball/*
