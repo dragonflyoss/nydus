@@ -133,8 +133,8 @@ type NydusTLSConfig struct {
 	// SkipVerify disables TLS certificate verification.
 	SkipVerify bool `yaml:"skip_verify"`
 
-	// CACert is the CA certificate or bundle file path.
-	CACert string `yaml:"ca_cert,omitempty"`
+	// CACerts are CA certificate or bundle file paths.
+	CACerts []string `yaml:"ca_certs,omitempty"`
 }
 
 // NydusDragonflyConfig is the Dragonfly config of a daemon, which mirrors

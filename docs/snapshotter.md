@@ -326,7 +326,7 @@ container by one GC interval.
    `containerd.service`), so containerd, ordered after the unit, starts
    against a ready snapshotter.
 5. Every teardown pass logs and counts, once, a daemon that exited while it
-   still had users (`nydus_snapshotter_daemon_unexpected_exits_total`), keeping
+   still had users (`nydus_snapshotter_daemon_unexpected_exit_total`), keeping
    its record so its files are cleaned up once unused; the next `Mounts` starts
    a fresh one. The pass writes `failed_at` into the record, so a snapshotter
    restart does not count the exit again. A daemon gone with a reboot, whose tmpfs runtime dir is gone
@@ -854,9 +854,9 @@ snapshotter (`/etc/nydus`, `/run/containerd-nydus`, `/var/lib/containerd-nydus`)
 ├── kubernetes/{kubeconfig,token,ca.crt}           API access for kube_secret
 ├── nydusd/
 │   ├── <chainID>.sock                             daemon API socket
-│   └── <chainID>/{config.yaml,ca.pem}             rendered daemon config (holds credential)
+│   └── <chainID>/config.yaml                      rendered daemon config (holds credential)
 └── preheat/
-    └── <chainID>/{config.yaml,ca.pem,state.json}  rendered preheat config and progress, removed on exit
+    └── <chainID>/{config.yaml,state.json}         rendered preheat config and progress, removed on exit
 
 /var/lib/nydus-snapshotter/                        root_dir (persistent)
 ├── metadata.db                                    snapshot metastore (bbolt)
@@ -886,7 +886,7 @@ snapshotter (`/etc/nydus`, `/run/containerd-nydus`, `/var/lib/containerd-nydus`)
 | `/run/nydus-snapshotter/kubernetes/{kubeconfig,token,ca.crt}` | API access for kube_secret | Installer → snapshotter |
 | `/run/nydus-snapshotter/nydus-snapshotter.sock` | gRPC socket | snapshotter → containerd |
 | `/run/nydus-snapshotter/nydusd/<chainID>.sock` | Daemon API | nydusd → snapshotter |
-| `/run/nydus-snapshotter/nydusd/<chainID>/{config.yaml,ca.pem}` | Rendered daemon config (holds the credential) | snapshotter → nydusd |
+| `/run/nydus-snapshotter/nydusd/<chainID>/config.yaml` | Rendered daemon config (holds the credential) | snapshotter → nydusd |
 | `/run/nydus-snapshotter/preheat/<chainID>/config.yaml` | Rendered preheat config (holds the credential), removed when the process exits | snapshotter → nydus preheat |
 | `/run/nydus-snapshotter/preheat/<chainID>/state.json` | Preheat progress and result, removed when the process exits | nydus preheat → snapshotter |
 | `/var/lib/nydus-snapshotter/metadata.db` | Snapshot metastore (bbolt) | snapshotter |
@@ -1201,7 +1201,7 @@ nydus-snapshotter/                  module github.com/dragonflyoss/nydus/nydus-s
 ├── internal/
 │   ├── config/                     config.go (Config, New, Parse, Load, Reload, Watch, Validate), nydus.go (NydusConfig, NewNydusConfig, Validate, Save), constants.go; testdata/
 │   ├── snapshot/                   snapshots.Snapshotter on core/snapshots/storage: snapshot.go, mount.go, label.go, blobs.go, image.go, release.go
-│   ├── fs/                         FileSystem (fs.go), daemon.go, limits.go, pusher.go, preheat.go, bootstrap.go, gather.go, driver/
+│   ├── fs/                         FileSystem (fs.go), daemon.go, limits.go, credential_syncer.go, preheat.go, bootstrap.go, gather.go, driver/
 │   ├── preheat/                    NydusSnapshotter gRPC service (service.go), image resolver over containerd (resolver.go)
 │   ├── systemd/                    Systemd (systemd.go), units and slices (unit.go) over systemd's D-Bus API (dbus.go)
 │   ├── nydusd/                     nydus daemon API client
@@ -1213,9 +1213,8 @@ nydus-snapshotter/                  module github.com/dragonflyoss/nydus/nydus-s
 │   ├── uninstaller/                the post-delete hook: removes the node label from every node
 │   ├── server/                     wiring, gRPC serving, workers
 │   ├── version/                    -ldflags build information
-│   ├── kmutex/                     keyed mutex (from containerd internal/kmutex)
 │   ├── metrics/                    Prometheus collectors, /metrics server
-│   └── util/                       kubeutil/ (API server client of a Pod and node label patches, for installer and uninstaller), testutil/ (helpers tests share)
+│   └── util/                       kmutex/ (keyed mutex, from containerd internal/kmutex), kubeutil/ (API server client of a Pod and node label patches, for installer and uninstaller), testutil/ (helpers tests share)
 ├── deploy/                         systemd unit, default config, containerd snippets
 ├── Dockerfile                      installer image: nydus-snapshotter and nydus
 ├── Makefile                        build, test, lint, generate
@@ -1250,14 +1249,16 @@ Metrics use the `nydus_snapshotter_` prefix, base units and `_total` counters
 | Metric | Type | Labels |
 | --- | --- | --- |
 | `nydus_snapshotter_daemon_start_duration_seconds` | histogram | |
-| `nydus_snapshotter_daemon_starts_total` | counter | |
-| `nydus_snapshotter_daemon_start_failures_total` | counter | |
-| `nydus_snapshotter_daemon_unexpected_exits_total` | counter | |
+| `nydus_snapshotter_daemon_start_total` | counter | |
+| `nydus_snapshotter_daemon_start_failure_total` | counter | |
+| `nydus_snapshotter_daemon_unexpected_exit_total` | counter | |
 | `nydus_snapshotter_running_daemons` | gauge | |
 | `nydus_snapshotter_unresponsive_daemons` | gauge | |
-| `nydus_snapshotter_preheats_total` | counter | `result`: `success`, `failure` |
+| `nydus_snapshotter_daemon_credential_sync_total` | counter | |
+| `nydus_snapshotter_daemon_credential_sync_failure_total` | counter | |
+| `nydus_snapshotter_preheat_total` | counter | |
+| `nydus_snapshotter_preheat_failure_total` | counter | |
 | `nydus_snapshotter_running_preheats` | gauge | |
-| `nydus_snapshotter_auth_updates_total` | counter | `result`: `success`, `failure`, `unsupported` |
 | `nydus_snapshotter_cache_evicted_bytes_total` | counter | `reason`: `orphan`, `ttl`, `disk_usage` |
 
 Every start attempted counts in `daemon_starts_total`, so the failures are a

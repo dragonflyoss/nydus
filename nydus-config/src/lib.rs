@@ -365,39 +365,43 @@ pub struct TlsConfig {
     #[serde(default)]
     pub skip_verify: bool,
 
-    /// The PEM CA certificate path trusted besides the built-in roots, which
-    /// may bundle several certificates.
+    /// The PEM CA certificate paths trusted besides the built-in roots; each
+    /// file may bundle several certificates.
     #[serde(default)]
-    pub ca_cert: Option<PathBuf>,
+    pub ca_certs: Vec<PathBuf>,
 }
 
 /// Implement TlsConfig.
 impl TlsConfig {
-    /// Load the CA certificates in DER format from [`Self::ca_cert`]; the PEM
-    /// file may bundle multiple certificates. Returns `None` when no path is
-    /// configured.
-    pub fn load_ca_cert_der(&self) -> Result<Option<Vec<CertificateDer<'static>>>> {
-        let Some(path) = &self.ca_cert else {
-            return Ok(None);
-        };
+    /// Load the CA certificates in DER format from [`Self::ca_certs`]; each PEM
+    /// file may bundle multiple certificates. Returns an empty vector when no
+    /// paths are configured.
+    pub fn load_ca_certs_der(&self) -> Result<Vec<CertificateDer<'static>>> {
+        let mut all_certs = Vec::new();
+        for path in &self.ca_certs {
+            let certs = CertificateDer::pem_file_iter(path)
+                .map_err(|err| {
+                    Error::InvalidConfig(format!(
+                        "failed to read CA cert {}: {err}",
+                        path.display()
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|err| {
+                    Error::InvalidConfig(format!("invalid CA cert {}: {err}", path.display()))
+                })?;
 
-        let certs = CertificateDer::pem_file_iter(path)
-            .map_err(|err| {
-                Error::InvalidConfig(format!("failed to read CA cert {}: {err}", path.display()))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|err| {
-                Error::InvalidConfig(format!("invalid CA cert {}: {err}", path.display()))
-            })?;
+            if certs.is_empty() {
+                return Err(Error::InvalidConfig(format!(
+                    "CA cert {} contains no certificates",
+                    path.display()
+                )));
+            }
 
-        if certs.is_empty() {
-            return Err(Error::InvalidConfig(format!(
-                "CA cert {} contains no certificates",
-                path.display()
-            )));
+            all_certs.extend(certs);
         }
 
-        Ok(Some(certs))
+        Ok(all_certs)
     }
 }
 
@@ -833,8 +837,8 @@ mod tests {
         );
         assert!(registry.http.tls.skip_verify);
         assert_eq!(
-            registry.http.tls.ca_cert.as_deref(),
-            Some(Path::new("/etc/nydus/certs/registry-ca.pem"))
+            registry.http.tls.ca_certs,
+            vec![PathBuf::from("/etc/nydus/certs/registry-ca.pem")]
         );
         let dragonfly = registry.dragonfly.as_ref().unwrap();
         assert_eq!(
@@ -895,7 +899,9 @@ config:
     max_retries: 5
     tls:
       skip_verify: true
-      ca_cert: /etc/nydus/certs/registry-ca.pem
+      ca_certs:
+        - /etc/nydus/certs/registry-ca.pem
+        - /etc/nydus/certs/extra-ca.pem
   dragonfly:
     scheduler_endpoint: http://127.0.0.1:8002
 "#;
@@ -919,8 +925,11 @@ config:
         assert_eq!(registry.http.max_retries, 5);
         assert!(registry.http.tls.skip_verify);
         assert_eq!(
-            registry.http.tls.ca_cert.as_deref(),
-            Some(Path::new("/etc/nydus/certs/registry-ca.pem"))
+            registry.http.tls.ca_certs,
+            vec![
+                PathBuf::from("/etc/nydus/certs/registry-ca.pem"),
+                PathBuf::from("/etc/nydus/certs/extra-ca.pem"),
+            ]
         );
         assert_eq!(
             registry
@@ -1022,7 +1031,7 @@ config:
             default_registry_fallback_rate_limit()
         );
         assert!(!registry.http.tls.skip_verify);
-        assert!(registry.http.tls.ca_cert.is_none());
+        assert!(registry.http.tls.ca_certs.is_empty());
         assert!(registry.auth.is_none());
         assert!(registry.registry_token.is_none());
         assert!(registry.dragonfly.is_none());
@@ -1483,41 +1492,49 @@ Y+f+/xlWpHEkSQ==
 -----END CERTIFICATE-----
 ";
 
-    fn tls_config(ca_cert: Option<PathBuf>) -> TlsConfig {
+    fn tls_config(ca_certs: Vec<PathBuf>) -> TlsConfig {
         TlsConfig {
-            ca_cert,
+            ca_certs,
             ..Default::default()
         }
     }
 
     #[test]
-    fn load_ca_cert_der_returns_none_when_not_configured() {
-        assert!(tls_config(None).load_ca_cert_der().unwrap().is_none());
-    }
-
-    #[test]
-    fn load_ca_cert_der_loads_a_pem_bundle() {
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        // Two concatenated certificates parse as a bundle.
-        write!(file, "{TEST_CA_CERT_PEM}{TEST_CA_CERT_PEM}").unwrap();
-
-        let certs = tls_config(Some(file.path().to_path_buf()))
-            .load_ca_cert_der()
+    fn load_ca_certs_der_returns_empty_when_not_configured() {
+        assert!(tls_config(Vec::new())
+            .load_ca_certs_der()
             .unwrap()
-            .unwrap();
-        assert_eq!(certs.len(), 2);
+            .is_empty());
     }
 
     #[test]
-    fn load_ca_cert_der_rejects_a_missing_or_empty_file() {
-        let err = tls_config(Some(PathBuf::from("/nonexistent/ca.pem")))
-            .load_ca_cert_der()
+    fn load_ca_certs_der_loads_multiple_files_and_bundles() {
+        let mut bundle = tempfile::NamedTempFile::new().unwrap();
+        // Two concatenated certificates parse as a bundle.
+        write!(bundle, "{TEST_CA_CERT_PEM}{TEST_CA_CERT_PEM}").unwrap();
+
+        let mut extra = tempfile::NamedTempFile::new().unwrap();
+        write!(extra, "{TEST_CA_CERT_PEM}").unwrap();
+
+        let certs = tls_config(vec![
+            bundle.path().to_path_buf(),
+            extra.path().to_path_buf(),
+        ])
+        .load_ca_certs_der()
+        .unwrap();
+        assert_eq!(certs.len(), 3);
+    }
+
+    #[test]
+    fn load_ca_certs_der_rejects_a_missing_or_empty_file() {
+        let err = tls_config(vec![PathBuf::from("/nonexistent/ca.pem")])
+            .load_ca_certs_der()
             .unwrap_err();
         assert!(err.to_string().contains("failed to read CA cert"));
 
         let file = tempfile::NamedTempFile::new().unwrap();
-        let err = tls_config(Some(file.path().to_path_buf()))
-            .load_ca_cert_der()
+        let err = tls_config(vec![file.path().to_path_buf()])
+            .load_ca_certs_der()
             .unwrap_err();
         assert!(err.to_string().contains("contains no certificates"));
     }

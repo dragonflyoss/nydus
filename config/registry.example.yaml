@@ -85,11 +85,12 @@ backend:
         # certs). Ignored for an `http` address. Default: false.
         skip_verify: false
 
-        # Optional CA certificate path with PEM format to trust in addition
-        # to the system roots; the file may bundle multiple certificates.
+        # Optional CA certificate paths with PEM format to trust in addition
+        # to the system roots; each file may bundle multiple certificates.
         # Useful for registries fronted by a private CA.
         #
-        # ca_cert: /etc/nydus/certs/registry-ca.pem
+        # ca_certs:
+        #   - /etc/nydus/certs/registry-ca.pem
 
     # Optional Dragonfly block (requires the `dragonfly` feature). When set,
     # blob GETs are routed through the Dragonfly client SDK for P2P

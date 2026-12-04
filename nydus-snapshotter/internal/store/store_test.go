@@ -8,6 +8,7 @@ package store
 
 import (
 	"path/filepath"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -187,6 +188,27 @@ func TestStore_Blobs(t *testing.T) {
 				assert.NoError(s.UpdateBlobs(nil, func(blob *Blob) {
 					t.Fatal("should not be called")
 				}))
+			},
+		},
+		{
+			name: "concurrent updates serialize atomically",
+			expect: func(t *testing.T, s Store) {
+				assert := assert.New(t)
+				var wg sync.WaitGroup
+				for range 16 {
+					wg.Go(func() {
+						assert.NoError(s.UpdateBlobs([]string{mockBlob.ID, "b"}, func(blob *Blob) {
+							blob.UsageCount++
+						}))
+					})
+				}
+				wg.Wait()
+
+				blobs, err := s.ListBlobs()
+				assert.NoError(err)
+				assert.Len(blobs, 2)
+				assert.Equal(uint64(16), blobs[0].UsageCount)
+				assert.Equal(uint64(16), blobs[1].UsageCount)
 			},
 		},
 		{

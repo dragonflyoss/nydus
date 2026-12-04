@@ -48,7 +48,14 @@ func (i *Installer) nydusBinaryVersion(ctx context.Context) (string, error) {
 // binary is in place and removes the versions no daemon start can resolve
 // anymore.
 //
-//	nydusd.binary ──▶ /opt/nydus-snapshotter/versions/<version>/nydus
+//	[1] readlink <nydusd.binary> (skip if already pointing at <version>)
+//
+//	[2] atomically swap symlink
+//	    symlink  <nydusd.binary>.tmp ─▶ /opt/nydus-snapshotter/versions/<version>/nydus
+//	    rename   <nydusd.binary>.tmp ─▶ <nydusd.binary>
+//
+//	[3] prune older version dirs (keeping current and previous version)
+//	    rm -rf   /opt/nydus-snapshotter/versions/<older>/
 func (i *Installer) switchNydusBinaryVersion(ctx context.Context, version string) error {
 	containerLink, err := i.containerPath(i.cfg.Nydusd.Binary)
 	if err != nil {
@@ -58,8 +65,8 @@ func (i *Installer) switchNydusBinaryVersion(ctx context.Context, version string
 	// A path that is no link, such as a binary put there by hand or nothing
 	// yet, has no previous version and is replaced.
 	hostTarget := filepath.Join(nydusBinaryVersionsDir, version, filepath.Base(nydusBinary))
-	previous, _ := os.Readlink(containerLink)
-	if previous == hostTarget {
+	previousTarget, _ := os.Readlink(containerLink)
+	if previousTarget == hostTarget {
 		return nil
 	}
 
@@ -82,13 +89,13 @@ func (i *Installer) switchNydusBinaryVersion(ctx context.Context, version string
 		return fmt.Errorf("rename %s: %w", tmp, err)
 	}
 
-	log.G(ctx).WithFields(log.Fields{"version": version, "previous": previous}).Info("switched nydus version")
+	log.G(ctx).WithFields(log.Fields{"version": version, "previous": previousTarget}).Info("switched nydus version")
 	containerVersionsDir, err := i.containerPath(nydusBinaryVersionsDir)
 	if err != nil {
 		return err
 	}
 
-	if err := i.pruneNydusBinaryVersions(ctx, containerVersionsDir, version, filepath.Base(filepath.Dir(previous))); err != nil {
+	if err := i.pruneNydusBinaryVersions(ctx, containerVersionsDir, version, filepath.Base(filepath.Dir(previousTarget))); err != nil {
 		log.G(ctx).WithError(err).Warn("prune nydus versions")
 	}
 

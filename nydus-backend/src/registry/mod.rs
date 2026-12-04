@@ -2075,7 +2075,7 @@ backend:
                     (
                         dir.to_path_buf(),
                         format!(
-                            "    http:\n      tls:\n        ca_cert: {}\n",
+                            "    http:\n      tls:\n        ca_certs:\n          - {}\n",
                             dir.join("missing.pem").display()
                         ),
                     )

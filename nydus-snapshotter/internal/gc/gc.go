@@ -127,11 +127,21 @@ func (g *gc) Run(ctx context.Context) {
 	}
 }
 
-// evict runs one GC round:
-//  1. Load running and committed blob references and scan the cache directory.
-//  2. Select blobs to evict by orphan, TTL, and disk usage thresholds.
-//  3. Recheck running daemons and remove files in batches under the lock.
-//  4. Delete the evicted blob records from the store in one transaction.
+// evict runs one GC round.
+//
+//	[1] collect live blob references & scan cache dir
+//	    running(ctx)   ─▶ blobs of running daemons
+//	    committed(ctx) ─▶ blobs of committed bootstrap snapshots
+//	    scan(ctx)      ─▶ readdir <cache_dir>, sweep stale .blob-meta-*.tmp
+//
+//	[2] select eviction targets (skipping running & age < minEvictAge)
+//	    selectEvictions ─▶ orphan ─▶ TTL expired ─▶ LRU until disk <= low threshold
+//
+//	[3] unlink files in batches under g.mu write lock (blocks starting daemons)
+//	    evictBatch     ─▶ recheck running ─▶ remove <cache_dir>/<blob>.{blob.meta,blob.data,group.map,prefetch.lock}
+//
+//	[4] delete evicted blob metadata
+//	    <root_dir>/nydusd.db ◀─ DeleteBlobs (evicted IDs)
 func (g *gc) evict(ctx context.Context) error {
 	// Load referenced blobs before touching the cache directory.
 	running, err := g.running(ctx)
@@ -186,25 +196,34 @@ func (g *gc) evict(ctx context.Context) error {
 
 // scan groups the cache files by blob, attaches their last access time from
 // the store, and removes stale temporary files.
+//
+//	[1] read cache dir & blob timestamps
+//	    readdir <cache_dir> & ListBlobs (<root_dir>/nydusd.db)
+//
+//	[2] sweep stale temp files & group blob files by sha256 ID
+//	    .blob-meta-*.tmp (age > minEvictAge) ─▶ remove
+//	    <blob>.{blob.meta,blob.data,group.map,prefetch.lock} ─▶ blobsByID[<blob>]
+//
+//	[3] attach access time (store UpdatedAt, fallback to mtime) & sort by ID
 func (g *gc) scan(ctx context.Context) ([]*blob, error) {
 	entries, err := os.ReadDir(g.dir)
 	if err != nil {
 		return nil, fmt.Errorf("read cache dir %q: %w", g.dir, err)
 	}
 
-	records, err := g.store.ListBlobs()
+	storedBlobs, err := g.store.ListBlobs()
 	if err != nil {
 		return nil, err
 	}
 
-	updatedAt := make(map[string]time.Time, len(records))
-	for _, record := range records {
-		updatedAt[record.ID] = record.UpdatedAt
+	updatedAtByID := make(map[string]time.Time, len(storedBlobs))
+	for _, b := range storedBlobs {
+		updatedAtByID[b.ID] = b.UpdatedAt
 	}
 
 	// Group cache files by blob ID and clean up stale temporary files.
 	now := time.Now()
-	blobs := map[string]*blob{}
+	blobsByID := map[string]*blob{}
 	for _, entry := range entries {
 		path := filepath.Join(g.dir, entry.Name())
 		info, err := entry.Info()
@@ -227,29 +246,29 @@ func (g *gc) scan(ctx context.Context) ([]*blob, error) {
 			continue
 		}
 
-		if _, ok := blobs[id]; !ok {
-			blobs[id] = &blob{id: id}
+		if _, ok := blobsByID[id]; !ok {
+			blobsByID[id] = &blob{id: id}
 		}
 
-		blobs[id].addFile(path, info)
+		blobsByID[id].addFile(path, info)
 	}
 
 	// Fill each blob's accessTime and sort by ID for deterministic ordering.
-	result := make([]*blob, 0, len(blobs))
-	for _, blob := range blobs {
-		blob.accessTime = blob.modTime
-		if lastUsed, ok := updatedAt[blob.id]; ok {
-			blob.accessTime = lastUsed
+	blobs := make([]*blob, 0, len(blobsByID))
+	for _, b := range blobsByID {
+		b.accessTime = b.modTime
+		if t, ok := updatedAtByID[b.id]; ok {
+			b.accessTime = t
 		}
 
-		result = append(result, blob)
+		blobs = append(blobs, b)
 	}
 
-	slices.SortFunc(result, func(a, b *blob) int {
+	slices.SortFunc(blobs, func(a, b *blob) int {
 		return cmp.Compare(a.id, b.id)
 	})
 
-	return result, nil
+	return blobs, nil
 }
 
 // selectEvictions picks blobs to evict in three passes:
@@ -279,13 +298,13 @@ func (g *gc) selectEvictions(ctx context.Context, blobs []*blob, running, commit
 		}
 
 		if _, ok := committed[blob.id]; !ok {
-			evictions = append(evictions, eviction{blob: blob, reason: metrics.ReasonOrphan})
+			evictions = append(evictions, eviction{blob: blob, reason: metrics.EvictionReasonOrphan})
 			evictSize += blob.size
 			continue
 		}
 
 		if now.Sub(blob.accessTime) > g.cfg.Policy.BlobTTL {
-			evictions = append(evictions, eviction{blob: blob, reason: metrics.ReasonTTL})
+			evictions = append(evictions, eviction{blob: blob, reason: metrics.EvictionReasonTTL})
 			evictSize += blob.size
 			continue
 		}
@@ -336,7 +355,7 @@ func (g *gc) selectByDiskUsage(ctx context.Context, usedSize, totalSize, evictSi
 			continue
 		}
 
-		evictions = append(evictions, eviction{blob: blob, reason: metrics.ReasonDiskUsage})
+		evictions = append(evictions, eviction{blob: blob, reason: metrics.EvictionReasonDiskUsage})
 		selectedSize += blob.size
 	}
 
@@ -401,7 +420,7 @@ func (g *gc) evictBlob(ctx context.Context, target *blob, reason string) bool {
 		}
 	}
 
-	metrics.CacheEvictedBytesTotal.WithLabelValues(reason).Add(float64(target.size))
+	metrics.CacheEvictedBytesCount.WithLabelValues(reason).Add(float64(target.size))
 	logger.WithField("bytes", target.size).Info("evicted blob")
 	return true
 }

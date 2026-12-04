@@ -21,6 +21,15 @@ import (
 // syncKubeconfig copies the Pod's service account token and CA to the host
 // and writes a kubeconfig reading them, for the snapshotter's secret
 // informer. client-go re-reads a rotated token file.
+//
+//	[1] read Pod service account files
+//	    <service_account_path>/{token,ca.crt}
+//
+//	[2] create host dir (0700) & write credentials before kubeconfig
+//	    /run/nydus-snapshotter/kubernetes/
+//	    ├── token       (0600)
+//	    ├── ca.crt      (0644)
+//	    └── kubeconfig  (0600, points to token & ca.crt)
 func (i *Installer) syncKubeconfig(ctx context.Context) error {
 	hostDir := filepath.Dir(i.cfg.Keychain.KubeSecret.Kubeconfig)
 	tokenPath, caPath := filepath.Join(hostDir, "token"), filepath.Join(hostDir, "ca.crt")

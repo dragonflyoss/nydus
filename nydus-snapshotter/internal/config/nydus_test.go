@@ -69,7 +69,7 @@ func TestNydusConfig_Save(t *testing.T) {
 				nydusConfig.Backend.Config.Auth = "dXNlcjpwYXNz"
 				nydusConfig.Backend.Config.HTTP.TLS = &NydusTLSConfig{
 					SkipVerify: true,
-					CACert:     "/etc/nydus-snapshotter/certs.d/registry.example.com/ca.crt",
+					CACerts:    []string{"/etc/nydus-snapshotter/certs.d/registry.example.com/ca.crt"},
 				}
 				nydusConfig.Prefetch.Scope = "none"
 				return nydusConfig
@@ -92,7 +92,7 @@ func TestNydusConfig_Save(t *testing.T) {
 								"proxy":                map[string]any{"addr": "http://127.0.0.1:65001"},
 								"tls": map[string]any{
 									"skip_verify": true,
-									"ca_cert":     "/etc/nydus-snapshotter/certs.d/registry.example.com/ca.crt",
+									"ca_certs":    []any{"/etc/nydus-snapshotter/certs.d/registry.example.com/ca.crt"},
 								},
 							},
 							"dragonfly": map[string]any{

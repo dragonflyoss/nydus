@@ -135,6 +135,16 @@ func (i *Installer) validate() error {
 // the node while the snapshotter serves and containerd has loaded it. It
 // never stops daemons, edits containerd's config, removes the label when it
 // stops or uninstalls.
+//
+//	[1] verify host systemd is reachable (systemd.Ping)
+//
+//	[2] sync kubeconfig/token/ca (if kube_secret.enable) before install
+//
+//	[3] install binaries, unit, config, certs.d ─▶ switch nydus symlink ─▶ start/restart unit
+//
+//	[4] wait for snapshotter & sync node label (if node_label.enable)
+//
+//	[5] periodic loop (every sync_interval): syncKubeconfig ─▶ syncConfig ─▶ syncNodeLabel
 func (i *Installer) Run(ctx context.Context) error {
 	// Check the host's systemd before anything is written to the host.
 	if err := i.systemd.Ping(ctx); err != nil {
@@ -192,6 +202,17 @@ func (i *Installer) Run(ctx context.Context) error {
 
 // install copies the files of the image and the config onto the host,
 // enables the service and starts it.
+//
+//	[1] resolve nydus version & collect host files
+//	    binaries ─▶ /opt/nydus-snapshotter/versions/<ver>/nydus, /usr/local/bin/nydus-snapshotter
+//	    unit     ─▶ /etc/systemd/system/nydus-snapshotter-v3.service
+//	    config   ─▶ /etc/nydus-snapshotter/config.yaml (+ certs.d/* if registries.enable)
+//
+//	[2] write changed files atomically (marking restart-required if needed)
+//
+//	[3] switch nydusd.binary symlink to <ver> & prune old version dirs
+//
+//	[4] enable unit & start (or restart and remove restart-required marker)
 func (i *Installer) install(ctx context.Context) error {
 	version, err := i.nydusBinaryVersion(ctx)
 	if err != nil {

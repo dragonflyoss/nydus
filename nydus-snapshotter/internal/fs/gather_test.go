@@ -22,12 +22,12 @@ import (
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
 	drivermocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs/driver/mocks"
 	keychainmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain/mocks"
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kmutex"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd"
 	nydusdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/registry"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store"
 	systemdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd/mocks"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/util/kmutex"
 )
 
 func mockCounterFamilies(value float64) map[string]*dto.MetricFamily {
@@ -53,8 +53,8 @@ func TestFileSystem_Gather(t *testing.T) {
 			name:    "label the metrics of every daemon",
 			records: []*store.Daemon{mockRecord, mockOtherRecord},
 			mock: func(m, other *nydusdmocks.MockClientMockRecorder) {
-				m.Metrics(gomock.Any()).Return(mockCounterFamilies(3), nil).Times(1)
-				other.Metrics(gomock.Any()).Return(mockCounterFamilies(5), nil).Times(1)
+				m.GetMetrics(gomock.Any()).Return(mockCounterFamilies(3), nil).Times(1)
+				other.GetMetrics(gomock.Any()).Return(mockCounterFamilies(5), nil).Times(1)
 			},
 			expect: func(t *testing.T, families []*dto.MetricFamily, values map[string]float64, err error) {
 				assert := assert.New(t)
@@ -72,8 +72,8 @@ func TestFileSystem_Gather(t *testing.T) {
 			name:    "leave out a daemon that does not answer",
 			records: []*store.Daemon{mockRecord, mockOtherRecord},
 			mock: func(m, other *nydusdmocks.MockClientMockRecorder) {
-				m.Metrics(gomock.Any()).Return(mockCounterFamilies(3), nil).Times(1)
-				other.Metrics(gomock.Any()).Return(nil, errors.New("foo")).Times(1)
+				m.GetMetrics(gomock.Any()).Return(mockCounterFamilies(3), nil).Times(1)
+				other.GetMetrics(gomock.Any()).Return(nil, errors.New("foo")).Times(1)
 			},
 			expect: func(t *testing.T, families []*dto.MetricFamily, values map[string]float64, err error) {
 				assert := assert.New(t)
@@ -86,8 +86,8 @@ func TestFileSystem_Gather(t *testing.T) {
 			name:    "keep the family of the first daemon when two disagree on its type",
 			records: []*store.Daemon{mockRecord, mockOtherRecord},
 			mock: func(m, other *nydusdmocks.MockClientMockRecorder) {
-				m.Metrics(gomock.Any()).Return(mockCounterFamilies(3), nil).Times(1)
-				other.Metrics(gomock.Any()).Return(map[string]*dto.MetricFamily{
+				m.GetMetrics(gomock.Any()).Return(mockCounterFamilies(3), nil).Times(1)
+				other.GetMetrics(gomock.Any()).Return(map[string]*dto.MetricFamily{
 					"nydus_backend_read_total": {
 						Name:   proto.String("nydus_backend_read_total"),
 						Type:   dto.MetricType_GAUGE.Enum(),
@@ -111,7 +111,7 @@ func TestFileSystem_Gather(t *testing.T) {
 					families[name] = &dto.MetricFamily{Name: proto.String(name), Type: dto.MetricType_COUNTER.Enum()}
 				}
 
-				m.Metrics(gomock.Any()).Return(families, nil).Times(1)
+				m.GetMetrics(gomock.Any()).Return(families, nil).Times(1)
 			},
 			expect: func(t *testing.T, families []*dto.MetricFamily, values map[string]float64, err error) {
 				assert := assert.New(t)
@@ -122,6 +122,35 @@ func TestFileSystem_Gather(t *testing.T) {
 				}
 
 				assert.Equal([]string{"nydus_a", "nydus_b", "nydus_c", "nydus_d", "nydus_e", "nydus_f"}, names)
+			},
+		},
+		{
+			name:    "replace conflicting chain_id and image labels on a daemon metric",
+			records: []*store.Daemon{mockRecord},
+			mock: func(m, other *nydusdmocks.MockClientMockRecorder) {
+				m.GetMetrics(gomock.Any()).Return(map[string]*dto.MetricFamily{
+					"nydus_backend_read_total": {
+						Name: proto.String("nydus_backend_read_total"),
+						Help: proto.String("Backend reads."),
+						Type: dto.MetricType_COUNTER.Enum(),
+						Metric: []*dto.Metric{{
+							Label: []*dto.LabelPair{
+								{Name: proto.String("kind"), Value: proto.String("ondemand")},
+								{Name: proto.String(labelChainID), Value: proto.String("stale")},
+								{Name: proto.String(labelImage), Value: proto.String("stale")},
+							},
+							Counter: &dto.Counter{Value: proto.Float64(7)},
+						}},
+					},
+				}, nil).Times(1)
+			},
+			expect: func(t *testing.T, families []*dto.MetricFamily, values map[string]float64, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.Len(families, 1)
+				assert.Equal(map[string]float64{
+					mockRecord.ChainID + " " + mockRecord.ImageRef + " ondemand": 7,
+				}, values)
 			},
 		},
 		{
@@ -175,7 +204,7 @@ func TestFileSystem_Gather(t *testing.T) {
 				keychain: keychainmocks.NewMockKeychain(ctl),
 				hosts:    registry.NewHosts(""),
 				driver:   drivermocks.NewMockDriver(ctl),
-				newClient: func(socket string) nydusd.Client {
+				newDaemonClient: func(socket string) nydusd.Client {
 					if socket == mockOtherRecord.SocketPath {
 						return other
 					}

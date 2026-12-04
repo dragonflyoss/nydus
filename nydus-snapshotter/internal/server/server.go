@@ -21,9 +21,9 @@
 //	├── kubernetes/{kubeconfig,token,ca.crt}           API access for kube_secret
 //	├── nydusd/
 //	│   ├── <chainID>.sock                             daemon API socket
-//	│   └── <chainID>/{config.yaml,ca.pem}             rendered daemon config (holds credential)
+//	│   └── <chainID>/config.yaml                      rendered daemon config (holds credential)
 //	└── preheat/
-//	    └── <chainID>/{config.yaml,ca.pem,state.json}  rendered preheat config and progress, removed on exit
+//	    └── <chainID>/{config.yaml,state.json}         rendered preheat config and progress, removed on exit
 //
 //	/var/lib/nydus-snapshotter/                        root_dir (persistent)
 //	├── metadata.db                                    snapshot metastore (bbolt)
@@ -141,6 +141,17 @@ type Server struct {
 }
 
 // New creates a new snapshotter server. Nothing runs until Serve.
+//
+//	[1] create persistent & runtime root dirs (0700)
+//	    mkdir -p  <root_dir>, <runtime_dir>
+//
+//	[2] open stores & wire components
+//	    <root_dir>/nydusd.db   ─▶ store.New
+//	    keychain & gc & fs.New ─▶ mkdir cache/nydusd/preheat, apply slice/daemon limits
+//	    <root_dir>/metadata.db ─▶ snapshot.New
+//
+//	[3] prepare HTTP metrics & gRPC servers (health starts NOT_SERVING)
+//	    RegisterSnapshotsServer, RegisterNydusSnapshotterServer, RegisterHealthServer
 func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	// Initialize the root and runtime directories.
 	for _, dir := range []string{cfg.RootDir, cfg.RuntimeDir} {
@@ -155,11 +166,11 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	}
 
 	// Initialize the store.
-	var err error
-	server.store, err = store.New(filepath.Join(cfg.RootDir, "nydusd.db"))
+	s, err := store.New(filepath.Join(cfg.RootDir, "nydusd.db"))
 	if err != nil {
 		return nil, err
 	}
+	server.store = s
 
 	// Initialize the keychain.
 	server.keychain = keychain.New(cfg)
@@ -168,27 +179,30 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 	// asks for the blobs of running daemons, a starting daemon holds the
 	// GC's start lock.
 	server.gc = gc.New(cfg, server.store,
-		func(ctx context.Context) (map[string]struct{}, error) { return server.fileSystem.RunningBlobs(ctx) },
+		func(ctx context.Context) (map[string]struct{}, error) { return server.fileSystem.ListRunningBlobs(ctx) },
 		func(ctx context.Context) (map[string]struct{}, error) { return server.snapshotter.CommittedBlobs(ctx) },
 	)
 
-	server.fileSystem, err = fs.New(ctx, cfg, server.systemd, server.store, server.keychain, server.gc.DaemonStartLock())
+	fileSystem, err := fs.New(ctx, cfg, server.systemd, server.store, server.keychain, server.gc.DaemonStartLock())
 	if err != nil {
 		return nil, fmt.Errorf("init nydus file system: %w", err)
 	}
+	server.fileSystem = fileSystem
 
 	// Initialize the snapshotter.
-	server.snapshotter, err = snapshot.New(cfg.RootDir, server.fileSystem)
+	snap, err := snapshot.New(cfg.RootDir, server.fileSystem)
 	if err != nil {
 		return nil, fmt.Errorf("init snapshotter: %w", err)
 	}
+	server.snapshotter = snap
 
 	// Initialize the metrics server if metrics is enabled.
 	if cfg.Metrics.Addr != "" {
-		server.metricsServer, err = metrics.NewServer(cfg.Metrics.Addr, server.fileSystem)
+		metricsServer, err := metrics.NewServer(cfg.Metrics.Addr, server.fileSystem)
 		if err != nil {
 			return nil, err
 		}
+		server.metricsServer = metricsServer
 	}
 
 	// Initialize the health server, which answers NOT_SERVING until the
@@ -216,12 +230,22 @@ func New(ctx context.Context, cfg *config.Config) (*Server, error) {
 }
 
 // Serve starts the snapshotter server.
+//
+//	[1] launch background workers
+//	    snapshotter.Run (reconcile loop), gc.Run, fileSystem.Serve (credential syncer),
+//	    cfg.Watch (reload), credential sync ─▶ health SERVING, metricsServer.Serve
+//
+//	[2] bind gRPC unix socket & notify systemd ready
+//	    listen    <grpc.addr> (default /run/nydus-snapshotter/nydus-snapshotter.sock)
+//	    SdNotify  READY=1
+//
+//	[3] serve gRPC requests until Stop
 func (s *Server) Serve() error {
 	// Serve the background workers.
 	s.wg.Go(func() { s.snapshotter.Run(s.ctx) })
 	s.wg.Go(func() { s.gc.Run(s.ctx) })
-	s.wg.Go(func() { s.fileSystem.Run(s.ctx) })
-	s.wg.Go(func() { s.cfg.Watch(s.ctx, s.fileSystem.Reload) })
+	s.wg.Go(func() { s.fileSystem.Serve() })
+	s.wg.Go(func() { s.cfg.Watch(s.ctx, s.fileSystem.ReloadConfig) })
 
 	// Serve the health status, which is SERVING once the registry
 	// credentials are synced.
@@ -264,6 +288,16 @@ func (s *Server) Serve() error {
 }
 
 // Stop stops the snapshotter server. Daemons and their mounts keep running.
+//
+//	[1] notify systemd & drain gRPC (mark health NOT_SERVING)
+//	    SdNotify  STOPPING=1
+//	    GracefulStop (force Stop after gracefulStopTimeout)
+//
+//	[2] stop HTTP metrics, background workers & file system
+//	    metricsServer.Stop, cancel(), fileSystem.Stop ─▶ wg.Wait()
+//
+//	[3] close stores & client connections
+//	    close <root_dir>/metadata.db, <root_dir>/nydusd.db, containerd, systemd
 func (s *Server) Stop() {
 	// Notify systemd.
 	if _, err := sddaemon.SdNotify(false, sddaemon.SdNotifyStopping); err != nil {
@@ -293,8 +327,9 @@ func (s *Server) Stop() {
 		s.metricsServer.Stop()
 	}
 
-	// Stop the background workers.
+	// Stop the background workers and file system.
 	s.cancel()
+	s.fileSystem.Stop()
 	s.wg.Wait()
 
 	// Stop the snapshotter.

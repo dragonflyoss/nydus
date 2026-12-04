@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -93,10 +94,14 @@ func newTestPreheatFS(t *testing.T, mockSystemd systemd.Systemd) (*fileSystem, *
 	assert.NoError(t, err)
 	t.Cleanup(func() { s.Close() })
 
+	ctx, cancel := context.WithCancel(context.Background())
 	f := &fileSystem{
 		systemd: mockSystemd,
 		store:   s,
 		hosts:   registry.NewHosts(""),
+		gcLock:  &sync.Mutex{},
+		ctx:     ctx,
+		cancel:  cancel,
 	}
 	f.cfg.Store(cfg)
 	f.preheater = newPreheater(f, cfg.Preheat.MaxConcurrentImages)
@@ -145,7 +150,7 @@ func TestPreheatCredential_apply(t *testing.T) {
 	}
 }
 
-func TestFileSystem_Preheat(t *testing.T) {
+func TestFileSystem_PreheatImage(t *testing.T) {
 	tests := []struct {
 		name    string
 		running bool
@@ -163,7 +168,7 @@ func TestFileSystem_Preheat(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image) {
 				assert := assert.New(t)
-				assert.NoError(f.Preheat(t.Context(), image, mockPreheatCredential))
+				assert.NoError(f.PreheatImage(t.Context(), image, mockPreheatCredential))
 				assert.Eventually(func() bool {
 					preheat, err := f.StatPreheat(mockChainID)
 					return err == nil && preheat.State == PreheatStateSucceeded
@@ -198,7 +203,7 @@ func TestFileSystem_Preheat(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image) {
 				assert := assert.New(t)
-				assert.NoError(f.Preheat(t.Context(), image, mockPreheatCredential))
+				assert.NoError(f.PreheatImage(t.Context(), image, mockPreheatCredential))
 				assert.Eventually(func() bool {
 					preheat, err := f.StatPreheat(mockChainID)
 					return err == nil && preheat.State == PreheatStateRunning
@@ -206,7 +211,7 @@ func TestFileSystem_Preheat(t *testing.T) {
 				first, err := f.StatPreheat(mockChainID)
 				assert.NoError(err)
 
-				assert.NoError(f.Preheat(t.Context(), image, mockPreheatToken))
+				assert.NoError(f.PreheatImage(t.Context(), image, mockPreheatToken))
 				second, err := f.StatPreheat(mockChainID)
 				assert.NoError(err)
 				assert.Equal(PreheatStateRunning, second.State)
@@ -245,8 +250,8 @@ func TestFileSystem_Preheat(t *testing.T) {
 				assert := assert.New(t)
 				other := *image
 				other.ChainID = "sha256:" + mockOtherID
-				assert.NoError(f.Preheat(t.Context(), image, mockPreheatCredential))
-				assert.ErrorIs(f.Preheat(t.Context(), &other, mockPreheatCredential), errdefs.ErrResourceExhausted)
+				assert.NoError(f.PreheatImage(t.Context(), image, mockPreheatCredential))
+				assert.ErrorIs(f.PreheatImage(t.Context(), &other, mockPreheatCredential), errdefs.ErrResourceExhausted)
 
 				assert.Eventually(func() bool {
 					preheat, err := f.StatPreheat(mockChainID)
@@ -254,7 +259,7 @@ func TestFileSystem_Preheat(t *testing.T) {
 				}, time.Second, time.Millisecond)
 
 				assert.Eventually(func() bool {
-					return f.Preheat(t.Context(), &other, mockPreheatCredential) == nil
+					return f.PreheatImage(t.Context(), &other, mockPreheatCredential) == nil
 				}, time.Second, time.Millisecond)
 				assert.Eventually(func() bool {
 					preheat, err := f.StatPreheat(other.ChainID)
@@ -274,7 +279,7 @@ func TestFileSystem_Preheat(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image) {
 				assert := assert.New(t)
-				assert.NoError(f.Preheat(t.Context(), image, mockPreheatCredential))
+				assert.NoError(f.PreheatImage(t.Context(), image, mockPreheatCredential))
 				assert.Eventually(func() bool {
 					preheat, err := f.StatPreheat(mockChainID)
 					return err == nil && preheat.State == PreheatStateFailed
@@ -304,7 +309,7 @@ func TestFileSystem_Preheat(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image) {
 				assert := assert.New(t)
-				assert.NoError(f.Preheat(t.Context(), image, mockPreheatCredential))
+				assert.NoError(f.PreheatImage(t.Context(), image, mockPreheatCredential))
 				assert.Eventually(func() bool {
 					preheat, err := f.StatPreheat(mockChainID)
 					return err == nil && preheat.State == PreheatStateFailed
@@ -324,7 +329,7 @@ func TestFileSystem_Preheat(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image) {
 				assert := assert.New(t)
-				assert.NoError(f.Preheat(t.Context(), image, mockPreheatCredential))
+				assert.NoError(f.PreheatImage(t.Context(), image, mockPreheatCredential))
 				assert.Eventually(func() bool {
 					preheat, err := f.StatPreheat(mockChainID)
 					return err == nil && preheat.State == PreheatStateFailed
@@ -344,7 +349,7 @@ func TestFileSystem_Preheat(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, image *Image) {
 				assert := assert.New(t)
 				assert.NoError(os.Remove(filepath.Join(image.SnapshotFSDir, "image", bootstrapFile)))
-				assert.NoError(f.Preheat(t.Context(), image, mockPreheatCredential))
+				assert.NoError(f.PreheatImage(t.Context(), image, mockPreheatCredential))
 				assert.Eventually(func() bool {
 					preheat, err := f.StatPreheat(mockChainID)
 					return err == nil && preheat.State == PreheatStateFailed
@@ -380,7 +385,7 @@ func TestFileSystem_Preheat(t *testing.T) {
 				}
 				f.preheater.mu.Unlock()
 
-				assert.NoError(f.Preheat(t.Context(), image, mockPreheatCredential))
+				assert.NoError(f.PreheatImage(t.Context(), image, mockPreheatCredential))
 				assert.Eventually(func() bool {
 					preheat, err := f.StatPreheat(mockChainID)
 					return err == nil && preheat.State == PreheatStateSucceeded
@@ -396,7 +401,7 @@ func TestFileSystem_Preheat(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, image *Image) {
 				assert := assert.New(t)
 				image.ChainID = "foo"
-				assert.ErrorIs(f.Preheat(t.Context(), image, mockPreheatCredential), errdefs.ErrInvalidArgument)
+				assert.ErrorIs(f.PreheatImage(t.Context(), image, mockPreheatCredential), errdefs.ErrInvalidArgument)
 			},
 		},
 		{
@@ -405,7 +410,7 @@ func TestFileSystem_Preheat(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, image *Image) {
 				assert := assert.New(t)
 				image.Ref = mockInvalidRef
-				assert.Error(f.Preheat(t.Context(), image, mockPreheatCredential))
+				assert.Error(f.PreheatImage(t.Context(), image, mockPreheatCredential))
 				assert.NoDirExists(f.cfg.Load().PreheatRuntimeDir(mockID))
 			},
 		},
@@ -416,7 +421,7 @@ func TestFileSystem_Preheat(t *testing.T) {
 				assert := assert.New(t)
 				ctx, cancel := context.WithCancel(t.Context())
 				cancel()
-				assert.ErrorIs(f.Preheat(ctx, image, mockPreheatCredential), context.Canceled)
+				assert.ErrorIs(f.PreheatImage(ctx, image, mockPreheatCredential), context.Canceled)
 				_, err := f.StatPreheat(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
@@ -426,10 +431,8 @@ func TestFileSystem_Preheat(t *testing.T) {
 			mock: func(m *systemdmocks.MockSystemdMockRecorder, f *fileSystem) {},
 			expect: func(t *testing.T, f *fileSystem, image *Image) {
 				assert := assert.New(t)
-				ctx, cancel := context.WithCancel(t.Context())
-				cancel()
-				f.preheater.run(ctx)
-				assert.ErrorIs(f.Preheat(t.Context(), image, mockPreheatCredential), errdefs.ErrUnavailable)
+				f.Stop()
+				assert.ErrorIs(f.PreheatImage(t.Context(), image, mockPreheatCredential), errdefs.ErrUnavailable)
 			},
 		},
 	}
@@ -446,16 +449,7 @@ func TestFileSystem_Preheat(t *testing.T) {
 			t.Cleanup(func() { preheatPollInterval = prevPollInterval })
 			tc.mock(mockSystemd.EXPECT(), f)
 			if tc.running {
-				ctx, cancel := context.WithCancel(t.Context())
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					f.preheater.run(ctx)
-				}()
-				t.Cleanup(func() {
-					cancel()
-					<-done
-				})
+				t.Cleanup(f.Stop)
 			}
 
 			tc.expect(t, f, image)
@@ -463,7 +457,7 @@ func TestFileSystem_Preheat(t *testing.T) {
 	}
 }
 
-func TestPreheater_startUnit(t *testing.T) {
+func TestPreheater_startJob(t *testing.T) {
 	tests := []struct {
 		name   string
 		mock   func(m *systemdmocks.MockSystemdMockRecorder, started *atomic.Pointer[systemd.Unit])
@@ -484,7 +478,7 @@ func TestPreheater_startUnit(t *testing.T) {
 				ref, err := registry.ParseReference(image.Ref)
 				assert.NoError(err)
 
-				assert.NoError(f.preheater.startUnit(t.Context(), cfg, daemonID(mockID), image, ref, mockPreheatCredential, dir))
+				assert.NoError(f.preheater.startJob(t.Context(), cfg, daemonID(mockID), image, ref, mockPreheatCredential, dir))
 				assert.FileExists(filepath.Join(cfg.CacheDir(), mockBlobID+config.CacheBlobMetaSuffix))
 
 				rendered, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
@@ -525,7 +519,7 @@ func TestPreheater_startUnit(t *testing.T) {
 				ref, err := registry.ParseReference(image.Ref)
 				assert.NoError(err)
 
-				assert.NoError(f.preheater.startUnit(t.Context(), cfg, daemonID(mockID), image, ref, mockPreheatToken, dir))
+				assert.NoError(f.preheater.startJob(t.Context(), cfg, daemonID(mockID), image, ref, mockPreheatToken, dir))
 				rendered, err := os.ReadFile(filepath.Join(dir, "config.yaml"))
 				assert.NoError(err)
 				assert.Contains(string(rendered), "registry_token: token")
@@ -699,7 +693,7 @@ func TestFileSystem_StatPreheat(t *testing.T) {
 	}
 }
 
-func TestPreheater_cleanup(t *testing.T) {
+func TestPreheater_cleanupStale(t *testing.T) {
 	tests := []struct {
 		name   string
 		mock   func(m *systemdmocks.MockSystemdMockRecorder)
@@ -709,7 +703,7 @@ func TestPreheater_cleanup(t *testing.T) {
 			name: "nothing left by a previous run",
 			mock: func(m *systemdmocks.MockSystemdMockRecorder) {},
 			expect: func(t *testing.T, f *fileSystem) {
-				f.preheater.cleanup(t.Context())
+				f.preheater.cleanupStale(t.Context())
 			},
 		},
 		{
@@ -729,7 +723,7 @@ func TestPreheater_cleanup(t *testing.T) {
 				assert.NoError(os.MkdirAll(cfg.PreheatRuntimeDir(mockOtherID), 0o700))
 				assert.NoError(os.MkdirAll(filepath.Join(cfg.PreheatRuntimesDir(), "foo"), 0o700))
 
-				f.preheater.cleanup(t.Context())
+				f.preheater.cleanupStale(t.Context())
 				assert.NoDirExists(cfg.PreheatRuntimeDir(mockID))
 				assert.NoDirExists(cfg.PreheatRuntimeDir(mockOtherID))
 				assert.DirExists(filepath.Join(cfg.PreheatRuntimesDir(), "foo"))
@@ -745,7 +739,7 @@ func TestPreheater_cleanup(t *testing.T) {
 				cfg := f.cfg.Load()
 				assert.NoError(os.MkdirAll(cfg.PreheatRuntimeDir(mockID), 0o700))
 
-				f.preheater.cleanup(t.Context())
+				f.preheater.cleanupStale(t.Context())
 				assert.NoDirExists(cfg.PreheatRuntimeDir(mockID))
 			},
 		},

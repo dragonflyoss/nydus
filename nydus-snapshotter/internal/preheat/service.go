@@ -76,7 +76,7 @@ func (s *Service) PreheatImage(ctx context.Context, req *nydussnapshotterv1.Preh
 		return nil, errgrpc.ToGRPC(err)
 	}
 
-	if err := s.fileSystem.Preheat(ctx, image, credential); err != nil {
+	if err := s.fileSystem.PreheatImage(ctx, image, credential); err != nil {
 		return nil, errgrpc.ToGRPC(err)
 	}
 

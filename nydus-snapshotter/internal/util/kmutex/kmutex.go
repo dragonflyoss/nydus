@@ -14,10 +14,6 @@
    limitations under the License.
 */
 
-// Package kmutex provides synchronization primitives to lock/unlock resource by unique key.
-//
-// It is copied from containerd v2.2.10 internal/kmutex, which is not importable,
-// refer to https://github.com/containerd/containerd/tree/v2.2.10/internal/kmutex.
 package kmutex
 
 import (

@@ -29,37 +29,30 @@ import (
 )
 
 const (
-	// endpointMetrics answers 200 once the daemon serves requests.
-	endpointMetrics = "/metrics"
-
-	// endpointDaemon describes the daemon. The path carries the API version,
-	// so a daemon of another API version answers it with 404.
-	endpointDaemon = "/api/v1/daemon"
-
-	// endpointBackendAuthBasic replaces the registry backend's basic
-	// credentials.
-	endpointBackendAuthBasic = "/api/v1/backend/auth/basic"
-
 	// CapabilityBackendAuthBasic is the capability of a daemon whose basic
-	// credentials UpdateAuth can replace.
+	// credentials UpdateBasicAuth can replace.
 	CapabilityBackendAuthBasic = "backend_auth_basic"
-
-	// requestTimeout bounds one API request.
-	requestTimeout = 5 * time.Second
-
-	// maxErrorBody bounds how much of an error answer is read.
-	maxErrorBody = 4096
-
-	// maxMetricsBody bounds how much of the metrics is read.
-	maxMetricsBody = 8 << 20
-
-	// maxInfoBody bounds how much of the daemon's description is read.
-	maxInfoBody = 64 << 10
 )
 
-// Info describes a daemon, the answer of GET /api/v1/daemon. The daemon only
-// ever adds fields and capabilities, so unknown ones are ignored.
-type Info struct {
+const (
+	// metricsPath is the path that answers 200 once the daemon serves requests.
+	metricsPath = "/metrics"
+
+	// daemonPath is the path describing the daemon. It carries the API version,
+	// so a daemon of another API version answers it with 404.
+	daemonPath = "/api/v1/daemon"
+
+	// basicAuthPath is the path replacing the registry backend's basic
+	// credentials.
+	basicAuthPath = "/api/v1/backend/auth/basic"
+
+	// defaultRequestTimeout is the default timeout for one API request.
+	defaultRequestTimeout = 5 * time.Second
+)
+
+// Daemon describes a daemon, the response of GET /api/v1/daemon. The daemon
+// only ever adds fields and capabilities, so unknown ones are ignored.
+type Daemon struct {
 	// Version is the nydus version of the daemon.
 	Version string `json:"version"`
 
@@ -74,24 +67,33 @@ type Info struct {
 	Capabilities []string `json:"capabilities"`
 }
 
+// basicAuthRequest is the request body of PUT /api/v1/backend/auth/basic.
+type basicAuthRequest struct {
+	// Username is the registry username.
+	Username string `json:"username"`
+
+	// Password is the registry password.
+	Password string `json:"password"`
+}
+
 // Client talks to a nydus daemon's API server over its unix socket.
 type Client interface {
-	// Info returns the daemon's build, process and capabilities.
+	// GetDaemon returns the daemon's build, process and capabilities.
 	// errdefs.ErrNotImplemented means the daemon does not serve this API
 	// version.
-	Info(ctx context.Context) (*Info, error)
+	GetDaemon(ctx context.Context) (*Daemon, error)
 
-	// Ready returns nil once the daemon answers GET /metrics with 200.
-	Ready(ctx context.Context) error
+	// CheckHealth returns nil once the daemon answers GET /metrics with 200.
+	CheckHealth(ctx context.Context) error
 
-	// Metrics returns the daemon's Prometheus metric families by name.
-	Metrics(ctx context.Context) (map[string]*dto.MetricFamily, error)
+	// GetMetrics returns the daemon's Prometheus metric families by name.
+	GetMetrics(ctx context.Context) (map[string]*dto.MetricFamily, error)
 
-	// UpdateAuth replaces the registry backend's basic credentials with
+	// UpdateBasicAuth replaces the registry backend's basic credentials with
 	// auth, the base64 username:password a daemon config carries.
 	// errdefs.ErrNotImplemented means the daemon has no such route or no
 	// registry backend.
-	UpdateAuth(ctx context.Context, auth string) error
+	UpdateBasicAuth(ctx context.Context, auth string) error
 }
 
 // client is the HTTP over unix socket Client.
@@ -102,10 +104,10 @@ type client struct {
 
 // NewClient returns a client of the daemon API listening on socketPath.
 func NewClient(socketPath string) Client {
-	dialer := &net.Dialer{}
+	var dialer net.Dialer
 	return &client{
 		http: &http.Client{
-			Timeout: requestTimeout,
+			Timeout: defaultRequestTimeout,
 			Transport: &http.Transport{
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 					return dialer.DialContext(ctx, "unix", socketPath)
@@ -116,44 +118,56 @@ func NewClient(socketPath string) Client {
 	}
 }
 
-// Info returns the daemon's build, process and capabilities.
+// GetDaemon returns the daemon's build, process and capabilities.
 // errdefs.ErrNotImplemented means the daemon does not serve this API version.
-func (c *client) Info(ctx context.Context) (*Info, error) {
-	var info Info
-	if err := c.do(ctx, http.MethodGet, endpointDaemon, nil, http.StatusOK, func(body io.Reader) error {
-		return json.NewDecoder(io.LimitReader(body, maxInfoBody)).Decode(&info)
-	}); err != nil {
+func (c *client) GetDaemon(ctx context.Context) (*Daemon, error) {
+	resp, err := c.do(ctx, http.MethodGet, daemonPath, http.NoBody)
+	if err != nil {
 		return nil, err
 	}
+	defer resp.Body.Close()
 
-	return &info, nil
+	var daemon Daemon
+	if err := json.NewDecoder(resp.Body).Decode(&daemon); err != nil {
+		return nil, fmt.Errorf("%s %s: decode response: %w", http.MethodGet, daemonPath, err)
+	}
+
+	return &daemon, nil
 }
 
-// Ready returns nil once the daemon answers GET /metrics with 200.
-func (c *client) Ready(ctx context.Context) error {
-	return c.do(ctx, http.MethodGet, endpointMetrics, nil, http.StatusOK, nil)
-}
-
-// Metrics returns the daemon's Prometheus metric families by name.
-func (c *client) Metrics(ctx context.Context) (map[string]*dto.MetricFamily, error) {
-	var families map[string]*dto.MetricFamily
-	if err := c.do(ctx, http.MethodGet, endpointMetrics, nil, http.StatusOK, func(body io.Reader) error {
-		parser := expfmt.NewTextParser(model.UTF8Validation)
-		var err error
-		families, err = parser.TextToMetricFamilies(io.LimitReader(body, maxMetricsBody))
+// CheckHealth returns nil once the daemon answers GET /metrics with 200.
+func (c *client) CheckHealth(ctx context.Context) error {
+	resp, err := c.do(ctx, http.MethodGet, metricsPath, http.NoBody)
+	if err != nil {
 		return err
-	}); err != nil {
+	}
+	defer resp.Body.Close()
+
+	return nil
+}
+
+// GetMetrics returns the daemon's Prometheus metric families by name.
+func (c *client) GetMetrics(ctx context.Context) (map[string]*dto.MetricFamily, error) {
+	resp, err := c.do(ctx, http.MethodGet, metricsPath, http.NoBody)
+	if err != nil {
 		return nil, err
+	}
+	defer resp.Body.Close()
+
+	parser := expfmt.NewTextParser(model.UTF8Validation)
+	families, err := parser.TextToMetricFamilies(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("%s %s: decode response: %w", http.MethodGet, metricsPath, err)
 	}
 
 	return families, nil
 }
 
-// UpdateAuth replaces the registry backend's basic credentials with auth,
+// UpdateBasicAuth replaces the registry backend's basic credentials with auth,
 // the base64 username:password a daemon config carries.
 // errdefs.ErrNotImplemented means the daemon has no such route or no
 // registry backend.
-func (c *client) UpdateAuth(ctx context.Context, auth string) error {
+func (c *client) UpdateBasicAuth(ctx context.Context, auth string) error {
 	// The API takes the user name and the password apart.
 	decoded, err := base64.StdEncoding.DecodeString(auth)
 	if err != nil {
@@ -166,65 +180,67 @@ func (c *client) UpdateAuth(ctx context.Context, auth string) error {
 		return fmt.Errorf("auth is not base64 of a UTF-8 username:password: %w", errdefs.ErrInvalidArgument)
 	}
 
-	body, err := json.Marshal(struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-	}{Username: username, Password: password})
+	body, err := json.Marshal(basicAuthRequest{
+		Username: username,
+		Password: password,
+	})
 	if err != nil {
 		return err
 	}
 
-	return c.do(ctx, http.MethodPut, endpointBackendAuthBasic, body, http.StatusNoContent, nil)
+	resp, err := c.do(ctx, http.MethodPut, basicAuthPath, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	return nil
 }
 
-// do sends a request, checks that the answer has statusCode and, when read
-// is given, hands it the body of such an answer.
-func (c *client) do(ctx context.Context, method, path string, body []byte, statusCode int, read func(body io.Reader) error) error {
-	req, err := http.NewRequestWithContext(ctx, method, "http://nydusd"+path, bytes.NewReader(body))
+// do sends a request over the daemon unix socket and returns the response when
+// the status is 2xx. On error, the response body is already closed.
+func (c *client) do(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, "http://unix"+path, body)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	if body != nil {
+	if body != http.NoBody {
 		req.Header.Set("Content-Type", "application/json")
 	}
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("%s %s: %w", method, path, err)
+		return nil, fmt.Errorf("%s %s: %w", method, path, err)
+	}
+
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		return resp, nil
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == statusCode {
-		if read == nil {
-			return nil
-		}
-
-		if err := read(resp.Body); err != nil {
-			return fmt.Errorf("%s %s: read answer: %w", method, path, err)
-		}
-
-		return nil
-	}
-
-	var answer struct {
+	// A body that fails to read still leaves the status to report.
+	data, _ := io.ReadAll(resp.Body)
+	var errResp struct {
 		Message string `json:"message"`
 	}
-	// A body that fails to read still leaves the status to report.
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
-	if json.Unmarshal(data, &answer) != nil || answer.Message == "" {
-		answer.Message = string(bytes.TrimSpace(data))
+	if err := json.Unmarshal(data, &errResp); err != nil || errResp.Message == "" {
+		errResp.Message = string(bytes.TrimSpace(data))
 	}
 
-	err = fmt.Errorf("%s %s: %s: %s", method, path, resp.Status, answer.Message)
+	err = fmt.Errorf("%s %s: %s", method, path, resp.Status)
+	if errResp.Message != "" {
+		err = fmt.Errorf("%w: %s", err, errResp.Message)
+	}
+
 	switch resp.StatusCode {
 	case http.StatusNotFound:
-		return fmt.Errorf("%w: %w", err, errdefs.ErrNotImplemented)
+		return nil, fmt.Errorf("%w: %w", err, errdefs.ErrNotImplemented)
 	case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
-		return fmt.Errorf("%w: %w", err, errdefs.ErrInvalidArgument)
+		return nil, fmt.Errorf("%w: %w", err, errdefs.ErrInvalidArgument)
 	case http.StatusForbidden:
-		return fmt.Errorf("%w: %w", err, errdefs.ErrPermissionDenied)
+		return nil, fmt.Errorf("%w: %w", err, errdefs.ErrPermissionDenied)
 	default:
-		return err
+		return nil, err
 	}
 }

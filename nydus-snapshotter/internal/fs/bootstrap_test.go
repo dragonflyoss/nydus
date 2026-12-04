@@ -177,7 +177,7 @@ func TestNewBootstrapLayer(t *testing.T) {
 	}
 }
 
-func TestBootstrapLayer_linkDaemonBootstrap(t *testing.T) {
+func TestBootstrapLayer_linkBootstrapTo(t *testing.T) {
 	tests := []struct {
 		name        string
 		existed     bool
@@ -313,14 +313,14 @@ func TestBootstrapLayer_linkDaemonBootstrap(t *testing.T) {
 
 			layer, err := NewBootstrapLayer(fsDir)
 			if err == nil {
-				err = layer.linkDaemonBootstrap(dst)
+				err = layer.linkBootstrapTo(dst)
 			}
 			tc.expect(t, src, dst, err)
 		})
 	}
 }
 
-func TestBootstrapLayer_linkCacheBlobMetas(t *testing.T) {
+func TestBootstrapLayer_linkBlobMetasTo(t *testing.T) {
 	tests := []struct {
 		name   string
 		cached map[string]string
@@ -373,7 +373,7 @@ func TestBootstrapLayer_linkCacheBlobMetas(t *testing.T) {
 
 			layer, err := NewBootstrapLayer(fsDir)
 			assert.NoError(t, err)
-			tc.expect(t, cacheDir, layer.linkCacheBlobMetas(cacheDir, tc.blobs))
+			tc.expect(t, cacheDir, layer.linkBlobMetasTo(cacheDir, tc.blobs))
 		})
 	}
 }

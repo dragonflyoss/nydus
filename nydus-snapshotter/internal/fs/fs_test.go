@@ -30,7 +30,6 @@ import (
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
 	drivermocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs/driver/mocks"
 	keychainmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain/mocks"
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kmutex"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd"
 	nydusdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd/mocks"
@@ -38,6 +37,7 @@ import (
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd"
 	systemdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd/mocks"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/util/kmutex"
 )
 
 var (
@@ -57,7 +57,7 @@ var (
 
 	mockRotatedCredential = "dXNlcjpyb3RhdGVk"
 
-	mockDaemonInfo = &nydusd.Info{
+	mockDaemonInfo = &nydusd.Daemon{
 		Version:      "3.0.0",
 		GitCommit:    "1a2b3c4d5",
 		PID:          42,
@@ -66,6 +66,7 @@ var (
 
 	mockRecord = &store.Daemon{
 		ChainID:      mockChainID,
+		State:        store.DaemonStateRunning,
 		ImageRef:     "registry.example.com/team/app",
 		Unit:         mockUnit,
 		SocketPath:   "/run/nydus-snapshotter/nydusd/ab.sock",
@@ -76,6 +77,7 @@ var (
 
 	mockOtherRecord = &store.Daemon{
 		ChainID:      "sha256:" + mockOtherID,
+		State:        store.DaemonStateRunning,
 		ImageRef:     "registry.example.com/team/other",
 		Unit:         mockOtherUnit,
 		SocketPath:   "/run/nydus-snapshotter/nydusd/cd.sock",
@@ -223,7 +225,7 @@ func TestNew(t *testing.T) {
 	}
 }
 
-func TestFileSystem_Mount(t *testing.T) {
+func TestFileSystem_MountImage(t *testing.T) {
 	tests := []struct {
 		name   string
 		mock   func(ms *systemdmocks.MockSystemdMockRecorder, mk *keychainmocks.MockKeychainMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, f *fileSystem, mounted *atomic.Bool, started *atomic.Pointer[systemd.Unit])
@@ -241,23 +243,24 @@ func TestFileSystem_Mount(t *testing.T) {
 					mounted.Store(true)
 					return nil
 				}).Times(1)
-				mc.Ready(gomock.Any()).Return(nil).Times(1)
-				mc.Info(gomock.Any()).Return(mockDaemonInfo, nil).Times(1)
+				mc.CheckHealth(gomock.Any()).Return(nil).Times(1)
+				mc.GetDaemon(gomock.Any()).Return(mockDaemonInfo, nil).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
 				cfg := f.cfg.Load()
 				id := mockID
-				starts, failures := testutil.ToFloat64(metrics.DaemonStartsTotal), testutil.ToFloat64(metrics.DaemonStartFailuresTotal)
-				mountpoint, err := f.Mount(t.Context(), image)
+				starts, failures := testutil.ToFloat64(metrics.DaemonStartCount), testutil.ToFloat64(metrics.DaemonStartFailureCount)
+				mountpoint, err := f.MountImage(t.Context(), image)
 				assert.NoError(err)
 				assert.Equal(filepath.Join(cfg.DaemonRootDir(id), "mnt"), mountpoint)
-				assert.Equal(starts+1, testutil.ToFloat64(metrics.DaemonStartsTotal))
-				assert.Equal(failures, testutil.ToFloat64(metrics.DaemonStartFailuresTotal))
+				assert.Equal(starts+1, testutil.ToFloat64(metrics.DaemonStartCount))
+				assert.Equal(failures, testutil.ToFloat64(metrics.DaemonStartFailureCount))
 
 				record, err := f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 				assert.Equal([]string{mockBlobID}, record.Blobs)
+				assert.Equal(store.DaemonStateRunning, record.State)
 				assert.Equal(mockDaemonInfo.Version, record.Version)
 				assert.Equal(mockDaemonInfo.Capabilities, record.Capabilities)
 				assert.FileExists(record.BootstrapPath)
@@ -294,53 +297,13 @@ func TestFileSystem_Mount(t *testing.T) {
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, mk *keychainmocks.MockKeychainMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, f *fileSystem, mounted *atomic.Bool, started *atomic.Pointer[systemd.Unit]) {
 				mounted.Store(true)
 				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
-				mc.Ready(gomock.Any()).Return(nil).Times(1)
-				mc.Info(gomock.Any()).Return(mockDaemonInfo, nil).Times(1)
+				mc.CheckHealth(gomock.Any()).Return(nil).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				_, err := f.Mount(t.Context(), image)
+				mountpoint, err := f.MountImage(t.Context(), image)
 				assert.NoError(err)
-				record, err := f.store.GetDaemon(mockChainID)
-				assert.NoError(err)
-				assert.Equal(mockUnit, record.Unit)
-				assert.Equal(mockDaemonInfo.Version, record.Version)
-			},
-		},
-		{
-			name: "reuse a recorded daemon without asking it again",
-			mock: func(ms *systemdmocks.MockSystemdMockRecorder, mk *keychainmocks.MockKeychainMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, f *fileSystem, mounted *atomic.Bool, started *atomic.Pointer[systemd.Unit]) {
-				mounted.Store(true)
-				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
-				mc.Ready(gomock.Any()).Return(nil).Times(1)
-			},
-			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
-				assert := assert.New(t)
-				assert.NoError(f.store.PutDaemon(&store.Daemon{ChainID: mockChainID, Unit: mockUnit, Version: "2.9.0"}))
-				_, err := f.Mount(t.Context(), image)
-				assert.NoError(err)
-				record, err := f.store.GetDaemon(mockChainID)
-				assert.NoError(err)
-				assert.Equal("2.9.0", record.Version)
-			},
-		},
-		{
-			name: "complete the record of a running daemon whose version is unknown",
-			mock: func(ms *systemdmocks.MockSystemdMockRecorder, mk *keychainmocks.MockKeychainMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, f *fileSystem, mounted *atomic.Bool, started *atomic.Pointer[systemd.Unit]) {
-				mounted.Store(true)
-				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
-				mc.Ready(gomock.Any()).Return(nil).Times(1)
-				mc.Info(gomock.Any()).Return(mockDaemonInfo, nil).Times(1)
-			},
-			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
-				assert := assert.New(t)
-				assert.NoError(f.store.PutDaemon(&store.Daemon{ChainID: mockChainID, Unit: mockUnit}))
-				_, err := f.Mount(t.Context(), image)
-				assert.NoError(err)
-				record, err := f.store.GetDaemon(mockChainID)
-				assert.NoError(err)
-				assert.Equal(mockDaemonInfo.Version, record.Version)
-				assert.Equal(mockDaemonInfo.Capabilities, record.Capabilities)
+				assert.Equal(filepath.Join(f.cfg.Load().DaemonRootDir(mockID), "mnt"), mountpoint)
 			},
 		},
 		{
@@ -354,13 +317,13 @@ func TestFileSystem_Mount(t *testing.T) {
 					mounted.Store(true)
 					return nil
 				}).Times(1)
-				mc.Ready(gomock.Any()).Return(nil).Times(1)
-				mc.Info(gomock.Any()).Return(nil, fmt.Errorf("GET /api/v1/daemon: %w", errdefs.ErrNotImplemented)).Times(1)
+				mc.CheckHealth(gomock.Any()).Return(nil).Times(1)
+				mc.GetDaemon(gomock.Any()).Return(nil, fmt.Errorf("GET /api/v1/daemon: %w", errdefs.ErrNotImplemented)).Times(1)
 				ms.StopUnit(gomock.Any(), mockUnit).Return(nil).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.ErrorIs(err, errdefs.ErrFailedPrecondition)
 				assert.NotErrorIs(err, errdefs.ErrNotImplemented)
 				assert.ErrorContains(err, "must be of one release")
@@ -373,11 +336,11 @@ func TestFileSystem_Mount(t *testing.T) {
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, mk *keychainmocks.MockKeychainMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, f *fileSystem, mounted *atomic.Bool, started *atomic.Pointer[systemd.Unit]) {
 				mounted.Store(true)
 				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
-				mc.Ready(gomock.Any()).Return(errors.New("busy")).Times(1)
+				mc.CheckHealth(gomock.Any()).Return(errors.New("busy")).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.ErrorIs(err, errdefs.ErrUnavailable)
 			},
 		},
@@ -389,11 +352,11 @@ func TestFileSystem_Mount(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				starts := testutil.ToFloat64(metrics.DaemonStartsTotal)
-				_, err := f.Mount(t.Context(), image)
+				starts := testutil.ToFloat64(metrics.DaemonStartCount)
+				_, err := f.MountImage(t.Context(), image)
 				assert.ErrorIs(err, errdefs.ErrUnavailable)
 				assert.NoDirExists(f.cfg.Load().DaemonRootDir(mockID))
-				assert.Equal(starts, testutil.ToFloat64(metrics.DaemonStartsTotal))
+				assert.Equal(starts, testutil.ToFloat64(metrics.DaemonStartCount))
 			},
 		},
 		{
@@ -405,7 +368,7 @@ func TestFileSystem_Mount(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
 				image.Ref = mockInvalidRef
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.Error(err)
 				assert.NoDirExists(f.cfg.Load().DaemonRootDir(mockID))
 			},
@@ -422,11 +385,11 @@ func TestFileSystem_Mount(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				starts, failures := testutil.ToFloat64(metrics.DaemonStartsTotal), testutil.ToFloat64(metrics.DaemonStartFailuresTotal)
-				_, err := f.Mount(t.Context(), image)
+				starts, failures := testutil.ToFloat64(metrics.DaemonStartCount), testutil.ToFloat64(metrics.DaemonStartFailureCount)
+				_, err := f.MountImage(t.Context(), image)
 				assert.ErrorContains(err, "job failed, see journalctl -u "+mockUnit)
-				assert.Equal(starts+1, testutil.ToFloat64(metrics.DaemonStartsTotal))
-				assert.Equal(failures+1, testutil.ToFloat64(metrics.DaemonStartFailuresTotal))
+				assert.Equal(starts+1, testutil.ToFloat64(metrics.DaemonStartCount))
+				assert.Equal(failures+1, testutil.ToFloat64(metrics.DaemonStartFailureCount))
 				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
@@ -443,7 +406,7 @@ func TestFileSystem_Mount(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.ErrorContains(err, "is not mounted")
 				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
@@ -460,12 +423,12 @@ func TestFileSystem_Mount(t *testing.T) {
 					mounted.Store(true)
 					return nil
 				}).Times(1)
-				mc.Ready(gomock.Any()).Return(errors.New("foo")).Times(1)
+				mc.CheckHealth(gomock.Any()).Return(errors.New("foo")).Times(1)
 				ms.StopUnit(gomock.Any(), mockUnit).Return(nil).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.ErrorContains(err, "reported ready but is not: foo")
 				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
@@ -484,7 +447,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert.NoError(f.daemonLocker.Lock(t.Context(), id))
 				defer f.daemonLocker.Unlock(id)
 
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.ErrorIs(err, context.DeadlineExceeded)
 				assert.ErrorContains(err, "lock daemon")
 			},
@@ -506,8 +469,8 @@ func TestFileSystem_Mount(t *testing.T) {
 					mounted.Store(true)
 					return nil
 				}).Times(1)
-				mc.Ready(gomock.Any()).Return(nil).AnyTimes()
-				mc.Info(gomock.Any()).Return(mockDaemonInfo, nil).Times(1)
+				mc.CheckHealth(gomock.Any()).Return(nil).AnyTimes()
+				mc.GetDaemon(gomock.Any()).Return(mockDaemonInfo, nil).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
@@ -515,7 +478,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				errs := make(chan error, 50)
 				for range 50 {
 					wg.Go(func() {
-						_, err := f.Mount(t.Context(), image)
+						_, err := f.MountImage(t.Context(), image)
 						errs <- err
 					})
 				}
@@ -533,7 +496,7 @@ func TestFileSystem_Mount(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
 				image.ChainID = "sha512:" + strings.Repeat("ab", 64)
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.ErrorIs(err, errdefs.ErrInvalidArgument)
 			},
 		},
@@ -544,7 +507,7 @@ func TestFileSystem_Mount(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.EqualError(err, "wait for unit "+mockUnit+" to settle: foo")
 			},
 		},
@@ -553,7 +516,7 @@ func TestFileSystem_Mount(t *testing.T) {
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, mk *keychainmocks.MockKeychainMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, f *fileSystem, mounted *atomic.Bool, started *atomic.Pointer[systemd.Unit]) {
 				mounted.Store(true)
 				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
-				mc.Ready(gomock.Any()).DoAndReturn(func(ctx context.Context) error {
+				mc.CheckHealth(gomock.Any()).DoAndReturn(func(ctx context.Context) error {
 					<-ctx.Done()
 					return ctx.Err()
 				}).Times(1)
@@ -562,73 +525,10 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert := assert.New(t)
 				ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 				defer cancel()
-				_, err := f.Mount(ctx, image)
+				_, err := f.MountImage(ctx, image)
 				assert.ErrorIs(err, context.DeadlineExceeded)
 				assert.ErrorContains(err, "check daemon "+mockUnit)
 				assert.NotErrorIs(err, errdefs.ErrUnavailable)
-			},
-		},
-		{
-			name: "running daemon whose image reference is invalid",
-			mock: func(ms *systemdmocks.MockSystemdMockRecorder, mk *keychainmocks.MockKeychainMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, f *fileSystem, mounted *atomic.Bool, started *atomic.Pointer[systemd.Unit]) {
-				mounted.Store(true)
-				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
-				mc.Ready(gomock.Any()).Return(nil).Times(1)
-			},
-			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
-				assert := assert.New(t)
-				image.Ref = mockInvalidRef
-				_, err := f.Mount(t.Context(), image)
-				assert.Error(err)
-				_, err = f.store.GetDaemon(mockChainID)
-				assert.ErrorIs(err, errdefs.ErrNotFound)
-			},
-		},
-		{
-			name: "running daemon whose bootstrap layer is gone",
-			mock: func(ms *systemdmocks.MockSystemdMockRecorder, mk *keychainmocks.MockKeychainMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, f *fileSystem, mounted *atomic.Bool, started *atomic.Pointer[systemd.Unit]) {
-				mounted.Store(true)
-				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
-				mc.Ready(gomock.Any()).Return(nil).Times(1)
-			},
-			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
-				assert := assert.New(t)
-				assert.NoError(os.RemoveAll(image.SnapshotFSDir))
-				_, err := f.Mount(t.Context(), image)
-				assert.ErrorIs(err, os.ErrNotExist)
-				_, err = f.store.GetDaemon(mockChainID)
-				assert.ErrorIs(err, errdefs.ErrNotFound)
-			},
-		},
-		{
-			name: "running daemon that cannot be identified",
-			mock: func(ms *systemdmocks.MockSystemdMockRecorder, mk *keychainmocks.MockKeychainMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, f *fileSystem, mounted *atomic.Bool, started *atomic.Pointer[systemd.Unit]) {
-				mounted.Store(true)
-				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
-				mc.Ready(gomock.Any()).Return(nil).Times(1)
-				mc.Info(gomock.Any()).Return(nil, errors.New("foo")).Times(1)
-			},
-			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
-				assert := assert.New(t)
-				_, err := f.Mount(t.Context(), image)
-				assert.EqualError(err, "identify daemon "+mockUnit+": foo")
-				_, err = f.store.GetDaemon(mockChainID)
-				assert.ErrorIs(err, errdefs.ErrNotFound)
-			},
-		},
-		{
-			name: "running daemon whose record cannot be read",
-			mock: func(ms *systemdmocks.MockSystemdMockRecorder, mk *keychainmocks.MockKeychainMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, f *fileSystem, mounted *atomic.Bool, started *atomic.Pointer[systemd.Unit]) {
-				mounted.Store(true)
-				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
-				mc.Ready(gomock.Any()).Return(nil).Times(1)
-			},
-			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
-				assert := assert.New(t)
-				assert.NoError(f.store.Close())
-				_, err := f.Mount(t.Context(), image)
-				assert.Error(err)
-				assert.NotErrorIs(err, errdefs.ErrNotFound)
 			},
 		},
 		{
@@ -644,7 +544,7 @@ func TestFileSystem_Mount(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.EqualError(err, "foo")
 				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
@@ -662,7 +562,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert := assert.New(t)
 				socket := f.cfg.Load().DaemonSocketPath(mockID)
 				assert.NoError(os.MkdirAll(filepath.Join(socket, "child"), 0o700))
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.ErrorContains(err, "remove stale api socket")
 				assert.NoDirExists(socket)
 			},
@@ -681,7 +581,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				dir := cfg.DaemonRuntimeDir(mockID)
 				assert.NoError(os.MkdirAll(filepath.Dir(dir), 0o700))
 				assert.NoError(os.WriteFile(dir, nil, 0o644))
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.ErrorContains(err, "create "+dir)
 				assert.NoDirExists(cfg.DaemonRootDir(mockID))
 			},
@@ -697,7 +597,7 @@ func TestFileSystem_Mount(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
 				assert.NoError(os.Remove(filepath.Join(image.SnapshotFSDir, "image", bootstrapFile)))
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.ErrorIs(err, os.ErrNotExist)
 				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
@@ -714,7 +614,7 @@ func TestFileSystem_Mount(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
 				assert.NoError(f.store.Close())
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.ErrorContains(err, "record daemon")
 			},
 		},
@@ -729,7 +629,7 @@ func TestFileSystem_Mount(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.ErrorContains(err, "resolve credential of")
 				assert.NoFileExists(filepath.Join(f.cfg.Load().DaemonRuntimeDir(mockID), "config.yaml"))
 			},
@@ -747,7 +647,7 @@ func TestFileSystem_Mount(t *testing.T) {
 				assert := assert.New(t)
 				cfg := f.cfg.Load()
 				assert.NoError(os.Remove(cfg.Nydusd.Binary))
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.ErrorContains(err, "resolve nydus binary")
 				assert.NoDirExists(cfg.DaemonRuntimeDir(mockID))
 			},
@@ -764,13 +664,13 @@ func TestFileSystem_Mount(t *testing.T) {
 					mounted.Store(true)
 					return nil
 				}).Times(1)
-				mc.Ready(gomock.Any()).Return(nil).Times(1)
-				mc.Info(gomock.Any()).Return(nil, errors.New("foo")).Times(1)
+				mc.CheckHealth(gomock.Any()).Return(nil).Times(1)
+				mc.GetDaemon(gomock.Any()).Return(nil, errors.New("foo")).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				_, err := f.Mount(t.Context(), image)
-				assert.EqualError(err, "identify daemon "+mockUnit+": foo")
+				_, err := f.MountImage(t.Context(), image)
+				assert.EqualError(err, "get daemon "+mockUnit+": foo")
 				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
 			},
@@ -787,7 +687,7 @@ func TestFileSystem_Mount(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.ErrorContains(err, "job failed")
 				assert.NotContains(err.Error(), "foo")
 				_, err = f.store.GetDaemon(mockChainID)
@@ -805,7 +705,7 @@ func TestFileSystem_Mount(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
 				assert.NoError(os.Remove(f.cfg.Load().CacheDir()))
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.ErrorContains(err, "link ")
 				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
@@ -825,13 +725,13 @@ func TestFileSystem_Mount(t *testing.T) {
 					mounted.Store(true)
 					return nil
 				}).Times(1)
-				mc.Ready(gomock.Any()).Return(nil).Times(1)
-				mc.Info(gomock.Any()).Return(mockDaemonInfo, nil).Times(1)
+				mc.CheckHealth(gomock.Any()).Return(nil).Times(1)
+				mc.GetDaemon(gomock.Any()).Return(mockDaemonInfo, nil).Times(1)
 				ms.SetResources(gomock.Any(), mockUnit, systemd.Resources{MemoryHigh: 2 << 30}).Return(nil).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.NoError(err)
 			},
 		},
@@ -848,13 +748,13 @@ func TestFileSystem_Mount(t *testing.T) {
 					mounted.Store(true)
 					return nil
 				}).Times(1)
-				mc.Ready(gomock.Any()).Return(nil).Times(1)
-				mc.Info(gomock.Any()).Return(mockDaemonInfo, nil).Times(1)
+				mc.CheckHealth(gomock.Any()).Return(nil).Times(1)
+				mc.GetDaemon(gomock.Any()).Return(mockDaemonInfo, nil).Times(1)
 				ms.SetResources(gomock.Any(), mockUnit, gomock.Any()).Return(errors.New("foo")).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[systemd.Unit]) {
 				assert := assert.New(t)
-				_, err := f.Mount(t.Context(), image)
+				_, err := f.MountImage(t.Context(), image)
 				assert.NoError(err)
 				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
@@ -894,13 +794,14 @@ func TestFileSystem_Mount(t *testing.T) {
 			t.Cleanup(func() { s.Close() })
 
 			f := &fileSystem{
-				systemd:      mockSystemd,
-				store:        s,
-				keychain:     keychain,
-				hosts:        registry.NewHosts(""),
-				driver:       driver,
-				newClient:    func(string) nydusd.Client { return client },
-				daemonLocker: kmutex.New(),
+				systemd:         mockSystemd,
+				store:           s,
+				keychain:        keychain,
+				hosts:           registry.NewHosts(""),
+				driver:          driver,
+				newDaemonClient: func(string) nydusd.Client { return client },
+				daemonLocker:    kmutex.New(),
+				gcLock:          &sync.Mutex{},
 			}
 			f.cfg.Store(cfg)
 			image := &Image{ChainID: mockChainID, Ref: mockImageRef, SnapshotFSDir: filepath.Join(root, "bootstrap", "fs"), PrefetchScope: "all"}
@@ -911,7 +812,7 @@ func TestFileSystem_Mount(t *testing.T) {
 	}
 }
 
-func TestFileSystem_Release(t *testing.T) {
+func TestFileSystem_ReconcileDaemons(t *testing.T) {
 	tests := []struct {
 		name         string
 		used         []UsedFunc
@@ -919,13 +820,18 @@ func TestFileSystem_Release(t *testing.T) {
 		deferred     bool
 		unresponsive bool
 		canceled     bool
-		prepare      func(t *testing.T, f *fileSystem, d *nydusDaemon)
+		prepare      func(t *testing.T, f *fileSystem, d *daemon)
 		mock         func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc)
-		expect       func(t *testing.T, f *fileSystem, d *nydusDaemon, err error)
+		expect       func(t *testing.T, f *fileSystem, d *daemon, err error)
 	}{
 		{
 			name: "stop an unused daemon",
 			used: []UsedFunc{mockUnused},
+			prepare: func(t *testing.T, f *fileSystem, d *daemon) {
+				d.metadata.Blobs = []string{mockBlobID}
+				assert.NoError(t, f.store.PutDaemon(d.metadata))
+				assert.NoError(t, f.store.PutBlobs([]*store.Blob{{ID: mockBlobID, UsageCount: 2, UpdatedAt: time.Unix(1700000000, 0).UTC()}}))
+			},
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
 				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
@@ -934,11 +840,15 @@ func TestFileSystem_Release(t *testing.T) {
 					md.Unmount(gomock.Any()).Return(nil).Times(1),
 				)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				_, err = f.store.GetDaemon(mockChainID)
 				assert.ErrorIs(err, errdefs.ErrNotFound)
+				blob, err := f.store.GetBlob(mockBlobID)
+				assert.NoError(err)
+				assert.Equal(uint64(2), blob.UsageCount)
+				assert.WithinDuration(time.Now(), blob.UpdatedAt, time.Minute)
 			},
 		},
 		{
@@ -946,9 +856,9 @@ func TestFileSystem_Release(t *testing.T) {
 			used: []UsedFunc{mockUsed},
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
-				mc.Ready(gomock.Any()).Return(nil).Times(1)
+				mc.CheckHealth(gomock.Any()).Return(nil).Times(1)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				_, err = f.store.GetDaemon(mockChainID)
@@ -963,7 +873,7 @@ func TestFileSystem_Release(t *testing.T) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1)
 				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateInactive, nil).Times(1)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				record, err := f.store.GetDaemon(mockChainID)
@@ -978,7 +888,7 @@ func TestFileSystem_Release(t *testing.T) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1)
 				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateInactive, nil).Times(1)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				record, err := f.store.GetDaemon(mockChainID)
@@ -997,7 +907,7 @@ func TestFileSystem_Release(t *testing.T) {
 					md.Unmount(gomock.Any()).Return(nil).Times(1),
 				)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				_, err = f.store.GetDaemon(mockChainID)
@@ -1012,14 +922,14 @@ func TestFileSystem_Release(t *testing.T) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(2)
 				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateInactive, nil).Times(2)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				exits := testutil.ToFloat64(metrics.DaemonUnexpectedExitsTotal)
+				exits := testutil.ToFloat64(metrics.DaemonUnexpectedExitCount)
 				record, err := f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
-				assert.NoError(f.Release(t.Context(), mockUsed))
-				assert.Equal(exits, testutil.ToFloat64(metrics.DaemonUnexpectedExitsTotal))
+				assert.NoError(f.ReconcileDaemons(t.Context(), mockUsed))
+				assert.Equal(exits, testutil.ToFloat64(metrics.DaemonUnexpectedExitCount))
 				released, err := f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 				assert.Equal(record.FailedAt, released.FailedAt)
@@ -1030,14 +940,14 @@ func TestFileSystem_Release(t *testing.T) {
 			used: []UsedFunc{mockUsed},
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
-				mc.Ready(gomock.Any()).Return(errors.New("foo")).Times(1)
+				mc.CheckHealth(gomock.Any()).Return(errors.New("foo")).Times(1)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				_, reported := f.unresponsiveDaemons[d.id]
+				_, reported := f.unresponsiveDaemons.Load(d.id)
 				assert.True(reported)
-				assert.Equal(float64(1), testutil.ToFloat64(metrics.UnresponsiveDaemons))
+				assert.Equal(float64(1), testutil.ToFloat64(metrics.UnresponsiveDaemonGauge))
 				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
@@ -1048,14 +958,14 @@ func TestFileSystem_Release(t *testing.T) {
 			unresponsive: true,
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
-				mc.Ready(gomock.Any()).Return(nil).Times(1)
+				mc.CheckHealth(gomock.Any()).Return(nil).Times(1)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				_, reported := f.unresponsiveDaemons[d.id]
+				_, reported := f.unresponsiveDaemons.Load(d.id)
 				assert.False(reported)
-				assert.Zero(testutil.ToFloat64(metrics.UnresponsiveDaemons))
+				assert.Zero(testutil.ToFloat64(metrics.UnresponsiveDaemonGauge))
 			},
 		},
 		{
@@ -1070,12 +980,12 @@ func TestFileSystem_Release(t *testing.T) {
 					md.Unmount(gomock.Any()).Return(nil).Times(1),
 				)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				_, reported := f.unresponsiveDaemons[d.id]
+				_, reported := f.unresponsiveDaemons.Load(d.id)
 				assert.False(reported)
-				assert.Zero(testutil.ToFloat64(metrics.UnresponsiveDaemons))
+				assert.Zero(testutil.ToFloat64(metrics.UnresponsiveDaemonGauge))
 			},
 		},
 		{
@@ -1086,9 +996,9 @@ func TestFileSystem_Release(t *testing.T) {
 				ms.StartSlice(gomock.Any(), config.DefaultCgroupSlice, gomock.Any()).Return(nil).Times(1)
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(2)
 				ms.SetResources(gomock.Any(), mockUnit, gomock.Any()).Return(nil).Times(1)
-				mc.Ready(gomock.Any()).Return(nil).Times(1)
+				mc.CheckHealth(gomock.Any()).Return(nil).Times(1)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				assert.False(f.cgroupLimitsDeferred.Load())
@@ -1101,9 +1011,9 @@ func TestFileSystem_Release(t *testing.T) {
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.StartSlice(gomock.Any(), config.DefaultCgroupSlice, gomock.Any()).Return(errors.New("foo")).Times(1)
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
-				mc.Ready(gomock.Any()).Return(nil).Times(1)
+				mc.CheckHealth(gomock.Any()).Return(nil).Times(1)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				assert.True(f.cgroupLimitsDeferred.Load())
@@ -1117,7 +1027,7 @@ func TestFileSystem_Release(t *testing.T) {
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{}, nil).Times(1)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.ErrorContains(err, "metadata unavailable")
 			},
@@ -1128,7 +1038,7 @@ func TestFileSystem_Release(t *testing.T) {
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(nil, errors.New("foo")).Times(1)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.EqualError(err, "foo")
 				_, err = f.store.GetDaemon(mockChainID)
@@ -1138,13 +1048,13 @@ func TestFileSystem_Release(t *testing.T) {
 		{
 			name: "records cannot be listed",
 			used: []UsedFunc{mockUnused},
-			prepare: func(t *testing.T, f *fileSystem, d *nydusDaemon) {
+			prepare: func(t *testing.T, f *fileSystem, d *daemon) {
 				assert.NoError(t, f.store.Close())
 			},
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.Error(err)
 			},
@@ -1156,9 +1066,9 @@ func TestFileSystem_Release(t *testing.T) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
 				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveState(""), errors.New("foo")).Times(1)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
-				assert.EqualError(err, "release "+mockUnit+": foo")
+				assert.EqualError(err, "reconcile "+mockUnit+": foo")
 				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
@@ -1170,7 +1080,7 @@ func TestFileSystem_Release(t *testing.T) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
 				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				_, err = f.store.GetDaemon(mockChainID)
@@ -1185,9 +1095,9 @@ func TestFileSystem_Release(t *testing.T) {
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
-				assert.EqualError(err, "release "+mockUnit+": foo")
+				assert.EqualError(err, "reconcile "+mockUnit+": foo")
 				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
@@ -1199,7 +1109,7 @@ func TestFileSystem_Release(t *testing.T) {
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.ErrorIs(err, context.Canceled)
 				_, err = f.store.GetDaemon(mockChainID)
@@ -1213,10 +1123,10 @@ func TestFileSystem_Release(t *testing.T) {
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.ErrorIs(err, context.Canceled)
-				_, reported := f.unresponsiveDaemons[d.id]
+				_, reported := f.unresponsiveDaemons.Load(d.id)
 				assert.False(reported)
 			},
 		},
@@ -1225,15 +1135,15 @@ func TestFileSystem_Release(t *testing.T) {
 			used: []UsedFunc{mockUsed},
 			mock: func(ms *systemdmocks.MockSystemdMockRecorder, md *drivermocks.MockDriverMockRecorder, mc *nydusdmocks.MockClientMockRecorder, cancel context.CancelFunc) {
 				ms.ListUnits(gomock.Any(), config.DefaultCgroupSlice, daemonUnitPattern).Return(map[string]systemd.ActiveState{mockUnit: systemd.ActiveStateActive}, nil).Times(1)
-				mc.Ready(gomock.Any()).DoAndReturn(func(context.Context) error {
+				mc.CheckHealth(gomock.Any()).DoAndReturn(func(context.Context) error {
 					cancel()
 					return context.Canceled
 				}).Times(1)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
 				assert.ErrorIs(err, context.Canceled)
-				_, reported := f.unresponsiveDaemons[d.id]
+				_, reported := f.unresponsiveDaemons.Load(d.id)
 				assert.False(reported)
 			},
 		},
@@ -1245,9 +1155,9 @@ func TestFileSystem_Release(t *testing.T) {
 				ms.ActiveState(gomock.Any(), mockUnit).Return(systemd.ActiveStateActive, nil).Times(1)
 				ms.StopUnit(gomock.Any(), mockUnit).Return(errors.New("foo")).Times(1)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
-				assert.EqualError(err, "release "+mockUnit+": foo")
+				assert.EqualError(err, "reconcile "+mockUnit+": foo")
 				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
@@ -1263,9 +1173,9 @@ func TestFileSystem_Release(t *testing.T) {
 					md.Unmount(gomock.Any()).Return(errors.New("foo")).Times(1),
 				)
 			},
-			expect: func(t *testing.T, f *fileSystem, d *nydusDaemon, err error) {
+			expect: func(t *testing.T, f *fileSystem, d *daemon, err error) {
 				assert := assert.New(t)
-				assert.EqualError(err, "release "+mockUnit+": foo")
+				assert.EqualError(err, "reconcile "+mockUnit+": foo")
 				_, err = f.store.GetDaemon(mockChainID)
 				assert.NoError(err)
 			},
@@ -1304,24 +1214,24 @@ func TestFileSystem_Release(t *testing.T) {
 			t.Cleanup(func() { s.Close() })
 
 			f := &fileSystem{
-				systemd:      mockSystemd,
-				store:        s,
-				keychain:     keychainmocks.NewMockKeychain(ctl),
-				hosts:        registry.NewHosts(""),
-				driver:       driver,
-				newClient:    func(string) nydusd.Client { return client },
-				daemonLocker: kmutex.New(),
+				systemd:         mockSystemd,
+				store:           s,
+				keychain:        keychainmocks.NewMockKeychain(ctl),
+				hosts:           registry.NewHosts(""),
+				driver:          driver,
+				newDaemonClient: func(string) nydusd.Client { return client },
+				daemonLocker:    kmutex.New(),
 			}
 			f.cfg.Store(cfg)
 
 			id, err := daemonIDFromChainID(mockChainID)
 			assert.NoError(t, err)
 			if tc.unresponsive {
-				f.markUnresponsiveDaemon(id)
+				f.unresponsiveDaemons.Store(id, struct{}{})
 			}
 
-			d := f.daemon(f.cfg.Load(), id)
-			assert.NoError(t, f.store.PutDaemon(d.record))
+			d := f.newDaemon(f.cfg.Load(), id)
+			assert.NoError(t, f.store.PutDaemon(d.metadata))
 			if tc.runtimeDir {
 				assert.NoError(t, os.MkdirAll(d.runtimeDir, 0o700))
 			}
@@ -1336,7 +1246,7 @@ func TestFileSystem_Release(t *testing.T) {
 			}
 
 			calls := 0
-			tc.expect(t, f, d, f.Release(ctx, func(ctx context.Context) (map[string]struct{}, error) {
+			tc.expect(t, f, d, f.ReconcileDaemons(ctx, func(ctx context.Context) (map[string]struct{}, error) {
 				calls++
 				return tc.used[min(calls, len(tc.used))-1](ctx)
 			}))
@@ -1344,7 +1254,7 @@ func TestFileSystem_Release(t *testing.T) {
 	}
 }
 
-func TestFileSystem_MountRelease(t *testing.T) {
+func TestFileSystem_MountImageReconcileDaemons(t *testing.T) {
 	tests := []struct {
 		name   string
 		expect func(t *testing.T, f *fileSystem, image *Image, starting chan struct{}, proceed chan struct{})
@@ -1355,14 +1265,14 @@ func TestFileSystem_MountRelease(t *testing.T) {
 				assert := assert.New(t)
 				mounted := make(chan error, 1)
 				go func() {
-					_, err := f.Mount(t.Context(), image)
+					_, err := f.MountImage(t.Context(), image)
 					mounted <- err
 				}()
 
 				<-starting
 				released := make(chan error, 1)
 				go func() {
-					released <- f.Release(t.Context(), func(context.Context) (map[string]struct{}, error) {
+					released <- f.ReconcileDaemons(t.Context(), func(context.Context) (map[string]struct{}, error) {
 						return map[string]struct{}{mockChainID: {}}, nil
 					})
 				}()
@@ -1412,8 +1322,8 @@ func TestFileSystem_MountRelease(t *testing.T) {
 			keychain.EXPECT().Synced().Return(true).AnyTimes()
 			keychain.EXPECT().Resolve(gomock.Any(), gomock.Any()).Return("", nil).AnyTimes()
 			driver.EXPECT().Unmount(gomock.Any()).Return(nil).AnyTimes()
-			client.EXPECT().Ready(gomock.Any()).Return(nil).AnyTimes()
-			client.EXPECT().Info(gomock.Any()).Return(mockDaemonInfo, nil).Times(1)
+			client.EXPECT().CheckHealth(gomock.Any()).Return(nil).AnyTimes()
+			client.EXPECT().GetDaemon(gomock.Any()).Return(mockDaemonInfo, nil).Times(1)
 
 			root := t.TempDir()
 			cfg := config.New()
@@ -1431,13 +1341,14 @@ func TestFileSystem_MountRelease(t *testing.T) {
 			t.Cleanup(func() { s.Close() })
 
 			f := &fileSystem{
-				systemd:      mockSystemd,
-				store:        s,
-				keychain:     keychain,
-				hosts:        registry.NewHosts(""),
-				driver:       driver,
-				newClient:    func(string) nydusd.Client { return client },
-				daemonLocker: kmutex.New(),
+				systemd:         mockSystemd,
+				store:           s,
+				keychain:        keychain,
+				hosts:           registry.NewHosts(""),
+				driver:          driver,
+				newDaemonClient: func(string) nydusd.Client { return client },
+				daemonLocker:    kmutex.New(),
+				gcLock:          &sync.Mutex{},
 			}
 			f.cfg.Store(cfg)
 			image := &Image{ChainID: mockChainID, Ref: mockImageRef, SnapshotFSDir: filepath.Join(root, "bootstrap", "fs"), PrefetchScope: "all"}
@@ -1447,7 +1358,7 @@ func TestFileSystem_MountRelease(t *testing.T) {
 	}
 }
 
-func TestFileSystem_ReleaseConcurrent(t *testing.T) {
+func TestFileSystem_ReconcileDaemonsConcurrent(t *testing.T) {
 	tests := []struct {
 		name   string
 		count  int
@@ -1456,7 +1367,7 @@ func TestFileSystem_ReleaseConcurrent(t *testing.T) {
 	}{
 		{
 			name:  "stop unused daemons at once within the limit",
-			count: 2 * daemonConcurrency,
+			count: 2 * maxConcurrentDaemons,
 			mock: func(m *systemdmocks.MockSystemdMockRecorder, ids []daemonID, stopping *atomic.Int32, proceed <-chan struct{}) {
 				m.StopUnit(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, string) error {
 					stopping.Add(1)
@@ -1467,7 +1378,7 @@ func TestFileSystem_ReleaseConcurrent(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, ids []daemonID, stopping int32, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				assert.EqualValues(daemonConcurrency, stopping)
+				assert.EqualValues(maxConcurrentDaemons, stopping)
 				records, err := f.store.ListDaemons()
 				assert.NoError(err)
 				assert.Empty(records)
@@ -1483,8 +1394,8 @@ func TestFileSystem_ReleaseConcurrent(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, ids []daemonID, stopping int32, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, fmt.Sprintf("release %s: foo", ids[0].Unit()))
-				assert.ErrorContains(err, fmt.Sprintf("release %s: bar", ids[1].Unit()))
+				assert.ErrorContains(err, fmt.Sprintf("reconcile %s: foo", ids[0].Unit()))
+				assert.ErrorContains(err, fmt.Sprintf("reconcile %s: bar", ids[1].Unit()))
 				records, err := f.store.ListDaemons()
 				assert.NoError(err)
 				assert.Len(records, 2)
@@ -1536,23 +1447,23 @@ func TestFileSystem_ReleaseConcurrent(t *testing.T) {
 				t.Cleanup(func() { s.Close() })
 
 				f := &fileSystem{
-					systemd:      mockSystemd,
-					store:        s,
-					keychain:     keychainmocks.NewMockKeychain(ctl),
-					hosts:        registry.NewHosts(""),
-					driver:       driver,
-					newClient:    func(string) nydusd.Client { return nydusdmocks.NewMockClient(ctl) },
-					daemonLocker: kmutex.New(),
+					systemd:         mockSystemd,
+					store:           s,
+					keychain:        keychainmocks.NewMockKeychain(ctl),
+					hosts:           registry.NewHosts(""),
+					driver:          driver,
+					newDaemonClient: func(string) nydusd.Client { return nydusdmocks.NewMockClient(ctl) },
+					daemonLocker:    kmutex.New(),
 				}
 				f.cfg.Store(cfg)
 
 				for _, id := range ids {
-					assert.NoError(t, f.store.PutDaemon(f.daemon(f.cfg.Load(), id).record))
+					assert.NoError(t, f.store.PutDaemon(f.newDaemon(f.cfg.Load(), id).metadata))
 				}
 
 				released := make(chan error, 1)
 				go func() {
-					released <- f.Release(t.Context(), mockUnused)
+					released <- f.ReconcileDaemons(t.Context(), mockUnused)
 				}()
 
 				synctest.Wait()
@@ -1564,85 +1475,7 @@ func TestFileSystem_ReleaseConcurrent(t *testing.T) {
 	}
 }
 
-func TestFileSystem_recordBlobUsage(t *testing.T) {
-	tests := []struct {
-		name   string
-		blobs  []*store.Blob
-		expect func(t *testing.T, f *fileSystem)
-	}{
-		{
-			name: "count the use of a new blob",
-			expect: func(t *testing.T, f *fileSystem) {
-				assert := assert.New(t)
-				assert.NoError(f.recordBlobUsage([]string{mockBlobID}))
-				blob, err := f.store.GetBlob(mockBlobID)
-				assert.NoError(err)
-				assert.Equal(uint64(1), blob.UsageCount)
-				assert.WithinDuration(time.Now(), blob.CreatedAt, time.Minute)
-				assert.WithinDuration(time.Now(), blob.UpdatedAt, time.Minute)
-			},
-		},
-		{
-			name:  "count the use of a recorded blob and keep the rest of it",
-			blobs: []*store.Blob{{ID: mockBlobID, ContentLength: 512, UsageCount: 2, PreheatedAt: time.Unix(1700000000, 0).UTC(), CreatedAt: time.Unix(1600000000, 0).UTC()}},
-			expect: func(t *testing.T, f *fileSystem) {
-				assert := assert.New(t)
-				assert.NoError(f.recordBlobUsage([]string{mockBlobID}))
-				blob, err := f.store.GetBlob(mockBlobID)
-				assert.NoError(err)
-				assert.Equal(uint64(3), blob.UsageCount)
-				assert.Equal(uint64(512), blob.ContentLength)
-				assert.Equal(time.Unix(1700000000, 0).UTC(), blob.PreheatedAt)
-				assert.Equal(time.Unix(1600000000, 0).UTC(), blob.CreatedAt)
-				assert.WithinDuration(time.Now(), blob.UpdatedAt, time.Minute)
-			},
-		},
-		{
-			name: "count every use of daemons that start together",
-			expect: func(t *testing.T, f *fileSystem) {
-				assert := assert.New(t)
-				var wg sync.WaitGroup
-				for range 16 {
-					wg.Go(func() { assert.NoError(f.recordBlobUsage([]string{mockBlobID, mockOtherBlobID})) })
-				}
-				wg.Wait()
-
-				blobs, err := f.store.ListBlobs()
-				assert.NoError(err)
-				assert.Len(blobs, 2)
-				assert.Equal(uint64(16), blobs[0].UsageCount)
-				assert.Equal(uint64(16), blobs[1].UsageCount)
-			},
-		},
-		{
-			name:  "touch a blob without counting a use",
-			blobs: []*store.Blob{{ID: mockBlobID, UsageCount: 2, UpdatedAt: time.Unix(1700000000, 0).UTC()}},
-			expect: func(t *testing.T, f *fileSystem) {
-				assert := assert.New(t)
-				assert.NoError(f.touchBlobs([]string{mockBlobID}))
-				blob, err := f.store.GetBlob(mockBlobID)
-				assert.NoError(err)
-				assert.Equal(uint64(2), blob.UsageCount)
-				assert.WithinDuration(time.Now(), blob.UpdatedAt, time.Minute)
-			},
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			s, err := store.New(filepath.Join(t.TempDir(), "nydusd.db"))
-			if !assert.NoError(t, err) {
-				t.FailNow()
-			}
-			defer s.Close()
-			assert.NoError(t, s.PutBlobs(tc.blobs))
-
-			tc.expect(t, &fileSystem{store: s})
-		})
-	}
-}
-
-func TestFileSystem_RunningBlobs(t *testing.T) {
+func TestFileSystem_ListRunningBlobs(t *testing.T) {
 	tests := []struct {
 		name    string
 		records []*store.Daemon
@@ -1754,13 +1587,13 @@ func TestFileSystem_RunningBlobs(t *testing.T) {
 			t.Cleanup(func() { s.Close() })
 
 			f := &fileSystem{
-				systemd:      mockSystemd,
-				store:        s,
-				keychain:     keychainmocks.NewMockKeychain(ctl),
-				hosts:        registry.NewHosts(""),
-				driver:       drivermocks.NewMockDriver(ctl),
-				newClient:    func(string) nydusd.Client { return nydusdmocks.NewMockClient(ctl) },
-				daemonLocker: kmutex.New(),
+				systemd:         mockSystemd,
+				store:           s,
+				keychain:        keychainmocks.NewMockKeychain(ctl),
+				hosts:           registry.NewHosts(""),
+				driver:          drivermocks.NewMockDriver(ctl),
+				newDaemonClient: func(string) nydusd.Client { return nydusdmocks.NewMockClient(ctl) },
+				daemonLocker:    kmutex.New(),
 			}
 			f.cfg.Store(cfg)
 
@@ -1772,7 +1605,7 @@ func TestFileSystem_RunningBlobs(t *testing.T) {
 				assert.NoError(t, f.store.Close())
 			}
 
-			blobs, err := f.RunningBlobs(t.Context())
+			blobs, err := f.ListRunningBlobs(t.Context())
 			tc.expect(t, blobs, err)
 		})
 	}
@@ -1831,7 +1664,7 @@ func TestFileSystem_prepareDaemon_gcLock(t *testing.T) {
 	assert.NoError(err)
 
 	image := &Image{ChainID: mockChainID, Ref: mockImageRef, SnapshotFSDir: filepath.Join(root, "bootstrap", "fs")}
-	assert.NoError(f.prepareDaemon(cfg, f.daemon(cfg, id), ref, image))
+	assert.NoError(f.prepareDaemon(cfg, f.newDaemon(cfg, id), ref, image))
 	assert.Equal(int32(1), gcLock.locks.Load())
 	assert.Equal(int32(1), gcLock.unlocks.Load())
 	assert.False(gcLock.held.Load())
@@ -1844,45 +1677,34 @@ func TestFileSystem_writeDaemonConfig(t *testing.T) {
 		prefetchScope string
 		mock          func(m *keychainmocks.MockKeychainMockRecorder)
 		prepare       func(t *testing.T, hostDir string)
-		expect        func(t *testing.T, d *nydusDaemon, written map[string]any, err error)
+		expect        func(t *testing.T, d *daemon, written map[string]any, err error)
 	}{
 		{
 			name:          "label prefetch scope and one ca",
 			cas:           []string{"ca.crt"},
 			prefetchScope: "none",
-			expect: func(t *testing.T, d *nydusDaemon, written map[string]any, err error) {
+			expect: func(t *testing.T, d *daemon, written map[string]any, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				assert.Equal("none", written["prefetch"].(map[string]any)["scope"])
 				tls := written["backend"].(map[string]any)["config"].(map[string]any)["http"].(map[string]any)["tls"].(map[string]any)
-				assert.Equal("ca.crt", filepath.Base(tls["ca_cert"].(string)))
+				caCerts := tls["ca_certs"].([]any)
+				assert.Len(caCerts, 1)
+				assert.Equal("ca.crt", filepath.Base(caCerts[0].(string)))
 			},
 		},
 		{
-			name: "configured prefetch scope and a bundle of cas",
+			name: "configured prefetch scope and multiple cas",
 			cas:  []string{"a.crt", "b.crt"},
-			expect: func(t *testing.T, d *nydusDaemon, written map[string]any, err error) {
+			expect: func(t *testing.T, d *daemon, written map[string]any, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
 				assert.Equal(config.DefaultNydusdPrefetchScope, written["prefetch"].(map[string]any)["scope"])
 				tls := written["backend"].(map[string]any)["config"].(map[string]any)["http"].(map[string]any)["tls"].(map[string]any)
-				bundle, readErr := os.ReadFile(tls["ca_cert"].(string))
-				assert.NoError(readErr)
-				assert.Equal("a.crt\nb.crt\n", string(bundle))
-				assert.Equal(d.runtimeDir, filepath.Dir(tls["ca_cert"].(string)))
-			},
-		},
-		{
-			name: "missing ca file in bundle",
-			cas:  []string{"a.crt", "b.crt"},
-			prepare: func(t *testing.T, hostDir string) {
-				assert.NoError(t, os.Remove(filepath.Join(hostDir, "b.crt")))
-			},
-			expect: func(t *testing.T, d *nydusDaemon, written map[string]any, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "read ca ")
-				assert.ErrorIs(err, os.ErrNotExist)
-				assert.NoFileExists(d.configPath)
+				caCerts := tls["ca_certs"].([]any)
+				assert.Len(caCerts, 2)
+				assert.Equal("a.crt", filepath.Base(caCerts[0].(string)))
+				assert.Equal("b.crt", filepath.Base(caCerts[1].(string)))
 			},
 		},
 		{
@@ -1891,7 +1713,7 @@ func TestFileSystem_writeDaemonConfig(t *testing.T) {
 			prepare: func(t *testing.T, hostDir string) {
 				assert.NoError(t, os.WriteFile(filepath.Join(hostDir, "hosts.toml"), []byte("server = ["), 0o644))
 			},
-			expect: func(t *testing.T, d *nydusDaemon, written map[string]any, err error) {
+			expect: func(t *testing.T, d *daemon, written map[string]any, err error) {
 				assert := assert.New(t)
 				assert.ErrorContains(err, "hosts.toml")
 				assert.NoFileExists(d.configPath)
@@ -1902,7 +1724,7 @@ func TestFileSystem_writeDaemonConfig(t *testing.T) {
 			mock: func(m *keychainmocks.MockKeychainMockRecorder) {
 				m.Resolve(gomock.Any(), gomock.Any()).Return("", errors.New("foo")).Times(1)
 			},
-			expect: func(t *testing.T, d *nydusDaemon, written map[string]any, err error) {
+			expect: func(t *testing.T, d *daemon, written map[string]any, err error) {
 				assert := assert.New(t)
 				assert.EqualError(err, "resolve credential of registry.example.com/team/app:v1-nydus-v3: foo")
 				assert.NoFileExists(d.configPath)
@@ -1952,7 +1774,7 @@ func TestFileSystem_writeDaemonConfig(t *testing.T) {
 			assert.NoError(t, err)
 			id, err := daemonIDFromChainID(mockChainID)
 			assert.NoError(t, err)
-			d := f.daemon(cfg, id)
+			d := f.newDaemon(cfg, id)
 			assert.NoError(t, os.MkdirAll(d.runtimeDir, 0o700))
 			if tc.prepare != nil {
 				tc.prepare(t, hostDir)

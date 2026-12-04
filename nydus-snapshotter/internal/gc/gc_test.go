@@ -389,7 +389,7 @@ func TestGC_evictBlob(t *testing.T) {
 				assert.NoError(unix.Flock(int(f.Fd()), unix.LOCK_EX))
 
 				b := &blob{id: "a", files: []string{lock}}
-				assert.False(g.evictBlob(t.Context(), b, metrics.ReasonOrphan))
+				assert.False(g.evictBlob(t.Context(), b, metrics.EvictionReasonOrphan))
 				assert.FileExists(lock)
 			},
 		},
@@ -401,7 +401,7 @@ func TestGC_evictBlob(t *testing.T) {
 				assert.NoError(os.WriteFile(lock, nil, 0o644))
 
 				b := &blob{id: "a", files: []string{lock}}
-				assert.True(g.evictBlob(t.Context(), b, metrics.ReasonOrphan))
+				assert.True(g.evictBlob(t.Context(), b, metrics.EvictionReasonOrphan))
 				assert.NoFileExists(lock)
 			},
 		},
@@ -413,7 +413,7 @@ func TestGC_evictBlob(t *testing.T) {
 				assert.NoError(os.WriteFile(data, nil, 0o644))
 
 				b := &blob{id: "a", files: []string{data, filepath.Join(dir, "a.blob.meta")}}
-				assert.True(g.evictBlob(t.Context(), b, metrics.ReasonOrphan))
+				assert.True(g.evictBlob(t.Context(), b, metrics.EvictionReasonOrphan))
 				assert.NoFileExists(data)
 			},
 		},
@@ -426,7 +426,7 @@ func TestGC_evictBlob(t *testing.T) {
 				g.dir = data
 
 				b := &blob{id: "a", files: []string{data}}
-				assert.False(g.evictBlob(t.Context(), b, metrics.ReasonOrphan))
+				assert.False(g.evictBlob(t.Context(), b, metrics.EvictionReasonOrphan))
 				assert.FileExists(data)
 			},
 		},
@@ -439,7 +439,7 @@ func TestGC_evictBlob(t *testing.T) {
 				assert.NoError(os.Chtimes(data, mockOld, mockOld))
 
 				b := &blob{id: "a", files: []string{data}}
-				assert.False(g.evictBlob(t.Context(), b, metrics.ReasonOrphan))
+				assert.False(g.evictBlob(t.Context(), b, metrics.EvictionReasonOrphan))
 				assert.DirExists(data)
 			},
 		},

@@ -23,9 +23,9 @@ const (
 	reloadTimeout = time.Minute
 )
 
-// Reload switches to a reloaded config: its cgroup limits apply now, the
+// ReloadConfig switches to a reloaded config: its cgroup limits apply now, the
 // rest to daemons started later.
-func (f *fileSystem) Reload(ctx context.Context, cfg *config.Config) error {
+func (f *fileSystem) ReloadConfig(ctx context.Context, cfg *config.Config) error {
 	ctx, cancel := context.WithTimeout(ctx, reloadTimeout)
 	defer cancel()
 
@@ -35,7 +35,7 @@ func (f *fileSystem) Reload(ctx context.Context, cfg *config.Config) error {
 
 // applyCgroupLimits applies the cgroup limits of the current config: the
 // slice's, then every daemon's. What is deferred or fails leaves
-// cgroupLimitsDeferred set, so Release retries it.
+// cgroupLimitsDeferred set, so ReconcileDaemons retries it.
 func (f *fileSystem) applyCgroupLimits(ctx context.Context) error {
 	f.cgroupLimitsMu.Lock()
 	defer f.cgroupLimitsMu.Unlock()
@@ -60,7 +60,7 @@ func (f *fileSystem) applyCgroupLimits(ctx context.Context) error {
 // starting the transient slice if it does not exist yet. It reports whether
 // the limits were deferred: a memory.max below the current usage would OOM
 // kill a daemon and break its containers for good, so the slice is left as it
-// is until Release retries.
+// is until ReconcileDaemons retries.
 func (f *fileSystem) limitSlice(ctx context.Context, cfg *config.Config) (bool, error) {
 	resources := systemd.Resources{
 		MemoryMax:  uint64(cfg.Cgroup.MemoryMax),
@@ -70,14 +70,14 @@ func (f *fileSystem) limitSlice(ctx context.Context, cfg *config.Config) (bool, 
 
 	slice := cfg.Cgroup.Slice
 	if resources.MemoryMax != 0 {
-		current, err := f.systemd.MemoryCurrent(ctx, slice)
+		memoryCurrent, err := f.systemd.MemoryCurrent(ctx, slice)
 		if err != nil {
 			return false, err
 		}
 
 		// systemd reports an unloaded slice's usage as infinity.
-		if current != math.MaxUint64 && current > resources.MemoryMax {
-			log.G(ctx).WithFields(log.Fields{"slice": slice, "memory_max": resources.MemoryMax, "memory_current": current}).Warn("memory_max is below the current usage, deferring the slice limits")
+		if memoryCurrent != math.MaxUint64 && memoryCurrent > resources.MemoryMax {
+			log.G(ctx).WithFields(log.Fields{"slice": slice, "memory_max": resources.MemoryMax, "memory_current": memoryCurrent}).Warn("memory_max is below the current usage, deferring the slice limits")
 			return true, nil
 		}
 	}
@@ -89,7 +89,7 @@ func (f *fileSystem) limitSlice(ctx context.Context, cfg *config.Config) (bool, 
 // Memory uses memory.high only: a memory.max hit is an OOM kill, and FUSE
 // cannot recover.
 func (f *fileSystem) limitDaemons(ctx context.Context, cfg *config.Config) error {
-	units, err := f.daemonUnits(ctx, cfg)
+	daemonStates, err := f.listDaemonStates(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -98,8 +98,8 @@ func (f *fileSystem) limitDaemons(ctx context.Context, cfg *config.Config) error
 		MemoryHigh: uint64(cfg.Cgroup.Daemon.MemoryHigh),
 		CPUs:       cfg.Cgroup.Daemon.CPUs,
 	}
-	errs := make([]error, 0, len(units))
-	for id := range units {
+	errs := make([]error, 0, len(daemonStates))
+	for id := range daemonStates {
 		errs = append(errs, f.systemd.SetResources(ctx, id.Unit(), resources))
 	}
 

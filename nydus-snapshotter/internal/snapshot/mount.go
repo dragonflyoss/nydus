@@ -32,6 +32,16 @@ type layer struct {
 
 // mounts returns the mounts of a snapshot. A nydus image's chain is cut at
 // its bootstrap: the daemon's mount replaces the bootstrap and data layers.
+//
+//	[1] unpack of a nydus layer ─▶ bind-mount its own <root_dir>/snapshots/<id>/fs
+//
+//	[2] walk parent chain in metadata.db (top to bottom)
+//	    no bootstrap layer    ─▶ standard overlayfs over all parent fs dirs
+//	    bootstrap at index i  ─▶ cut chain at i
+//
+//	[3] ensure daemon for bootstrap layer & build overlayfs mount
+//	    mountImage(layers[i]) ─▶ <root_dir>/nydusd/<chainID>/mnt
+//	    overlayfs lowers      ─▶ [layers[0..i-1]/fs..., <root_dir>/nydusd/<chainID>/mnt]
 func (s *snapshotter) mounts(ctx context.Context, snap storage.Snapshot, info snapshots.Info) ([]mount.Mount, error) {
 	// A nydus layer being unpacked has only empty data layers below it, so it
 	// mounts its own directory instead of a long chain of empty lower dirs.
@@ -93,7 +103,7 @@ func (s *snapshotter) mountImage(ctx context.Context, bootstrap layer) (string, 
 		return "", err
 	}
 
-	return s.fileSystem.Mount(ctx, &nydusfs.Image{
+	return s.fileSystem.MountImage(ctx, &nydusfs.Image{
 		ChainID:       chainID,
 		Ref:           ref,
 		SnapshotFSDir: s.snapshotFSDir(bootstrap.id),

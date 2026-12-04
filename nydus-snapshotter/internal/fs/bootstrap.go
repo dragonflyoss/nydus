@@ -101,24 +101,24 @@ func (b *BootstrapLayer) snapshotBootstrapPath() string {
 	return filepath.Join(b.snapshotImageDir, bootstrapFile)
 }
 
-// linkDaemonBootstrap links the bootstrap from the snapshot to
-// daemonBootstrapPath, replacing an existing one, so a daemon keeps its
-// bootstrap when the snapshot holding it is removed.
-func (b *BootstrapLayer) linkDaemonBootstrap(daemonBootstrapPath string) error {
-	if err := os.Remove(daemonBootstrapPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove %s: %w", daemonBootstrapPath, err)
+// linkBootstrapTo links the bootstrap from the snapshot to dst, replacing an
+// existing one, so a daemon keeps its bootstrap when the snapshot holding it
+// is removed.
+func (b *BootstrapLayer) linkBootstrapTo(dst string) error {
+	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove %s: %w", dst, err)
 	}
 
-	return b.linkFile(b.snapshotBootstrapPath(), daemonBootstrapPath)
+	return b.linkFile(b.snapshotBootstrapPath(), dst)
 }
 
-// linkCacheBlobMetas links the blob metas from the snapshot into cacheDir, as
+// linkBlobMetasTo links the blob metas from the snapshot into dstDir, as
 // nydusify mount does, so a daemon need not fetch them. An existing meta is
 // kept.
-func (b *BootstrapLayer) linkCacheBlobMetas(cacheDir string, blobs []string) error {
+func (b *BootstrapLayer) linkBlobMetasTo(dstDir string, blobs []string) error {
 	for _, blob := range blobs {
 		name := blob + config.CacheBlobMetaSuffix
-		if err := b.linkFile(filepath.Join(b.snapshotImageDir, name), filepath.Join(cacheDir, name)); err != nil {
+		if err := b.linkFile(filepath.Join(b.snapshotImageDir, name), filepath.Join(dstDir, name)); err != nil {
 			return err
 		}
 	}

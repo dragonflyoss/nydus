@@ -14,120 +14,133 @@ import (
 )
 
 const (
-	// namespace prefixes every metric.
-	namespace = "nydus_snapshotter"
+	// namespace is the Prometheus metric namespace.
+	namespace = "nydus"
 
-	// labelResult is the outcome label.
-	labelResult = "result"
+	// subsystem is the Prometheus metric subsystem.
+	subsystem = "snapshotter"
+)
 
-	// labelReason is the eviction reason label.
-	labelReason = "reason"
+const (
+	// labelEvictionReason is the cache eviction reason label.
+	labelEvictionReason = "reason"
 
-	// ResultSuccess is the result of a credential update a daemon accepted.
-	ResultSuccess = "success"
+	// EvictionReasonOrphan is the reason for evicting a blob no bootstrap
+	// references.
+	EvictionReasonOrphan = "orphan"
 
-	// ResultFailure is the result of a credential update a daemon rejected
-	// or that failed.
-	ResultFailure = "failure"
+	// EvictionReasonTTL is the reason for evicting a blob unused for longer
+	// than the TTL.
+	EvictionReasonTTL = "ttl"
 
-	// ResultUnsupported is the result of a credential update for a daemon
-	// that takes none.
-	ResultUnsupported = "unsupported"
-
-	// ReasonOrphan is the reason for evicting a blob no bootstrap references.
-	ReasonOrphan = "orphan"
-
-	// ReasonTTL is the reason for evicting a blob unused for longer than the
-	// TTL.
-	ReasonTTL = "ttl"
-
-	// ReasonDiskUsage is the reason for evicting a least recently used blob
-	// over the disk high threshold.
-	ReasonDiskUsage = "disk_usage"
+	// EvictionReasonDiskUsage is the reason for evicting a least recently used
+	// blob over the disk high threshold.
+	EvictionReasonDiskUsage = "disk_usage"
 )
 
 var (
 	// DaemonStartDuration observes how long a daemon takes to become ready.
 	DaemonStartDuration = promauto.NewHistogram(prometheus.HistogramOpts{
 		Namespace: namespace,
-		Subsystem: "daemon",
-		Name:      "start_duration_seconds",
-		Help:      "Time for a nydus daemon to start and become ready.",
+		Subsystem: subsystem,
+		Name:      "daemon_start_duration_seconds",
+		Help:      "Histogram of the time for a nydus daemon to start and become ready.",
 		Buckets:   prometheus.ExponentialBuckets(0.05, 2, 10),
 	})
 
-	// DaemonStartsTotal counts attempted daemon starts, the denominator of
-	// DaemonStartFailuresTotal.
-	DaemonStartsTotal = promauto.NewCounter(prometheus.CounterOpts{
+	// DaemonStartCount counts attempted daemon starts, the denominator of
+	// DaemonStartFailureCount.
+	DaemonStartCount = promauto.NewCounter(prometheus.CounterOpts{
 		Namespace: namespace,
-		Subsystem: "daemon",
-		Name:      "starts_total",
-		Help:      "Number of nydus daemon starts attempted.",
+		Subsystem: subsystem,
+		Name:      "daemon_start_total",
+		Help:      "Counter of the number of attempted nydus daemon starts.",
 	})
 
-	// DaemonStartFailuresTotal counts daemons that failed to start.
-	DaemonStartFailuresTotal = promauto.NewCounter(prometheus.CounterOpts{
+	// DaemonStartFailureCount counts daemons that failed to start.
+	DaemonStartFailureCount = promauto.NewCounter(prometheus.CounterOpts{
 		Namespace: namespace,
-		Subsystem: "daemon",
-		Name:      "start_failures_total",
-		Help:      "Number of nydus daemons that failed to start.",
+		Subsystem: subsystem,
+		Name:      "daemon_start_failure_total",
+		Help:      "Counter of the number of failed nydus daemon starts.",
 	})
 
-	// DaemonUnexpectedExitsTotal counts daemons that exited while snapshots
+	// DaemonUnexpectedExitCount counts daemons that exited while snapshots
 	// still used them.
-	DaemonUnexpectedExitsTotal = promauto.NewCounter(prometheus.CounterOpts{
+	DaemonUnexpectedExitCount = promauto.NewCounter(prometheus.CounterOpts{
 		Namespace: namespace,
-		Subsystem: "daemon",
-		Name:      "unexpected_exits_total",
-		Help:      "Number of nydus daemons found exited while still in use.",
+		Subsystem: subsystem,
+		Name:      "daemon_unexpected_exit_total",
+		Help:      "Counter of the number of nydus daemons found exited while still in use.",
 	})
 
-	// RunningDaemons is the number of running daemons.
-	RunningDaemons = promauto.NewGauge(prometheus.GaugeOpts{
+	// RunningDaemonGauge is the number of running daemons.
+	RunningDaemonGauge = promauto.NewGauge(prometheus.GaugeOpts{
 		Namespace: namespace,
+		Subsystem: subsystem,
 		Name:      "running_daemons",
-		Help:      "Number of running nydus daemons.",
+		Help:      "Gauge of the number of running nydus daemons.",
 	})
 
-	// UnresponsiveDaemons is the number of running daemons whose mount is
+	// UnresponsiveDaemonGauge is the number of running daemons whose mount is
 	// gone or whose API did not answer the last health check.
-	UnresponsiveDaemons = promauto.NewGauge(prometheus.GaugeOpts{
+	UnresponsiveDaemonGauge = promauto.NewGauge(prometheus.GaugeOpts{
 		Namespace: namespace,
+		Subsystem: subsystem,
 		Name:      "unresponsive_daemons",
-		Help:      "Number of running nydus daemons that failed the last health check.",
+		Help:      "Gauge of the number of running nydus daemons that failed the last health check.",
 	})
 
-	// PreheatsTotal counts finished preheats by result: success or failure.
-	PreheatsTotal = newCounterVec(prometheus.CounterOpts{
+	// DaemonCredentialSyncCount counts daemon credential syncs, the
+	// denominator of DaemonCredentialSyncFailureCount.
+	DaemonCredentialSyncCount = promauto.NewCounter(prometheus.CounterOpts{
 		Namespace: namespace,
-		Name:      "preheats_total",
-		Help:      "Number of image preheats finished.",
-	}, labelResult, ResultSuccess, ResultFailure)
+		Subsystem: subsystem,
+		Name:      "daemon_credential_sync_total",
+		Help:      "Counter of the number of credential syncs to nydus daemons.",
+	})
 
-	// RunningPreheats is the number of preheats downloading blobs.
-	RunningPreheats = promauto.NewGauge(prometheus.GaugeOpts{
+	// DaemonCredentialSyncFailureCount counts failed daemon credential syncs.
+	DaemonCredentialSyncFailureCount = promauto.NewCounter(prometheus.CounterOpts{
 		Namespace: namespace,
+		Subsystem: subsystem,
+		Name:      "daemon_credential_sync_failure_total",
+		Help:      "Counter of the number of failed credential syncs to nydus daemons.",
+	})
+
+	// PreheatCount counts finished image preheats, the denominator of
+	// PreheatFailureCount.
+	PreheatCount = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: namespace,
+		Subsystem: subsystem,
+		Name:      "preheat_total",
+		Help:      "Counter of the number of finished image preheats.",
+	})
+
+	// PreheatFailureCount counts failed image preheats.
+	PreheatFailureCount = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: namespace,
+		Subsystem: subsystem,
+		Name:      "preheat_failure_total",
+		Help:      "Counter of the number of failed image preheats.",
+	})
+
+	// RunningPreheatGauge is the number of preheats downloading blobs.
+	RunningPreheatGauge = promauto.NewGauge(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Subsystem: subsystem,
 		Name:      "running_preheats",
-		Help:      "Number of running image preheats.",
+		Help:      "Gauge of the number of running image preheats.",
 	})
 
-	// AuthUpdatesTotal counts credential pushes to daemons by result:
-	// success, failure or unsupported.
-	AuthUpdatesTotal = newCounterVec(prometheus.CounterOpts{
-		Namespace: namespace,
-		Subsystem: "auth",
-		Name:      "updates_total",
-		Help:      "Number of credential updates pushed to nydus daemons.",
-	}, labelResult, ResultSuccess, ResultFailure, ResultUnsupported)
-
-	// CacheEvictedBytesTotal counts bytes evicted from the blob cache by
+	// CacheEvictedBytesCount counts bytes evicted from the blob cache by
 	// reason: ttl, disk_usage or orphan.
-	CacheEvictedBytesTotal = newCounterVec(prometheus.CounterOpts{
+	CacheEvictedBytesCount = newCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
-		Subsystem: "cache",
-		Name:      "evicted_bytes_total",
-		Help:      "Bytes evicted from the blob cache.",
-	}, labelReason, ReasonTTL, ReasonDiskUsage, ReasonOrphan)
+		Subsystem: subsystem,
+		Name:      "cache_evicted_bytes_total",
+		Help:      "Counter of the number of bytes evicted from the blob cache.",
+	}, labelEvictionReason, EvictionReasonTTL, EvictionReasonDiskUsage, EvictionReasonOrphan)
 )
 
 // newCounterVec returns a registered counter vector of one label whose known

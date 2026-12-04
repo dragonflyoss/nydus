@@ -50,8 +50,8 @@ func (*fuseDriver) Mounted(mountpoint string) (bool, error) {
 		return false, fmt.Errorf("resolve mountpoint: %w", err)
 	}
 
-	resolved := filepath.Join(parent, filepath.Base(mountpoint))
-	mounts, err := mountinfo.GetMounts(mountinfo.SingleEntryFilter(resolved))
+	resolvedMountpoint := filepath.Join(parent, filepath.Base(mountpoint))
+	mounts, err := mountinfo.GetMounts(mountinfo.SingleEntryFilter(resolvedMountpoint))
 	if err != nil {
 		return false, fmt.Errorf("read mountinfo: %w", err)
 	}

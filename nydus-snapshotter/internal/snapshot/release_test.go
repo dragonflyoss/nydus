@@ -33,7 +33,7 @@ func TestSnapshotter_Run(t *testing.T) {
 			expect: func(t *testing.T, ctl *gomock.Controller, fileSystem *mocks.MockFileSystem) {
 				assert := assert.New(t)
 				released := make(chan struct{})
-				fileSystem.EXPECT().Release(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ nydusfs.UsedFunc) error {
+				fileSystem.EXPECT().ReconcileDaemons(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ nydusfs.UsedFunc) error {
 					select {
 					case released <- struct{}{}:
 					case <-ctx.Done():
@@ -70,8 +70,8 @@ func TestSnapshotter_Run(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					assert := assert.New(t)
 					gomock.InOrder(
-						fileSystem.EXPECT().Release(gomock.Any(), gomock.Any()).Return(errors.New("foo")).Times(1),
-						fileSystem.EXPECT().Release(gomock.Any(), gomock.Any()).Return(nil).Times(2),
+						fileSystem.EXPECT().ReconcileDaemons(gomock.Any(), gomock.Any()).Return(errors.New("foo")).Times(1),
+						fileSystem.EXPECT().ReconcileDaemons(gomock.Any(), gomock.Any()).Return(nil).Times(2),
 					)
 
 					sn, err := New(t.TempDir(), fileSystem)
@@ -111,7 +111,7 @@ func TestSnapshotter_usedImages(t *testing.T) {
 		{
 			name: "image used by a container",
 			mock: func(m *mocks.MockFileSystemMockRecorder) {
-				m.Mount(gomock.Any(), gomock.Any()).Return(mockMountpoint, nil).Times(1)
+				m.MountImage(gomock.Any(), gomock.Any()).Return(mockMountpoint, nil).Times(1)
 			},
 			expect: func(t *testing.T, sn *snapshotter) {
 				assert := assert.New(t)
@@ -132,7 +132,7 @@ func TestSnapshotter_usedImages(t *testing.T) {
 		{
 			name: "image used by a container of another namespace",
 			mock: func(m *mocks.MockFileSystemMockRecorder) {
-				m.Mount(gomock.Any(), gomock.Any()).Return(mockMountpoint, nil).Times(1)
+				m.MountImage(gomock.Any(), gomock.Any()).Return(mockMountpoint, nil).Times(1)
 			},
 			expect: func(t *testing.T, sn *snapshotter) {
 				assert := assert.New(t)

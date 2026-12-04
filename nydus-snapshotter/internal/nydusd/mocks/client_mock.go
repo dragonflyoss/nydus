@@ -42,60 +42,60 @@ func (m *MockClient) EXPECT() *MockClientMockRecorder {
 	return m.recorder
 }
 
-// Info mocks base method.
-func (m *MockClient) Info(ctx context.Context) (*nydusd.Info, error) {
+// CheckHealth mocks base method.
+func (m *MockClient) CheckHealth(ctx context.Context) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Info", ctx)
-	ret0, _ := ret[0].(*nydusd.Info)
+	ret := m.ctrl.Call(m, "CheckHealth", ctx)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// CheckHealth indicates an expected call of CheckHealth.
+func (mr *MockClientMockRecorder) CheckHealth(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CheckHealth", reflect.TypeOf((*MockClient)(nil).CheckHealth), ctx)
+}
+
+// GetDaemon mocks base method.
+func (m *MockClient) GetDaemon(ctx context.Context) (*nydusd.Daemon, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetDaemon", ctx)
+	ret0, _ := ret[0].(*nydusd.Daemon)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
-// Info indicates an expected call of Info.
-func (mr *MockClientMockRecorder) Info(ctx any) *gomock.Call {
+// GetDaemon indicates an expected call of GetDaemon.
+func (mr *MockClientMockRecorder) GetDaemon(ctx any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Info", reflect.TypeOf((*MockClient)(nil).Info), ctx)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetDaemon", reflect.TypeOf((*MockClient)(nil).GetDaemon), ctx)
 }
 
-// Metrics mocks base method.
-func (m *MockClient) Metrics(ctx context.Context) (map[string]*io_prometheus_client.MetricFamily, error) {
+// GetMetrics mocks base method.
+func (m *MockClient) GetMetrics(ctx context.Context) (map[string]*io_prometheus_client.MetricFamily, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Metrics", ctx)
+	ret := m.ctrl.Call(m, "GetMetrics", ctx)
 	ret0, _ := ret[0].(map[string]*io_prometheus_client.MetricFamily)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
-// Metrics indicates an expected call of Metrics.
-func (mr *MockClientMockRecorder) Metrics(ctx any) *gomock.Call {
+// GetMetrics indicates an expected call of GetMetrics.
+func (mr *MockClientMockRecorder) GetMetrics(ctx any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Metrics", reflect.TypeOf((*MockClient)(nil).Metrics), ctx)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetMetrics", reflect.TypeOf((*MockClient)(nil).GetMetrics), ctx)
 }
 
-// Ready mocks base method.
-func (m *MockClient) Ready(ctx context.Context) error {
+// UpdateBasicAuth mocks base method.
+func (m *MockClient) UpdateBasicAuth(ctx context.Context, auth string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Ready", ctx)
+	ret := m.ctrl.Call(m, "UpdateBasicAuth", ctx, auth)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// Ready indicates an expected call of Ready.
-func (mr *MockClientMockRecorder) Ready(ctx any) *gomock.Call {
+// UpdateBasicAuth indicates an expected call of UpdateBasicAuth.
+func (mr *MockClientMockRecorder) UpdateBasicAuth(ctx, auth any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Ready", reflect.TypeOf((*MockClient)(nil).Ready), ctx)
-}
-
-// UpdateAuth mocks base method.
-func (m *MockClient) UpdateAuth(ctx context.Context, auth string) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateAuth", ctx, auth)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// UpdateAuth indicates an expected call of UpdateAuth.
-func (mr *MockClientMockRecorder) UpdateAuth(ctx, auth any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateAuth", reflect.TypeOf((*MockClient)(nil).UpdateAuth), ctx, auth)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateBasicAuth", reflect.TypeOf((*MockClient)(nil).UpdateBasicAuth), ctx, auth)
 }

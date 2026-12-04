@@ -44,11 +44,27 @@ var (
 	bucketKeyDBVersion = []byte("version")
 )
 
+// DaemonState is the lifecycle state of a daemon record.
+type DaemonState string
+
+const (
+	// DaemonStateStarting is a daemon whose start is in progress and whose
+	// version and capabilities have not been recorded yet.
+	DaemonStateStarting DaemonState = "starting"
+
+	// DaemonStateRunning is a daemon that started and reported its version
+	// and capabilities.
+	DaemonStateRunning DaemonState = "running"
+)
+
 // Daemon is the record of a daemon serving one image, keyed by its
 // bootstrap chain ID.
 type Daemon struct {
 	// ChainID is the chain ID of the image's bootstrap layer.
 	ChainID string `json:"chain_id"`
+
+	// State is the lifecycle state of the daemon.
+	State DaemonState `json:"state"`
 
 	// Driver is the mount driver.
 	Driver string `json:"driver"`

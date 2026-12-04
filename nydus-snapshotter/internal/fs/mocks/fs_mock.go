@@ -58,88 +58,88 @@ func (mr *MockFileSystemMockRecorder) Gather() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Gather", reflect.TypeOf((*MockFileSystem)(nil).Gather))
 }
 
-// Mount mocks base method.
-func (m *MockFileSystem) Mount(ctx context.Context, image *fs.Image) (string, error) {
+// ListRunningBlobs mocks base method.
+func (m *MockFileSystem) ListRunningBlobs(ctx context.Context) (map[string]struct{}, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Mount", ctx, image)
-	ret0, _ := ret[0].(string)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// Mount indicates an expected call of Mount.
-func (mr *MockFileSystemMockRecorder) Mount(ctx, image any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Mount", reflect.TypeOf((*MockFileSystem)(nil).Mount), ctx, image)
-}
-
-// Preheat mocks base method.
-func (m *MockFileSystem) Preheat(ctx context.Context, image *fs.Image, credential *fs.PreheatCredential) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Preheat", ctx, image, credential)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// Preheat indicates an expected call of Preheat.
-func (mr *MockFileSystemMockRecorder) Preheat(ctx, image, credential any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Preheat", reflect.TypeOf((*MockFileSystem)(nil).Preheat), ctx, image, credential)
-}
-
-// Release mocks base method.
-func (m *MockFileSystem) Release(ctx context.Context, used fs.UsedFunc) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Release", ctx, used)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// Release indicates an expected call of Release.
-func (mr *MockFileSystemMockRecorder) Release(ctx, used any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Release", reflect.TypeOf((*MockFileSystem)(nil).Release), ctx, used)
-}
-
-// Reload mocks base method.
-func (m *MockFileSystem) Reload(ctx context.Context, cfg *config.Config) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Reload", ctx, cfg)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// Reload indicates an expected call of Reload.
-func (mr *MockFileSystemMockRecorder) Reload(ctx, cfg any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Reload", reflect.TypeOf((*MockFileSystem)(nil).Reload), ctx, cfg)
-}
-
-// Run mocks base method.
-func (m *MockFileSystem) Run(ctx context.Context) {
-	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "Run", ctx)
-}
-
-// Run indicates an expected call of Run.
-func (mr *MockFileSystemMockRecorder) Run(ctx any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Run", reflect.TypeOf((*MockFileSystem)(nil).Run), ctx)
-}
-
-// RunningBlobs mocks base method.
-func (m *MockFileSystem) RunningBlobs(ctx context.Context) (map[string]struct{}, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "RunningBlobs", ctx)
+	ret := m.ctrl.Call(m, "ListRunningBlobs", ctx)
 	ret0, _ := ret[0].(map[string]struct{})
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
-// RunningBlobs indicates an expected call of RunningBlobs.
-func (mr *MockFileSystemMockRecorder) RunningBlobs(ctx any) *gomock.Call {
+// ListRunningBlobs indicates an expected call of ListRunningBlobs.
+func (mr *MockFileSystemMockRecorder) ListRunningBlobs(ctx any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RunningBlobs", reflect.TypeOf((*MockFileSystem)(nil).RunningBlobs), ctx)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListRunningBlobs", reflect.TypeOf((*MockFileSystem)(nil).ListRunningBlobs), ctx)
+}
+
+// MountImage mocks base method.
+func (m *MockFileSystem) MountImage(ctx context.Context, image *fs.Image) (string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MountImage", ctx, image)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// MountImage indicates an expected call of MountImage.
+func (mr *MockFileSystemMockRecorder) MountImage(ctx, image any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MountImage", reflect.TypeOf((*MockFileSystem)(nil).MountImage), ctx, image)
+}
+
+// PreheatImage mocks base method.
+func (m *MockFileSystem) PreheatImage(ctx context.Context, image *fs.Image, credential *fs.PreheatCredential) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PreheatImage", ctx, image, credential)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// PreheatImage indicates an expected call of PreheatImage.
+func (mr *MockFileSystemMockRecorder) PreheatImage(ctx, image, credential any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PreheatImage", reflect.TypeOf((*MockFileSystem)(nil).PreheatImage), ctx, image, credential)
+}
+
+// ReconcileDaemons mocks base method.
+func (m *MockFileSystem) ReconcileDaemons(ctx context.Context, used fs.UsedFunc) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ReconcileDaemons", ctx, used)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ReconcileDaemons indicates an expected call of ReconcileDaemons.
+func (mr *MockFileSystemMockRecorder) ReconcileDaemons(ctx, used any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReconcileDaemons", reflect.TypeOf((*MockFileSystem)(nil).ReconcileDaemons), ctx, used)
+}
+
+// ReloadConfig mocks base method.
+func (m *MockFileSystem) ReloadConfig(ctx context.Context, cfg *config.Config) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ReloadConfig", ctx, cfg)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ReloadConfig indicates an expected call of ReloadConfig.
+func (mr *MockFileSystemMockRecorder) ReloadConfig(ctx, cfg any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReloadConfig", reflect.TypeOf((*MockFileSystem)(nil).ReloadConfig), ctx, cfg)
+}
+
+// Serve mocks base method.
+func (m *MockFileSystem) Serve() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Serve")
+}
+
+// Serve indicates an expected call of Serve.
+func (mr *MockFileSystemMockRecorder) Serve() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Serve", reflect.TypeOf((*MockFileSystem)(nil).Serve))
 }
 
 // StatPreheat mocks base method.
@@ -155,4 +155,16 @@ func (m *MockFileSystem) StatPreheat(chainID string) (*fs.Preheat, error) {
 func (mr *MockFileSystemMockRecorder) StatPreheat(chainID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StatPreheat", reflect.TypeOf((*MockFileSystem)(nil).StatPreheat), chainID)
+}
+
+// Stop mocks base method.
+func (m *MockFileSystem) Stop() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Stop")
+}
+
+// Stop indicates an expected call of Stop.
+func (mr *MockFileSystemMockRecorder) Stop() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Stop", reflect.TypeOf((*MockFileSystem)(nil).Stop))
 }

@@ -68,7 +68,7 @@ func TestService_PreheatImage(t *testing.T) {
 			req:  mockBasicRequest,
 			mock: func(mr *mocks.MockResolverMockRecorder, mf *fsmocks.MockFileSystemMockRecorder) {
 				mr.Resolve(gomock.Any(), "k8s.io", mockImageRef).Return(mockImage, nil).Times(1)
-				mf.Preheat(gomock.Any(), mockImage, &fs.PreheatCredential{Username: "user", Password: "pass"}).Return(nil).Times(1)
+				mf.PreheatImage(gomock.Any(), mockImage, &fs.PreheatCredential{Username: "user", Password: "pass"}).Return(nil).Times(1)
 			},
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
@@ -84,7 +84,7 @@ func TestService_PreheatImage(t *testing.T) {
 			},
 			mock: func(mr *mocks.MockResolverMockRecorder, mf *fsmocks.MockFileSystemMockRecorder) {
 				mr.Resolve(gomock.Any(), mockNamespace, mockImageRef).Return(mockImage, nil).Times(1)
-				mf.Preheat(gomock.Any(), mockImage, &fs.PreheatCredential{BearerToken: "token"}).Return(nil).Times(1)
+				mf.PreheatImage(gomock.Any(), mockImage, &fs.PreheatCredential{BearerToken: "token"}).Return(nil).Times(1)
 			},
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
@@ -183,7 +183,7 @@ func TestService_PreheatImage(t *testing.T) {
 			req:  mockBasicRequest,
 			mock: func(mr *mocks.MockResolverMockRecorder, mf *fsmocks.MockFileSystemMockRecorder) {
 				mr.Resolve(gomock.Any(), "k8s.io", mockImageRef).Return(mockImage, nil).Times(1)
-				mf.Preheat(gomock.Any(), mockImage, gomock.Any()).Return(fmt.Errorf("at most 1 images may preheat at once: %w", errdefs.ErrResourceExhausted)).Times(1)
+				mf.PreheatImage(gomock.Any(), mockImage, gomock.Any()).Return(fmt.Errorf("at most 1 images may preheat at once: %w", errdefs.ErrResourceExhausted)).Times(1)
 			},
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
@@ -195,7 +195,7 @@ func TestService_PreheatImage(t *testing.T) {
 			req:  mockBasicRequest,
 			mock: func(mr *mocks.MockResolverMockRecorder, mf *fsmocks.MockFileSystemMockRecorder) {
 				mr.Resolve(gomock.Any(), "k8s.io", mockImageRef).Return(mockImage, nil).Times(1)
-				mf.Preheat(gomock.Any(), mockImage, gomock.Any()).Return(errors.New("foo")).Times(1)
+				mf.PreheatImage(gomock.Any(), mockImage, gomock.Any()).Return(errors.New("foo")).Times(1)
 			},
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)

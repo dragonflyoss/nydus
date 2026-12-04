@@ -95,6 +95,10 @@ func (f *file) installed(containerPath string) (bool, error) {
 // content is copied to a temporary file beside it, synced and renamed over
 // it. The temporary name is fixed, so a file left by a write that died is
 // replaced by the next write.
+//
+//	[1] mkdir -p <dir> (0755) & remove any stale <dst>.tmp
+//	[2] create <dst>.tmp (O_EXCL) ─▶ copy ─▶ chmod ─▶ fsync ─▶ close
+//	[3] rename <dst>.tmp ─▶ <dst> (remove <dst>.tmp on error)
 func (f *file) write(containerPath string) (err error) {
 	if err := os.MkdirAll(filepath.Dir(containerPath), 0o755); err != nil {
 		return fmt.Errorf("create dir of %s: %w", containerPath, err)
@@ -247,8 +251,15 @@ func (i *Installer) certsFiles() ([]file, error) {
 // installFiles puts files on the host, skipping those already there. The
 // restart-required file is written before any of them, so a run that dies
 // before restarting the service is finished by the next one.
+//
+//	[1] diff each file by sha256 digest & mode ─▶ changedFiles
+//
+//	[2] if unit/binary/config.yaml changed:
+//	    write  /run/nydus-snapshotter/restart-required
+//
+//	[3] atomically write each file in changedFiles onto the host
 func (i *Installer) installFiles(ctx context.Context, files []file) error {
-	var changed []file
+	var changedFiles []file
 	for _, file := range files {
 		containerPath, err := i.containerPath(file.hostPath)
 		if err != nil {
@@ -261,17 +272,17 @@ func (i *Installer) installFiles(ctx context.Context, files []file) error {
 		}
 
 		if !installed {
-			changed = append(changed, file)
+			changedFiles = append(changedFiles, file)
 		}
 	}
 
-	if i.shouldRestart(changed) {
+	if i.shouldRestart(changedFiles) {
 		if err := i.writeRestartRequiredFile(); err != nil {
 			return err
 		}
 	}
 
-	for _, file := range changed {
+	for _, file := range changedFiles {
 		containerPath, err := i.containerPath(file.hostPath)
 		if err != nil {
 			return err
@@ -290,8 +301,8 @@ func (i *Installer) installFiles(ctx context.Context, files []file) error {
 // shouldRestart reports whether a changed file is one the service reads only
 // at start: its unit file, its binary or config.yaml. certs.d and nydus
 // binaries are read per daemon start.
-func (i *Installer) shouldRestart(changed []file) bool {
-	for _, file := range changed {
+func (i *Installer) shouldRestart(changedFiles []file) bool {
+	for _, file := range changedFiles {
 		switch file.hostPath {
 		case filepath.Join(unitDir, nydusSnapshotterServiceUnit), nydusSnapshotterBinary, config.DefaultPath:
 			return true

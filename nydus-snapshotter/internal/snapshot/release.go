@@ -28,8 +28,8 @@ func (s *snapshotter) Run(ctx context.Context) {
 		// Bound a pass by the interval; what it leaves the next one picks up.
 		// A pass that shutdown cut short is no failure.
 		passCtx, cancel := context.WithTimeout(ctx, releaseInterval)
-		if err := s.fileSystem.Release(passCtx, s.usedImages); err != nil && ctx.Err() == nil {
-			log.G(ctx).WithError(err).Error("release unused daemons")
+		if err := s.fileSystem.ReconcileDaemons(passCtx, s.usedImages); err != nil && ctx.Err() == nil {
+			log.G(ctx).WithError(err).Error("reconcile daemons")
 		}
 		cancel()
 

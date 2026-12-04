@@ -21,7 +21,7 @@ import (
 
 var mockUsername = "user"
 
-func TestClient_UpdateAuth(t *testing.T) {
+func TestClient_UpdateBasicAuth(t *testing.T) {
 	tests := []struct {
 		name    string
 		auth    string
@@ -36,7 +36,7 @@ func TestClient_UpdateAuth(t *testing.T) {
 					Username string `json:"username"`
 					Password string `json:"password"`
 				}
-				if r.Method != http.MethodPut || r.URL.Path != endpointBackendAuthBasic || json.NewDecoder(r.Body).Decode(&body) != nil || body.Username != mockUsername || body.Password != "pass" {
+				if r.Method != http.MethodPut || r.URL.Path != basicAuthPath || json.NewDecoder(r.Body).Decode(&body) != nil || body.Username != mockUsername || body.Password != "pass" {
 					w.WriteHeader(http.StatusTeapot)
 					return
 				}
@@ -82,6 +82,7 @@ func TestClient_UpdateAuth(t *testing.T) {
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
 				assert.ErrorIs(err, errdefs.ErrPermissionDenied)
+				assert.NotContains(err.Error(), "403 Forbidden: :")
 			},
 		},
 		{
@@ -179,12 +180,12 @@ func TestClient_UpdateAuth(t *testing.T) {
 			go func() { _ = server.Serve(listener) }()
 			defer server.Close()
 
-			tc.expect(t, NewClient(socket).UpdateAuth(t.Context(), tc.auth))
+			tc.expect(t, NewClient(socket).UpdateBasicAuth(t.Context(), tc.auth))
 		})
 	}
 }
 
-func TestClient_Ready(t *testing.T) {
+func TestClient_CheckHealth(t *testing.T) {
 	tests := []struct {
 		name    string
 		handler http.HandlerFunc
@@ -230,31 +231,31 @@ func TestClient_Ready(t *testing.T) {
 				defer server.Close()
 			}
 
-			tc.expect(t, NewClient(socket).Ready(t.Context()))
+			tc.expect(t, NewClient(socket).CheckHealth(t.Context()))
 		})
 	}
 }
 
-func TestClient_Info(t *testing.T) {
+func TestClient_GetDaemon(t *testing.T) {
 	tests := []struct {
 		name    string
 		handler http.HandlerFunc
-		expect  func(t *testing.T, info *Info, err error)
+		expect  func(t *testing.T, daemon *Daemon, err error)
 	}{
 		{
 			name: "describe the daemon",
 			handler: func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodGet || r.URL.Path != endpointDaemon {
+				if r.Method != http.MethodGet || r.URL.Path != daemonPath {
 					w.WriteHeader(http.StatusTeapot)
 					return
 				}
 
 				_, _ = w.Write([]byte(`{"version":"3.0.0","git_commit":"1a2b3c4d5","pid":42,"capabilities":["backend_auth_basic"]}`))
 			},
-			expect: func(t *testing.T, info *Info, err error) {
+			expect: func(t *testing.T, daemon *Daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				assert.Equal(&Info{Version: "3.0.0", GitCommit: "1a2b3c4d5", PID: 42, Capabilities: []string{CapabilityBackendAuthBasic}}, info)
+				assert.Equal(&Daemon{Version: "3.0.0", GitCommit: "1a2b3c4d5", PID: 42, Capabilities: []string{CapabilityBackendAuthBasic}}, daemon)
 			},
 		},
 		{
@@ -262,11 +263,11 @@ func TestClient_Info(t *testing.T) {
 			handler: func(w http.ResponseWriter, r *http.Request) {
 				_, _ = w.Write([]byte(`{"version":"3.1.0","pid":42,"capabilities":["backend_auth_basic","later"],"later":{"key":"value"}}`))
 			},
-			expect: func(t *testing.T, info *Info, err error) {
+			expect: func(t *testing.T, daemon *Daemon, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-				assert.Equal("3.1.0", info.Version)
-				assert.Equal([]string{CapabilityBackendAuthBasic, "later"}, info.Capabilities)
+				assert.Equal("3.1.0", daemon.Version)
+				assert.Equal([]string{CapabilityBackendAuthBasic, "later"}, daemon.Capabilities)
 			},
 		},
 		{
@@ -275,10 +276,10 @@ func TestClient_Info(t *testing.T) {
 				w.WriteHeader(http.StatusNotFound)
 				_, _ = w.Write([]byte("not found\n"))
 			},
-			expect: func(t *testing.T, info *Info, err error) {
+			expect: func(t *testing.T, daemon *Daemon, err error) {
 				assert := assert.New(t)
 				assert.ErrorIs(err, errdefs.ErrNotImplemented)
-				assert.Nil(info)
+				assert.Nil(daemon)
 			},
 		},
 		{
@@ -286,18 +287,18 @@ func TestClient_Info(t *testing.T) {
 			handler: func(w http.ResponseWriter, r *http.Request) {
 				_, _ = w.Write([]byte(`{"version":3}`))
 			},
-			expect: func(t *testing.T, info *Info, err error) {
+			expect: func(t *testing.T, daemon *Daemon, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "GET /api/v1/daemon: read answer")
-				assert.Nil(info)
+				assert.ErrorContains(err, "GET /api/v1/daemon: decode response")
+				assert.Nil(daemon)
 			},
 		},
 		{
 			name: "daemon that does not listen",
-			expect: func(t *testing.T, info *Info, err error) {
+			expect: func(t *testing.T, daemon *Daemon, err error) {
 				assert := assert.New(t)
 				assert.ErrorIs(err, syscall.ENOENT)
-				assert.Nil(info)
+				assert.Nil(daemon)
 			},
 		},
 	}
@@ -313,13 +314,13 @@ func TestClient_Info(t *testing.T) {
 				defer server.Close()
 			}
 
-			info, err := NewClient(socket).Info(t.Context())
-			tc.expect(t, info, err)
+			daemon, err := NewClient(socket).GetDaemon(t.Context())
+			tc.expect(t, daemon, err)
 		})
 	}
 }
 
-func TestClient_Metrics(t *testing.T) {
+func TestClient_GetMetrics(t *testing.T) {
 	tests := []struct {
 		name    string
 		handler http.HandlerFunc
@@ -346,7 +347,7 @@ func TestClient_Metrics(t *testing.T) {
 			},
 			expect: func(t *testing.T, families map[string]*dto.MetricFamily, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "GET /metrics: read answer")
+				assert.ErrorContains(err, "GET /metrics: decode response")
 				assert.Nil(families)
 			},
 		},
@@ -382,7 +383,7 @@ func TestClient_Metrics(t *testing.T) {
 				defer server.Close()
 			}
 
-			families, err := NewClient(socket).Metrics(t.Context())
+			families, err := NewClient(socket).GetMetrics(t.Context())
 			tc.expect(t, families, err)
 		})
 	}

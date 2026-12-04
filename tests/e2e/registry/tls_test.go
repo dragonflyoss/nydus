@@ -50,7 +50,7 @@ func TestTLS(t *testing.T) {
 		},
 		{
 			name: "CACertTrusts",
-			tls:  &mount.TLSConfig{CACert: caCert},
+			tls:  &mount.TLSConfig{CACerts: []string{caCert}},
 			expect: func(t *testing.T, err error) {
 				assert.NoError(t, err)
 			},

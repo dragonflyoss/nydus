@@ -279,6 +279,14 @@ func (s *snapshotter) Walk(ctx context.Context, fn snapshots.WalkFunc, filters .
 }
 
 // Cleanup removes the directories of removed snapshots.
+//
+//	[1] find orphan snapshot dirs under write tx (blocks concurrent creates)
+//	    readdir <root_dir>/snapshots/ \ storage.IDMap (<root_dir>/metadata.db)
+//
+//	[2] remove orphan dirs on disk
+//	    rm -rf  <root_dir>/snapshots/<orphan-id>/
+//
+//	[3] wake release worker to stop any now-unused daemons
 func (s *snapshotter) Cleanup(ctx context.Context) error {
 	var dirs []string
 	// Hold a write transaction so no snapshot is created while scanning.
@@ -306,6 +314,14 @@ func (s *snapshotter) Close() error {
 
 // prepareRemoteLayer commits an empty snapshot for a nydus data layer and
 // reports it as existing, so containerd adopts it and skips the download.
+//
+//	[1] create empty active snapshot
+//	    createSnapshot ─▶ <root_dir>/snapshots/<id>/{fs,work} + metadata.db
+//
+//	[2] commit immediately under target chain ID (remove active key on failure)
+//	    Commit(target, key) ─▶ metadata.db
+//
+//	[3] return ErrAlreadyExists so containerd skips downloading the data blob
 func (s *snapshotter) prepareRemoteLayer(ctx context.Context, key, parent, target string, opts []snapshots.Opt) error {
 	if _, _, err := s.createSnapshot(ctx, snapshots.KindActive, key, parent, opts); err != nil {
 		return err
@@ -352,6 +368,17 @@ func (s *snapshotter) createMounts(ctx context.Context, kind snapshots.Kind, key
 }
 
 // createSnapshot creates the directory and the record of a snapshot.
+//
+//	[1] create temp dir & subdirs under write tx
+//	    mkdir  <root_dir>/snapshots/new-*/fs    (0755)
+//	    mkdir  <root_dir>/snapshots/new-*/work  (0711, KindActive only)
+//
+//	[2] insert snapshot record & chown fs dir (idmap / parent uid:gid)
+//	    <root_dir>/metadata.db ◀─ storage.CreateSnapshot ─▶ snap.ID
+//	    chown  <root_dir>/snapshots/new-*/fs
+//
+//	[3] publish snapshot dir atomically (roll back rm -rf on any error)
+//	    rename <root_dir>/snapshots/new-*/ ─▶ <root_dir>/snapshots/<id>/
 func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, key, parent string, opts []snapshots.Opt) (snap storage.Snapshot, info snapshots.Info, err error) {
 	// Uid/gid mappings are honoured on every key but an unpack key, whose
 	// labels containerd 1.6 copies from image annotations; remoteLabels on

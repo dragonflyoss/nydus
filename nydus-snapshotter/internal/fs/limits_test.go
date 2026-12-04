@@ -19,16 +19,16 @@ import (
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
 	drivermocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs/driver/mocks"
 	keychainmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/keychain/mocks"
-	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/kmutex"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd"
 	nydusdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/nydusd/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/registry"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/store"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd"
 	systemdmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/systemd/mocks"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/util/kmutex"
 )
 
-func TestFileSystem_Reload(t *testing.T) {
+func TestFileSystem_ReloadConfig(t *testing.T) {
 	tests := []struct {
 		name   string
 		usage  uint64
@@ -156,13 +156,13 @@ func TestFileSystem_Reload(t *testing.T) {
 			t.Cleanup(func() { s.Close() })
 
 			f := &fileSystem{
-				systemd:      mockSystemd,
-				store:        s,
-				keychain:     keychainmocks.NewMockKeychain(ctl),
-				hosts:        registry.NewHosts(""),
-				driver:       drivermocks.NewMockDriver(ctl),
-				newClient:    func(string) nydusd.Client { return nydusdmocks.NewMockClient(ctl) },
-				daemonLocker: kmutex.New(),
+				systemd:         mockSystemd,
+				store:           s,
+				keychain:        keychainmocks.NewMockKeychain(ctl),
+				hosts:           registry.NewHosts(""),
+				driver:          drivermocks.NewMockDriver(ctl),
+				newDaemonClient: func(string) nydusd.Client { return nydusdmocks.NewMockClient(ctl) },
+				daemonLocker:    kmutex.New(),
 			}
 			f.cfg.Store(cfg)
 
@@ -170,7 +170,7 @@ func TestFileSystem_Reload(t *testing.T) {
 			next.Cgroup.MemoryMax = 4 << 30
 			next.Cgroup.CPUs = 2
 			next.Cgroup.Daemon.MemoryHigh = 1 << 30
-			tc.expect(t, f, f.Reload(t.Context(), &next))
+			tc.expect(t, f, f.ReloadConfig(t.Context(), &next))
 		})
 	}
 }

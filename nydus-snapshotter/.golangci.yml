@@ -44,7 +44,7 @@ linters:
         text: unused-parameter
     paths:
       # A verbatim copy of containerd's internal/kmutex.
-      - internal/kmutex
+      - internal/util/kmutex
 formatters:
   enable:
     - gci

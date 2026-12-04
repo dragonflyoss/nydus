@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	// readHeaderTimeout bounds reading request headers.
-	readHeaderTimeout = 10 * time.Second
+	// maxRequestsInFlight bounds concurrent /metrics scrapes so multiple
+	// scrapers cannot amplify daemon socket fan-out.
+	maxRequestsInFlight = 4
 
 	// shutdownTimeout bounds draining requests on stop.
 	shutdownTimeout = 10 * time.Second
@@ -45,17 +46,15 @@ func NewServer(addr string, daemons prometheus.Gatherer) (*Server, error) {
 	}
 
 	mux := http.NewServeMux()
-	// Serve what gathers and log the rest, so one daemon whose metrics
-	// clash never costs the scrape of every other metric.
 	mux.Handle("GET /metrics", promhttp.HandlerFor(prometheus.Gatherers{prometheus.DefaultGatherer, daemons}, promhttp.HandlerOpts{
-		ErrorLog:      log.L,
-		ErrorHandling: promhttp.ContinueOnError,
+		ErrorLog:            log.L,
+		ErrorHandling:       promhttp.ContinueOnError,
+		MaxRequestsInFlight: maxRequestsInFlight,
 	}))
 
 	return &Server{
 		server: &http.Server{
-			Handler:           mux,
-			ReadHeaderTimeout: readHeaderTimeout,
+			Handler: mux,
 		},
 		listener: listener,
 	}, nil

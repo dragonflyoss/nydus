@@ -138,18 +138,18 @@ func parseRegistryKey(addr string) (registryKey, error) {
 		value = "https://" + value
 	}
 
-	parsed, err := url.Parse(value)
+	parsedURL, err := url.Parse(value)
 	if err != nil {
 		return "", fmt.Errorf("parse registry %q: %w", addr, err)
 	}
 
 	// Treat /v2/ and /v1/ as equivalent to the hostname.
-	path := parsed.Path
+	path := parsedURL.Path
 	if strings.HasPrefix(path, "/v2/") || strings.HasPrefix(path, "/v1/") {
 		path = path[3:]
 	}
 
-	return newRegistryKey(parsed.Host, path), nil
+	return newRegistryKey(parsedURL.Host, path), nil
 }
 
 // matches reports whether target matches the key, which may have wildcards in
@@ -187,12 +187,12 @@ func (k registryKey) matches(target registryKey) (bool, error) {
 // split returns the host name parts, the port and the path of the key.
 func (k registryKey) split() ([]string, string, string, error) {
 	// url.Parse requires a scheme.
-	parsed, err := url.Parse("https://" + string(k))
+	parsedURL, err := url.Parse("https://" + string(k))
 	if err != nil {
 		return nil, "", "", err
 	}
 
 	// Hostname drops the brackets of an IPv6 literal, which a glob would read
 	// as a character class.
-	return strings.Split(parsed.Hostname(), "."), parsed.Port(), parsed.Path, nil
+	return strings.Split(parsedURL.Hostname(), "."), parsedURL.Port(), parsedURL.Path, nil
 }

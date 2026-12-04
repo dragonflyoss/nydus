@@ -1346,7 +1346,8 @@ backend:
       max_retries: 3
       tls:
         skip_verify: false
-        ca_cert: /etc/nydus/certs/registry-ca.pem
+        ca_certs:
+          - /etc/nydus/certs/registry-ca.pem
     # dragonfly:
     #   scheduler_endpoint: http://dragonfly-scheduler.dragonfly-system.svc:8002
     #   request_timeout: 1m
@@ -1422,8 +1423,8 @@ Fields under `backend.config`:
 			`http://127.0.0.1:65001`.
 	- `tls` (optional): the TLS settings for connections to the registry.
 		- `skip_verify` (default `false`): skip TLS certificate verification.
-		- `ca_cert` (optional): a CA certificate path with PEM format to trust
-			in addition to the system roots; the file may bundle multiple
+		- `ca_certs` (optional): CA certificate paths with PEM format to trust
+			in addition to the system roots; each file may bundle multiple
 			certificates.
 - `dragonfly` (optional): routes blob `GET`s through the Dragonfly client SDK
 	(crate `dragonfly-client-request`) for P2P distribution, carrying a

@@ -18,7 +18,8 @@ backend:
         addr: http://127.0.0.1:65001
       tls:
         skip_verify: true
-        ca_cert: /etc/nydus/certs/registry-ca.pem
+        ca_certs:
+          - /etc/nydus/certs/registry-ca.pem
     dragonfly:
       scheduler_endpoint: http://127.0.0.1:8002
       request_timeout: 10s

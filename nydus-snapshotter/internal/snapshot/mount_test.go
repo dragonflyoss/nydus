@@ -35,7 +35,7 @@ func TestSnapshotter_Mounts(t *testing.T) {
 			name:   "mount container on the nydus daemon",
 			labels: mockBootstrapLabels,
 			mock: func(m *mocks.MockFileSystemMockRecorder) {
-				m.Mount(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, image *nydusfs.Image) (string, error) {
+				m.MountImage(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, image *nydusfs.Image) (string, error) {
 					if image.ChainID != mockBootstrapChainID || image.Ref != mockImageRef || !strings.HasSuffix(image.SnapshotFSDir, "/fs") {
 						return "", errdefs.ErrInvalidArgument
 					}
@@ -60,7 +60,7 @@ func TestSnapshotter_Mounts(t *testing.T) {
 			name:   "bind a view of the nydus daemon read only",
 			labels: mockBootstrapLabels,
 			mock: func(m *mocks.MockFileSystemMockRecorder) {
-				m.Mount(gomock.Any(), gomock.Any()).Return(mockMountpoint, nil).Times(1)
+				m.MountImage(gomock.Any(), gomock.Any()).Return(mockMountpoint, nil).Times(1)
 			},
 			expect: func(t *testing.T, sn Snapshotter, root string) {
 				assert := assert.New(t)
@@ -73,7 +73,7 @@ func TestSnapshotter_Mounts(t *testing.T) {
 			name:   "remove a container snapshot whose daemon fails",
 			labels: mockBootstrapLabels,
 			mock: func(m *mocks.MockFileSystemMockRecorder) {
-				m.Mount(gomock.Any(), gomock.Any()).Return("", errdefs.ErrUnavailable).Times(1)
+				m.MountImage(gomock.Any(), gomock.Any()).Return("", errdefs.ErrUnavailable).Times(1)
 			},
 			expect: func(t *testing.T, sn Snapshotter, root string) {
 				assert := assert.New(t)

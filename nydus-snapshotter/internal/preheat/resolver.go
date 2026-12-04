@@ -61,6 +61,15 @@ func NewResolver(addr string, snapshotter snapshot.Snapshotter) Resolver {
 // Resolve returns the nydus image of a reference containerd has pulled into
 // a namespace: its normalized reference and the bootstrap layer this
 // snapshotter unpacked.
+//
+//	[1] parse image reference & connect to containerd
+//	    ParseReference(ref) ─▶ containerd.New(<containerd.addr>)
+//
+//	[2] fetch image layers & compute chain IDs
+//	    GetImage(namespace, name) ─▶ RootFS (diffIDs) ─▶ identity.ChainIDs
+//
+//	[3] locate unpacked bootstrap snapshot in local metastore
+//	    snapshotter.NydusImage(chainIDs) ─▶ *fs.Image (ChainID, SnapshotFSDir)
 func (r *resolver) Resolve(ctx context.Context, namespace, ref string) (*fs.Image, error) {
 	named, err := registry.ParseReference(ref)
 	if err != nil {
