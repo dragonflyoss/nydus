@@ -21,17 +21,17 @@ import (
 
 func TestOverlayNamespace(t *testing.T) {
 	t.Parallel()
-	for _, b := range overlayLowerBackends {
-		t.Run(b.name, func(t *testing.T) {
+	for _, lower := range overlayLowers {
+		t.Run(lower.name, func(t *testing.T) {
 			t.Parallel()
-			b.require(t)
-			runOverlayNamespace(t, b)
+			lower.require(t)
+			runOverlayNamespace(t, lower)
 		})
 	}
 }
 
-func runOverlayNamespace(t *testing.T, b overlayLowerBackend) {
-	_, lower1 := b.buildCustomLower(t, "ns1", func(src string) {
+func runOverlayNamespace(t *testing.T, lower overlayLower) {
+	_, lower1 := lower.build(t, "ns1", func(src string) {
 		if !assert.NoError(t, os.MkdirAll(filepath.Join(src, "dir/sub"), 0o755)) ||
 			!assert.NoError(t, os.WriteFile(filepath.Join(src, "reg"), []byte("reg"), 0o644)) ||
 			!assert.NoError(t, os.WriteFile(filepath.Join(src, "dir/sub/f"), []byte("sub"), 0o644)) ||
@@ -45,7 +45,7 @@ func runOverlayNamespace(t *testing.T, b overlayLowerBackend) {
 			t.FailNow()
 		}
 	})
-	_, lower2 := b.buildCustomLower(t, "ns2", func(src string) {
+	_, lower2 := lower.build(t, "ns2", func(src string) {
 		if !assert.NoError(t, os.WriteFile(filepath.Join(src, "from_l2"), []byte("l2"), 0o644)) {
 			t.FailNow()
 		}
@@ -53,7 +53,7 @@ func runOverlayNamespace(t *testing.T, b overlayLowerBackend) {
 
 	t.Run("WhiteoutsRenameGetcwdAndSGID", func(t *testing.T) {
 		t.Parallel()
-		guardAgainstDropCaches(t, b)
+		lower.guardDropCaches(t)
 		ov := mountOverlayWith(t, []string{lower1}, "ext4", "index=off,redirect_dir=on")
 
 		for _, name := range []string{"reg", "sym", "fifo", "cdev", "bdev"} {
@@ -220,7 +220,7 @@ func runOverlayNamespace(t *testing.T, b overlayLowerBackend) {
 
 	t.Run("BakedMultiLowerWhiteoutAndOpaque", func(t *testing.T) {
 		t.Parallel()
-		_, l0 := b.buildCustomLower(t, "ov_baked_l0", func(src string) {
+		_, l0 := lower.build(t, "ov_baked_l0", func(src string) {
 			if !assert.NoError(t, os.WriteFile(filepath.Join(src, "victim"), []byte("hidden"), 0o644)) ||
 				!assert.NoError(t, os.WriteFile(filepath.Join(src, "kept"), []byte("still-here"), 0o644)) ||
 				!assert.NoError(t, os.MkdirAll(filepath.Join(src, "dir"), 0o755)) ||
@@ -229,7 +229,7 @@ func runOverlayNamespace(t *testing.T, b overlayLowerBackend) {
 				t.FailNow()
 			}
 		})
-		_, l1 := b.buildCustomLower(t, "ov_baked_l1", func(src string) {
+		_, l1 := lower.build(t, "ov_baked_l1", func(src string) {
 			if !assert.NoError(t, unix.Mknod(filepath.Join(src, "victim"), unix.S_IFCHR, int(unix.Mkdev(0, 0)))) ||
 				!assert.NoError(t, os.MkdirAll(filepath.Join(src, "dir"), 0o755)) ||
 				!assert.NoError(t, unix.Lsetxattr(filepath.Join(src, "dir"), "trusted.overlay.opaque", []byte("y"), 0)) ||
@@ -265,7 +265,7 @@ func runOverlayNamespace(t *testing.T, b overlayLowerBackend) {
 
 	t.Run("StaleUpperDentryAndWorkdirCleanup", func(t *testing.T) {
 		t.Parallel()
-		_, lower := b.buildCustomLower(t, "ov_stale", func(src string) {
+		_, lowerDir := lower.build(t, "ov_stale", func(src string) {
 			if !assert.NoError(t, os.WriteFile(filepath.Join(src, "base"), []byte("base"), 0o644)) {
 				t.FailNow()
 			}
@@ -283,7 +283,7 @@ func runOverlayNamespace(t *testing.T, b overlayLowerBackend) {
 			t.FailNow()
 		}
 
-		opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s,index=off", lower, upper, work)
+		opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s,index=off", lowerDir, upper, work)
 		if !assert.NoError(t, unix.Mount("overlay", merged, "overlay", 0, opts)) {
 			t.FailNow()
 		}
@@ -321,7 +321,7 @@ func runOverlayNamespace(t *testing.T, b overlayLowerBackend) {
 
 	t.Run("IndexOriginMismatchAndRelatime", func(t *testing.T) {
 		t.Parallel()
-		_, idxLower1 := b.buildCustomLower(t, "ov_idx_l1", func(src string) {
+		_, idxLower1 := lower.build(t, "ov_idx_l1", func(src string) {
 			if !assert.NoError(t, os.WriteFile(filepath.Join(src, "f"), []byte("from-l1"), 0o644)) {
 				t.FailNow()
 			}
@@ -329,8 +329,8 @@ func runOverlayNamespace(t *testing.T, b overlayLowerBackend) {
 
 		// Verifying index=on rejects an upperdir mounted against a different
 		// lowerdir with ESTALE requires distinct non-null superblock UUIDs.
-		if b.hasUUID {
-			_, idxLower2 := b.buildCustomLower(t, "ov_idx_l2", func(src string) {
+		if lower.hasUUID {
+			_, idxLower2 := lower.build(t, "ov_idx_l2", func(src string) {
 				if !assert.NoError(t, os.WriteFile(filepath.Join(src, "f"), []byte("from-l2"), 0o644)) {
 					t.FailNow()
 				}
@@ -389,7 +389,7 @@ func runOverlayNamespace(t *testing.T, b overlayLowerBackend) {
 
 	t.Run("RedirectOriginIsolationAndOpaqueAbsoluteRedirect", func(t *testing.T) {
 		t.Parallel()
-		_, lower := b.buildCustomLower(t, "ov_redir", func(src string) {
+		_, lowerDir := lower.build(t, "ov_redir", func(src string) {
 			if !assert.NoError(t, os.MkdirAll(filepath.Join(src, "a/b"), 0o755)) ||
 				!assert.NoError(t, os.WriteFile(filepath.Join(src, "a/b/leaf"), []byte("orig-leaf"), 0o644)) ||
 				!assert.NoError(t, os.MkdirAll(filepath.Join(src, "dup"), 0o755)) ||
@@ -399,7 +399,7 @@ func runOverlayNamespace(t *testing.T, b overlayLowerBackend) {
 			}
 		})
 
-		ov := mountOverlayWith(t, []string{lower}, "ext4", "redirect_dir=on,index=off")
+		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "redirect_dir=on,index=off")
 		if !assert.NoError(t, os.Rename(filepath.Join(ov.merged, "a/b"), filepath.Join(ov.merged, "c_b"))) ||
 			!assert.NoError(t, os.RemoveAll(filepath.Join(ov.merged, "a"))) ||
 			!assert.NoError(t, os.Mkdir(filepath.Join(ov.merged, "a"), 0o755)) {
@@ -444,14 +444,14 @@ func runOverlayNamespace(t *testing.T, b overlayLowerBackend) {
 
 	t.Run("NestedOverlayFileHandles", func(t *testing.T) {
 		t.Parallel()
-		_, lower := b.buildCustomLower(t, "ov_nested_fh", func(src string) {
+		_, lowerDir := lower.build(t, "ov_nested_fh", func(src string) {
 			if !assert.NoError(t, os.MkdirAll(filepath.Join(src, "sub"), 0o755)) ||
 				!assert.NoError(t, os.WriteFile(filepath.Join(src, "sub/f"), []byte("nested-fh"), 0o644)) {
 				t.FailNow()
 			}
 		})
 
-		inner := mountOverlayWith(t, []string{lower}, "ext4", "index=on,nfs_export=on,xino=on")
+		inner := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=on,nfs_export=on,xino=on")
 		outer := mountOverlayWith(t, []string{inner.merged}, "ext4", "index=on,nfs_export=on,xino=on")
 
 		fPath := filepath.Join(outer.merged, "sub/f")
@@ -488,7 +488,7 @@ func runOverlayNamespace(t *testing.T, b overlayLowerBackend) {
 
 	t.Run("EscapedSpecialCharsLowerdir", func(t *testing.T) {
 		t.Parallel()
-		_, lower := b.buildCustomLower(t, "ov_escaped", func(src string) {
+		_, lowerDir := lower.build(t, "ov_escaped", func(src string) {
 			if !assert.NoError(t, os.WriteFile(filepath.Join(src, "hello"), []byte("special-path"), 0o644)) {
 				t.FailNow()
 			}
@@ -496,7 +496,7 @@ func runOverlayNamespace(t *testing.T, b overlayLowerBackend) {
 
 		tricky := filepath.Join(env.WorkDir(t), "lower with space,comma:colon")
 		if !assert.NoError(t, os.MkdirAll(tricky, 0o755)) ||
-			!assert.NoError(t, unix.Mount(lower, tricky, "", unix.MS_BIND, "")) {
+			!assert.NoError(t, unix.Mount(lowerDir, tricky, "", unix.MS_BIND, "")) {
 			t.FailNow()
 		}
 
@@ -509,7 +509,7 @@ func runOverlayNamespace(t *testing.T, b overlayLowerBackend) {
 			t.FailNow()
 		}
 
-		opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s,index=off,redirect_dir=off,xino=off", escaped, upper, work)
+		opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s,%s", escaped, upper, work, overlayOfflineOpts)
 		if !assert.NoError(t, unix.Mount("overlay", merged, "overlay", 0, opts)) {
 			t.FailNow()
 		}

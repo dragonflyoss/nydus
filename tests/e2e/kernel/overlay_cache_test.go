@@ -25,17 +25,17 @@ const (
 )
 
 func TestOverlayCacheEviction(t *testing.T) {
-	for _, b := range overlayLowerBackends {
-		t.Run(b.name, func(t *testing.T) {
-			b.require(t)
-			runOverlayCacheEviction(t, b)
+	for _, lower := range overlayLowers {
+		t.Run(lower.name, func(t *testing.T) {
+			lower.require(t)
+			runOverlayCacheEviction(t, lower)
 		})
 	}
 }
 
-func runOverlayCacheEviction(t *testing.T, b overlayLowerBackend) {
+func runOverlayCacheEviction(t *testing.T, lower overlayLower) {
 	t.Run("XinoStInoAndDInoAfterDropCaches", func(t *testing.T) {
-		_, lower1 := b.buildCustomLower(t, "l1", func(src string) {
+		_, lower1 := lower.build(t, "l1", func(src string) {
 			if !assert.NoError(t, os.MkdirAll(filepath.Join(src, "dir1/sub"), 0o755)) ||
 				!assert.NoError(t, os.WriteFile(filepath.Join(src, "dir1/file1"), []byte("lower1-data"), 0o644)) ||
 				!assert.NoError(t, os.WriteFile(filepath.Join(src, "dir1/sub/deep"), []byte("deep-data"), 0o644)) ||
@@ -43,16 +43,15 @@ func runOverlayCacheEviction(t *testing.T, b overlayLowerBackend) {
 				t.FailNow()
 			}
 		})
-		_, lower2 := b.buildCustomLower(t, "l2", func(src string) {
+		_, lower2 := lower.build(t, "l2", func(src string) {
 			if !assert.NoError(t, os.WriteFile(filepath.Join(src, "layer2_file"), []byte("lower2-data"), 0o644)) {
 				t.FailNow()
 			}
 		})
 
-		// On a null-UUID lower fs (FUSE), overlayfs requires index=on to enable
-		// lower origin decoding (fs/overlayfs/super.c:ovl_lower_uuid_ok).
+		// Null-UUID lower mounts require index=on for origin decoding (ovl_lower_uuid_ok).
 		xinoOpts := "xino=on,redirect_dir=on"
-		if !b.hasUUID {
+		if !lower.hasUUID {
 			xinoOpts = "index=on,xino=on,redirect_dir=on"
 		}
 		ov := mountOverlayWith(t, []string{lower1}, "ext4", xinoOpts)
@@ -120,7 +119,7 @@ func runOverlayCacheEviction(t *testing.T, b overlayLowerBackend) {
 	})
 
 	t.Run("HardlinkIdentityAndNlinkAfterDropCaches", func(t *testing.T) {
-		_, lower := b.buildCustomLower(t, "hl", func(src string) {
+		_, lowerDir := lower.build(t, "hl", func(src string) {
 			p := filepath.Join(src, "hl_a")
 			if !assert.NoError(t, os.WriteFile(p, []byte("shared-content"), 0o644)) ||
 				!assert.NoError(t, os.Link(p, filepath.Join(src, "hl_b"))) ||
@@ -129,7 +128,7 @@ func runOverlayCacheEviction(t *testing.T, b overlayLowerBackend) {
 			}
 		})
 
-		ov := mountOverlayWith(t, []string{lower}, "ext4", "index=on,xino=on")
+		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=on,xino=on")
 		var stA0, stB0, stC0 unix.Stat_t
 		if !assert.NoError(t, unix.Stat(filepath.Join(ov.merged, "hl_a"), &stA0)) ||
 			!assert.NoError(t, unix.Stat(filepath.Join(ov.merged, "hl_b"), &stB0)) ||
@@ -167,10 +166,9 @@ func runOverlayCacheEviction(t *testing.T, b overlayLowerBackend) {
 				assert.EqualValues(t, 3, st.Nlink)
 				assert.Equal(t, "shared-content-updated", string(got))
 
-				// On EROFS (all kernels) and FUSE (Linux < 6.16), also verify immediate
-				// cached dentry revalidation on the decoded lower origin before hl_c
-				// splices the disconnected dentry (regression guard for FUSE lookup("/")).
-				if !fuseDisconnectedEpochBug(b) {
+				// Also verify cached dentry revalidation on the decoded origin
+				// (regression guard for FUSE lookup("/")).
+				if !lower.hasDisconnectedDentryEpochBug() {
 					var st2 unix.Stat_t
 					if !assert.NoError(t, unix.Stat(p, &st2)) {
 						t.FailNow()
@@ -192,7 +190,7 @@ func runOverlayCacheEviction(t *testing.T, b overlayLowerBackend) {
 	})
 
 	t.Run("ExportFSFileHandlesAfterDropCaches", func(t *testing.T) {
-		_, lower1 := b.buildCustomLower(t, "exp1", func(src string) {
+		_, lower1 := lower.build(t, "exp1", func(src string) {
 			if !assert.NoError(t, os.MkdirAll(filepath.Join(src, "parent/child"), 0o755)) ||
 				!assert.NoError(t, os.WriteFile(filepath.Join(src, "pure_lower"), []byte("pure-lower"), 0o644)) ||
 				!assert.NoError(t, os.WriteFile(filepath.Join(src, "to_copyup"), []byte("copyup-base"), 0o644)) ||
@@ -202,7 +200,7 @@ func runOverlayCacheEviction(t *testing.T, b overlayLowerBackend) {
 				t.FailNow()
 			}
 		})
-		_, lower2 := b.buildCustomLower(t, "exp2", func(src string) {
+		_, lower2 := lower.build(t, "exp2", func(src string) {
 			if !assert.NoError(t, os.WriteFile(filepath.Join(src, "upper_lower"), []byte("from-l2"), 0o644)) {
 				t.FailNow()
 			}
@@ -284,9 +282,8 @@ func runOverlayCacheEviction(t *testing.T, b overlayLowerBackend) {
 		fstest.DropCaches(t, "3")
 		decodeAll()
 
-		// RO multi-lower overlay with nfs_export=on requires distinct non-null
-		// superblock UUIDs on the lower layers (ovl_lower_uuid_ok).
-		if b.hasUUID {
+		// RO multi-lower nfs_export=on requires distinct non-null lower UUIDs.
+		if lower.hasUUID {
 			roMerged := filepath.Join(env.WorkDir(t), "ro_export")
 			if !assert.NoError(t, os.MkdirAll(roMerged, 0o755)) {
 				t.FailNow()
@@ -353,7 +350,7 @@ func runOverlayCacheEviction(t *testing.T, b overlayLowerBackend) {
 		capNetBind := fstest.EncodeFileCaps(1<<unix.CAP_NET_BIND_SERVICE, 0)
 		compressedData := bytes.Repeat([]byte("nydus-erofs-lz4-metacopy-block-"), 8192)
 
-		_, lower := b.buildCustomLower(t, "layouts", func(src string) {
+		_, lowerDir := lower.build(t, "layouts", func(src string) {
 			if !assert.NoError(t, os.WriteFile(filepath.Join(src, "inline_100b"), bytes.Repeat([]byte("A"), 100), 0o644)) ||
 				!assert.NoError(t, os.WriteFile(filepath.Join(src, "lz4_256k"), compressedData, 0o644)) {
 				t.FailNow()
@@ -397,7 +394,7 @@ func runOverlayCacheEviction(t *testing.T, b overlayLowerBackend) {
 			}
 		})
 
-		ov := mountOverlayWith(t, []string{lower}, "ext4", "metacopy=on,redirect_dir=on,index=on")
+		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "metacopy=on,redirect_dir=on,index=on")
 
 		fstest.DropCaches(t, "2")
 		gotLZ4, err := os.ReadFile(filepath.Join(ov.merged, "lz4_256k"))
@@ -443,7 +440,7 @@ func runOverlayCacheEviction(t *testing.T, b overlayLowerBackend) {
 
 		assert.True(t, bytes.Equal(append(append([]byte(nil), compressedData...), []byte("TAIL-APPEND")...), gotFull))
 
-		gotLower, err := os.ReadFile(filepath.Join(lower, "lz4_256k"))
+		gotLower, err := os.ReadFile(filepath.Join(lowerDir, "lz4_256k"))
 		if !assert.NoError(t, err) {
 			t.FailNow()
 		}
@@ -452,7 +449,7 @@ func runOverlayCacheEviction(t *testing.T, b overlayLowerBackend) {
 	})
 
 	t.Run("WhiteoutOpaqueNegDentryAfterDropCaches", func(t *testing.T) {
-		_, lower := b.buildCustomLower(t, "wh", func(src string) {
+		_, lowerDir := lower.build(t, "wh", func(src string) {
 			if !assert.NoError(t, os.MkdirAll(filepath.Join(src, "d"), 0o755)) ||
 				!assert.NoError(t, os.WriteFile(filepath.Join(src, "d/old1"), []byte("1"), 0o644)) ||
 				!assert.NoError(t, os.WriteFile(filepath.Join(src, "d/old2"), []byte("2"), 0o644)) ||
@@ -462,7 +459,7 @@ func runOverlayCacheEviction(t *testing.T, b overlayLowerBackend) {
 			}
 		})
 
-		ov := mountOverlayWith(t, []string{lower}, "ext4", "index=off")
+		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=off")
 
 		if !assert.NoError(t, os.Remove(filepath.Join(ov.merged, "gone1"))) ||
 			!assert.NoError(t, os.Remove(filepath.Join(ov.merged, "gone2"))) ||
@@ -514,7 +511,7 @@ func runOverlayCacheEviction(t *testing.T, b overlayLowerBackend) {
 	})
 
 	t.Run("ConcurrentDropCachesStress", func(t *testing.T) {
-		_, lower := b.buildCustomLower(t, "stress_ov", func(src string) {
+		_, lowerDir := lower.build(t, "stress_ov", func(src string) {
 			for i := range 16 {
 				p := filepath.Join(src, fmt.Sprintf("f%02d", i))
 				if !assert.NoError(t, os.WriteFile(p, bytes.Repeat([]byte{byte('a' + i)}, 16384), 0o644)) {
@@ -527,17 +524,11 @@ func runOverlayCacheEviction(t *testing.T, b overlayLowerBackend) {
 		})
 
 		stressOpts := "index=on,xino=on,redirect_dir=on"
-		if fuseDisconnectedEpochBug(b) {
-			// On Linux >= 6.16 (through 7.0), fuse_get_dentry() leaves disconnected
-			// dentries at d_time=0 < fc->epoch=1, so any overlayfs origin decode
-			// after drop_caches permanently fails subsequent revalidations with ESTALE.
-			// Setting index=off,xino=off,redirect_dir=off satisfies ovl_allow_offline_changes
-			// and disables origin handle decoding for the null-UUID FUSE lowerdir while
-			// still stressing concurrent copy-up, reads, xattrs, renames, unlinks, and
-			// drop_caches=2/3 without ignoring any errors.
-			stressOpts = "index=off,xino=off,redirect_dir=off"
+		if lower.hasDisconnectedDentryEpochBug() {
+			stressOpts = overlayOfflineOpts
 		}
-		ov := mountOverlayWith(t, []string{lower}, "ext4", stressOpts)
+
+		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", stressOpts)
 		ctx, cancel := context.WithTimeout(t.Context(), overlayDropStressDuration)
 		defer cancel()
 

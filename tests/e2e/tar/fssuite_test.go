@@ -24,6 +24,11 @@ import (
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 )
 
+const (
+	mergeTarLayout = "tar-erofs-lz4"
+	e2eXattrPAXKey = "SCHILY.xattr.user.e2e"
+)
+
 func TestContinuityFSSuite(t *testing.T) {
 	t.Parallel()
 	mount.FUSE{}.Require(t)
@@ -32,37 +37,43 @@ func TestContinuityFSSuite(t *testing.T) {
 
 func TestContinuityFSSuiteMergeEROFS(t *testing.T) {
 	t.Parallel()
-	mount.MustHaveEROFS(t, fixture.MustLayout(t, "erofs-lz4"))
-	fstest.FSSuite(t, &nydusMergeApplier{t: t})
+	mount.MustHaveEROFS(t, fixture.MustLayout(t, mergeTarLayout))
+	fstest.FSSuite(t, &nydusMergeApplier{t: t, adapter: mount.Kernel{}})
 }
 
 func TestContinuityFSSuiteNoParentsEROFS(t *testing.T) {
 	t.Parallel()
-	mount.MustHaveEROFS(t, fixture.MustLayout(t, "erofs-lz4"))
-	fstest.FSSuite(t, &nydusMergeApplier{t: t, stripUnchangedParents: true})
+	mount.MustHaveEROFS(t, fixture.MustLayout(t, mergeTarLayout))
+	fstest.FSSuite(t, &nydusMergeApplier{t: t, adapter: mount.Kernel{}, stripUnchangedParents: true})
 }
 
 func TestContinuityFSSuiteMergeFUSE(t *testing.T) {
 	t.Parallel()
 	mount.FUSE{}.Require(t)
-	fstest.FSSuite(t, &nydusMergeApplier{t: t, useFUSE: true})
+	fstest.FSSuite(t, &nydusMergeApplier{t: t, adapter: mount.FUSE{}})
 }
 
 func TestContinuityFSSuiteNoParentsFUSE(t *testing.T) {
 	t.Parallel()
 	mount.FUSE{}.Require(t)
-	fstest.FSSuite(t, &nydusMergeApplier{t: t, stripUnchangedParents: true, useFUSE: true})
+	fstest.FSSuite(t, &nydusMergeApplier{t: t, adapter: mount.FUSE{}, stripUnchangedParents: true})
 }
 
 type nydusMergeApplier struct {
 	t                     *testing.T
+	adapter               mount.Adapter
 	stripUnchangedParents bool
-	useFUSE               bool
 	work                  string
 	blobDir               string
 	prevTree              string
 	blobs                 []string
 	stepIdx               int
+}
+
+func (a *nydusMergeApplier) isFUSE() bool {
+	_, ok := a.adapter.(mount.FUSE)
+
+	return ok
 }
 
 func (a *nydusMergeApplier) TestContext(ctx context.Context) (context.Context, func(), error) {
@@ -120,11 +131,9 @@ func (a *nydusMergeApplier) Apply(ctx context.Context, change fstest.Applier) (s
 			return "", nil, err
 		}
 	}
-	if a.useFUSE {
-		// containerd/continuity's CheckDirectoryEqual fails if listxattr returns
-		// EOPNOTSUPP (which nydus-fuse does for no_xattr images). Matching
-		// nydusLayerApplier below, tag the first non-whiteout entry so merged
-		// FUSE mounts keep xattrs enabled.
+	if a.isFUSE() {
+		// Tag the first entry so nydus-fuse keeps xattrs enabled; continuity's
+		// CheckDirectoryEqual fails on EOPNOTSUPP from listxattr.
 		tarBytes, err = tagFirstEntryXattr(tarBytes)
 		if err != nil {
 			return "", nil, err
@@ -133,7 +142,7 @@ func (a *nydusMergeApplier) Apply(ctx context.Context, change fstest.Applier) (s
 
 	var blob string
 	root, release, err := runStep(a.t, func(step testing.TB) string {
-		layout := fixture.MustLayout(step, "tar-erofs-lz4")
+		layout := fixture.MustLayout(step, mergeTarLayout)
 		layerBoot := filepath.Join(a.work, fmt.Sprintf("layer-%02d.boot", a.stepIdx))
 		blob, _ = fixture.BuildTar(step, a.blobDir, layerBoot, bytes.NewReader(tarBytes), layout)
 		blobs := append(slices.Clone(a.blobs), blob)
@@ -145,16 +154,15 @@ func (a *nydusMergeApplier) Apply(ctx context.Context, change fstest.Applier) (s
 			env.Run(step, env.Nydus(step), args...)
 		}
 
-		if a.useFUSE {
-			img := fixture.Image{Bootstrap: boot, BlobDir: a.blobDir, Blobs: blobs}
-
-			return mount.Mount(step, mount.FUSE{}, img, mount.Options{}).Root
+		img := fixture.Image{
+			Layout:    layout,
+			Bootstrap: boot,
+			BlobDir:   a.blobDir,
+			Blobs:     blobs,
+			Merged:    len(blobs) > 1,
 		}
 
-		mnt := filepath.Join(step.TempDir(), "mnt")
-		mount.EROFS(step, mnt, boot, blobs)
-
-		return mnt
+		return mount.Mount(step, a.adapter, img, mount.Options{}).Root
 	})
 	if err != nil {
 		return "", nil, err
@@ -216,7 +224,7 @@ func tagFirstEntryXattr(data []byte) ([]byte, error) {
 
 	for {
 		hdr, err := tr.Next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
@@ -231,7 +239,7 @@ func tagFirstEntryXattr(data []byte) ([]byte, error) {
 				hdr.PAXRecords = map[string]string{}
 			}
 
-			hdr.PAXRecords["SCHILY.xattr.user.e2e"] = "1"
+			hdr.PAXRecords[e2eXattrPAXKey] = "1"
 			tagged = true
 		}
 
@@ -276,41 +284,13 @@ func (a *nydusLayerApplier) Apply(ctx context.Context, change fstest.Applier) (s
 		return "", nil, err
 	}
 
-	var layer bytes.Buffer
-	tr, tw := tar.NewReader(&diff), tar.NewWriter(&layer)
-
-	for first := true; ; first = false {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return "", nil, err
-		}
-
-		if first {
-			hdr.Format = tar.FormatPAX
-			if hdr.PAXRecords == nil {
-				hdr.PAXRecords = map[string]string{}
-			}
-
-			hdr.PAXRecords["SCHILY.xattr.user.e2e"] = "1"
-		}
-
-		if err := tw.WriteHeader(hdr); err != nil {
-			return "", nil, err
-		}
-		if _, err := io.Copy(tw, tr); err != nil {
-			return "", nil, err
-		}
-	}
-
-	if err := tw.Close(); err != nil {
+	tarBytes, err := tagFirstEntryXattr(diff.Bytes())
+	if err != nil {
 		return "", nil, err
 	}
 
 	return runStep(a.t, func(step testing.TB) string {
-		img, err := fixture.PackTar(step, &layer, step.TempDir(), tarLayout{}.compressor, tarLayout{}.chunkSize)
+		img, err := fixture.PackTar(step, bytes.NewReader(tarBytes), step.TempDir(), tarLayout{}.compressor, tarLayout{}.chunkSize)
 		if err != nil {
 			step.Fatal(err)
 		}

@@ -15,7 +15,7 @@ use fuser::{
 
 use nydus_format::erofs::{
     ErofsInode, XattrEntry, EROFS_FT_BLKDEV, EROFS_FT_CHRDEV, EROFS_FT_DIR, EROFS_FT_FIFO,
-    EROFS_FT_REG_FILE, EROFS_FT_SOCK, EROFS_FT_SYMLINK,
+    EROFS_FT_REG_FILE, EROFS_FT_SOCK, EROFS_FT_SYMLINK, EROFS_UUID_SIZE,
 };
 use nydus_telemetry::metrics;
 
@@ -42,18 +42,14 @@ pub struct ErofsFs {
     no_open: AtomicBool,
     no_opendir: AtomicBool,
     no_xattr: bool,
-    /// Per-image 32-bit FUSE inode generation derived from the EROFS superblock
-    /// UUID, so Linux FUSE `FILEID_INO64_GEN` file handles reject stale
-    /// `trusted.overlay.origin` references when an upperdir is reused over a
-    /// different image.
-    generation: u64,
+    inode_generation: Generation,
 }
 
 impl ErofsFs {
     pub fn new(reader: Arc<ErofsReader>) -> io::Result<Self> {
         let sb = reader.superblock();
         let root_nid = sb.root_nid();
-        let generation = image_generation(&sb.uuid);
+        let inode_generation = Generation(u64::from(derive_inode_generation(&sb.uuid)));
         let root = reader.inode(root_nid)?;
         let no_xattr = reader
             .read_xattrs(root_nid, &root)?
@@ -66,7 +62,7 @@ impl ErofsFs {
             no_open: AtomicBool::new(false),
             no_opendir: AtomicBool::new(false),
             no_xattr,
-            generation,
+            inode_generation,
         })
     }
 
@@ -82,12 +78,15 @@ impl ErofsFs {
         );
     }
 
+    /// Returns the FUSE entry generation for `ino`.
+    ///
+    /// Linux's `fuse_lookup_name()` requires `FUSE_ROOT_ID` to carry
+    /// generation 0.
     fn entry_generation(&self, ino: u64) -> Generation {
-        // Linux's fuse_lookup_name() requires FUSE_ROOT_ID to have generation 0.
         if ino == FUSE_ROOT_ID {
             Generation(0)
         } else {
-            Generation(self.generation)
+            self.inode_generation
         }
     }
 
@@ -158,17 +157,15 @@ impl ErofsFs {
         }
     }
 
-    /// Returns the nid `name` resolves to under the inode `parent_nid`, "."
-    /// being the inode itself whatever its type, see `FUSE_EXPORT_SUPPORT`.
+    /// Returns the nid `name` resolves to under `parent_nid`.
     ///
-    /// Also resolves "/" to `parent_nid`: when overlayfs with `index=on` decodes
-    /// a lower FUSE origin file handle after cache eviction, `fuse_get_dentry()`
-    /// returns a disconnected anonymous dentry (`d_obtain_alias`, `d_parent == d`,
-    /// `d_name == "/"`) with its entry timeout invalidated. On the next access,
-    /// `ovl_revalidate_real()` calls `fuse_dentry_revalidate()`, which sends
-    /// `FUSE_LOOKUP(parent=ino, name="/")`. Because VFS path splitting never
-    /// passes `'/'` in a regular component, `b"/"` uniquely identifies this
-    /// disconnected-dentry self-revalidation.
+    /// Resolves `"."` and `"/"` to `parent_nid` regardless of inode type:
+    /// `"."` is used by `FUSE_EXPORT_SUPPORT`, and `"/"` is sent by
+    /// `fuse_dentry_revalidate()` on a disconnected anonymous dentry
+    /// (`d_obtain_alias`, `d_parent == d`, `d_name == "/"`) after overlayfs
+    /// decodes a lower FUSE origin handle following cache eviction. VFS path
+    /// splitting never passes `'/'` in a regular component, so `b"/"`
+    /// uniquely identifies disconnected-dentry self-revalidation.
     fn lookup_nid(&self, parent_nid: u64, name: &[u8]) -> io::Result<Option<u64>> {
         if name == b"." || name == b"/" {
             return Ok(Some(parent_nid));
@@ -300,18 +297,24 @@ fn should_hide_xattr(ino: u64, entry: &XattrEntry) -> bool {
     (ino == FUSE_ROOT_ID && entry.is_nydus()) || entry.is_nydus_dir_implicit()
 }
 
-/// Folds the 16-byte EROFS superblock UUID into a deterministic 32-bit FUSE
-/// inode generation (stored in `u64` for `fuser::Generation`). An all-zero
-/// legacy UUID maps to 0.
-fn image_generation(uuid: &[u8; 16]) -> u64 {
-    if uuid == &[0u8; 16] {
+/// Derives a deterministic 32-bit FUSE inode generation from the EROFS
+/// superblock UUID.
+///
+/// An all-zero legacy UUID maps to 0. Any non-zero UUID maps to a non-zero
+/// `u32` so it survives Linux VFS truncation into `inode->i_generation`.
+fn derive_inode_generation(uuid: &[u8; EROFS_UUID_SIZE]) -> u32 {
+    if *uuid == [0u8; EROFS_UUID_SIZE] {
         return 0;
     }
-    let mut folded = 0u32;
-    for chunk in uuid.chunks_exact(4) {
-        folded ^= u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+
+    let folded = uuid.chunks_exact(4).fold(0u32, |acc, chunk| {
+        acc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+    });
+    if folded == 0 {
+        1
+    } else {
+        folded
     }
-    u64::from(if folded == 0 { 1 } else { folded })
 }
 
 impl Filesystem for ErofsFs {
@@ -1069,23 +1072,31 @@ mod tests {
     }
 
     #[test]
-    fn image_generation_tracks_superblock_uuid() {
-        assert_eq!(image_generation(&[0u8; 16]), 0);
-        let a = [
+    fn derive_inode_generation_folds_superblock_uuid() {
+        let cancelling_uuid = [
             0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
             0xdc, 0xfe,
         ];
-        // Non-zero UUID whose 32-bit chunks XOR to 0 still yields a non-zero generation.
-        assert_eq!(image_generation(&a), 1);
-        let mut b = a;
-        b[0] ^= 0x55;
-        assert_ne!(image_generation(&b), 0);
-        assert_eq!(image_generation(&b), image_generation(&b));
-        assert_ne!(image_generation(&a), image_generation(&b));
-        assert!(image_generation(&b) <= u64::from(u32::MAX));
+        let mut distinct_uuid = cancelling_uuid;
+        distinct_uuid[0] ^= 0x55;
 
-        // Verify FUSE_ROOT_ID always reports generation 0 while non-root inodes
-        // carry the image generation.
+        let test_cases = [
+            ([0u8; EROFS_UUID_SIZE], 0u32),
+            (cancelling_uuid, 1u32),
+            (distinct_uuid, 0x55u32),
+        ];
+
+        for (uuid, expected) in test_cases {
+            assert_eq!(derive_inode_generation(&uuid), expected);
+            assert_eq!(
+                derive_inode_generation(&uuid),
+                derive_inode_generation(&uuid)
+            );
+        }
+    }
+
+    #[test]
+    fn lookup_reports_root_generation_zero_and_resolves_disconnected_slash() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source");
         fs::create_dir(&source).unwrap();
@@ -1108,12 +1119,33 @@ mod tests {
             ErofsReader::open_metadata_only(&bootstrap).unwrap(),
         ))
         .unwrap();
-        assert_ne!(filesystem.generation, 0);
+        let expected_generation = filesystem.inode_generation.0;
+        assert_ne!(expected_generation, 0);
         assert_eq!(filesystem.entry_generation(FUSE_ROOT_ID), Generation(0));
         assert_eq!(
             filesystem.entry_generation(FUSE_ROOT_ID + 1),
-            Generation(filesystem.generation)
+            Generation(expected_generation)
         );
+
+        let (_session, mut kernel) = Kernel::serve(filesystem);
+
+        for name in [b".\0".as_slice(), b"/\0".as_slice()] {
+            let (error, entry) = kernel.request(Opcode::Lookup, FUSE_ROOT_ID, name);
+            assert_eq!(error, 0);
+            assert_eq!(read_u64_at(&entry, 0), FUSE_ROOT_ID);
+            assert_eq!(read_u64_at(&entry, 8), 0);
+        }
+
+        let (error, entry) = kernel.request(Opcode::Lookup, FUSE_ROOT_ID, b"file\0");
+        assert_eq!(error, 0);
+        let file_ino = read_u64_at(&entry, 0);
+        assert_ne!(file_ino, FUSE_ROOT_ID);
+        assert_eq!(read_u64_at(&entry, 8), expected_generation);
+
+        let (error, entry) = kernel.request(Opcode::Lookup, file_ino, b"/\0");
+        assert_eq!(error, 0);
+        assert_eq!(read_u64_at(&entry, 0), file_ino);
+        assert_eq!(read_u64_at(&entry, 8), expected_generation);
     }
 
     #[test]

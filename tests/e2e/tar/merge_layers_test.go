@@ -24,10 +24,9 @@ import (
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 )
 
-func TestMultiLayerTarMergeEROFS(t *testing.T) {
+func TestMultiLayerTarMerge(t *testing.T) {
 	t.Parallel()
-	layout := fixture.MustLayout(t, "tar-erofs-lz4")
-	mount.MustHaveEROFS(t, layout)
+	layout := fixture.MustLayout(t, mergeTarLayout)
 
 	mtime := time.Unix(1700000000, 0)
 	tc := tartest.TarContext{}.WithUIDGID(0, 0).WithModTime(mtime)
@@ -371,34 +370,21 @@ func TestMultiLayerTarMergeEROFS(t *testing.T) {
 				}
 			}
 
-			zeroDirMtime := func(entries []fstest.Entry) []fstest.Entry {
-				for i := range entries {
-					if entries[i].Type == fstest.TypeDir {
-						entries[i].MtimeSec = 0
-						entries[i].MtimeNsec = 0
-					}
-				}
-
-				return entries
+			img := fixture.Image{
+				Layout:    layout,
+				Bootstrap: mergedBoot,
+				BlobDir:   blobDir,
+				Blobs:     blobs,
+				Merged:    true,
 			}
-
-			verifyMergedBoth(t, work, blobDir, mergedBoot, blobs, func(t *testing.T, mnt string, isFUSE bool) {
-				if !isFUSE {
-					assert.NoError(t, contfstest.CheckDirectoryEqual(ref, mnt))
-				}
-
-				if isFUSE || tc.checkXattrs || tc.checkNlink {
-					fstest.CompareTree(t, zeroDirMtime(fstest.ScanTree(t, ref)), zeroDirMtime(fstest.ScanTree(t, mnt)), fstest.CompareOptions{Nlink: isFUSE || tc.checkNlink})
-				}
-			})
+			verifyMergedTree(t, img, ref, tc.checkXattrs, tc.checkNlink)
 		})
 	}
 }
 
-func TestDeepLayerStackMergeEROFS(t *testing.T) {
+func TestDeepLayerStackMerge(t *testing.T) {
 	t.Parallel()
-	layout := fixture.MustLayout(t, "tar-erofs-lz4")
-	mount.MustHaveEROFS(t, layout)
+	layout := fixture.MustLayout(t, mergeTarLayout)
 
 	const numLayers = 12
 	work := env.WorkDir(t)
@@ -445,30 +431,19 @@ func TestDeepLayerStackMergeEROFS(t *testing.T) {
 	mergedBoot := filepath.Join(work, "merged.boot")
 	env.Run(t, env.Nydus(t), append([]string{"merge", "--bootstrap", mergedBoot}, blobs...)...)
 
-	zeroDirMtime := func(entries []fstest.Entry) []fstest.Entry {
-		for i := range entries {
-			if entries[i].Type == fstest.TypeDir {
-				entries[i].MtimeSec = 0
-				entries[i].MtimeNsec = 0
-			}
-		}
-
-		return entries
+	img := fixture.Image{
+		Layout:    layout,
+		Bootstrap: mergedBoot,
+		BlobDir:   blobDir,
+		Blobs:     blobs,
+		Merged:    true,
 	}
-
-	verifyMergedBoth(t, work, blobDir, mergedBoot, blobs, func(t *testing.T, mnt string, isFUSE bool) {
-		if !isFUSE {
-			assert.NoError(t, contfstest.CheckDirectoryEqual(ref, mnt))
-		} else {
-			fstest.CompareTree(t, zeroDirMtime(fstest.ScanTree(t, ref)), zeroDirMtime(fstest.ScanTree(t, mnt)), fstest.CompareOptions{Nlink: true})
-		}
-	})
+	verifyMergedTree(t, img, ref, false, false)
 }
 
-func TestLargeFileMergedEROFS(t *testing.T) {
+func TestLargeFileMerged(t *testing.T) {
 	t.Parallel()
-	layout := fixture.MustLayout(t, "tar-erofs-lz4")
-	mount.MustHaveEROFS(t, layout)
+	layout := fixture.MustLayout(t, mergeTarLayout)
 
 	const bigSize = int64(4<<30 + 4097)
 	work := env.WorkDir(t)
@@ -512,7 +487,14 @@ func TestLargeFileMergedEROFS(t *testing.T) {
 	mergedBoot := filepath.Join(work, "merged.boot")
 	env.Run(t, env.Nydus(t), "merge", "--bootstrap", mergedBoot, blob1, blob2)
 
-	verifyMergedBoth(t, work, blobDir, mergedBoot, []string{blob1, blob2}, func(t *testing.T, mnt string, _ bool) {
+	img := fixture.Image{
+		Layout:    layout,
+		Bootstrap: mergedBoot,
+		BlobDir:   blobDir,
+		Blobs:     []string{blob1, blob2},
+		Merged:    true,
+	}
+	forEachMergedMount(t, img, func(t *testing.T, mnt string) {
 		gotUpper, err := os.ReadFile(filepath.Join(mnt, "upper.txt"))
 		assert.NoError(t, err)
 		assert.Equal(t, "hello", string(gotUpper))
@@ -548,10 +530,9 @@ func TestLargeFileMergedEROFS(t *testing.T) {
 	})
 }
 
-func TestMultiLayerTarMergeBoundariesEROFS(t *testing.T) {
+func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 	t.Parallel()
-	layout := fixture.MustLayout(t, "tar-erofs-lz4")
-	mount.MustHaveEROFS(t, layout)
+	layout := fixture.MustLayout(t, mergeTarLayout)
 
 	tc := tartest.TarContext{}.WithUIDGID(0, 0).WithModTime(time.Unix(1700000000, 0))
 
@@ -595,7 +576,14 @@ func TestMultiLayerTarMergeBoundariesEROFS(t *testing.T) {
 		merged := filepath.Join(work, "merged.boot")
 		env.Run(t, env.Nydus(t), "merge", "--bootstrap", merged, b0, b1)
 
-		verifyMergedBoth(t, work, blobDir, merged, []string{b0, b1}, func(t *testing.T, mnt string, _ bool) {
+		img := fixture.Image{
+			Layout:    layout,
+			Bootstrap: merged,
+			BlobDir:   blobDir,
+			Blobs:     []string{b0, b1},
+			Merged:    true,
+		}
+		forEachMergedMount(t, img, func(t *testing.T, mnt string) {
 			got, rerr := os.ReadFile(filepath.Join(mnt, "real/keep"))
 			assert.NoError(t, rerr)
 			assert.Equal(t, "safe", string(got))
@@ -624,7 +612,14 @@ func TestMultiLayerTarMergeBoundariesEROFS(t *testing.T) {
 		merged := filepath.Join(work, "merged.boot")
 		env.Run(t, env.Nydus(t), "merge", "--bootstrap", merged, b0, b1)
 
-		verifyMergedBoth(t, work, blobDir, merged, []string{b0, b1}, func(t *testing.T, mnt string, _ bool) {
+		img := fixture.Image{
+			Layout:    layout,
+			Bootstrap: merged,
+			BlobDir:   blobDir,
+			Blobs:     []string{b0, b1},
+			Merged:    true,
+		}
+		forEachMergedMount(t, img, func(t *testing.T, mnt string) {
 			_, werr := os.Lstat(filepath.Join(mnt, ".wh.bar"))
 			assert.ErrorIs(t, werr, os.ErrNotExist)
 
@@ -635,19 +630,61 @@ func TestMultiLayerTarMergeBoundariesEROFS(t *testing.T) {
 	})
 }
 
-func verifyMergedBoth(t *testing.T, work, blobDir, mergedBoot string, blobs []string, verify func(t *testing.T, mnt string, isFUSE bool)) {
+var mergedMountBackends = []struct {
+	name    string
+	adapter mount.Adapter
+}{
+	{name: "EROFS", adapter: mount.Kernel{}},
+	{name: "FUSE", adapter: mount.FUSE{}},
+}
+
+func mountMerged(t *testing.T, adapter mount.Adapter, img fixture.Image) string {
 	t.Helper()
-	t.Run("EROFS", func(t *testing.T) {
-		mnt := filepath.Join(work, "kernel")
-		mount.EROFS(t, mnt, mergedBoot, blobs)
-		verify(t, mnt, false)
-	})
-	t.Run("FUSE", func(t *testing.T) {
-		mount.FUSE{}.Require(t)
-		img := fixture.Image{Bootstrap: mergedBoot, BlobDir: blobDir, Blobs: blobs}
-		mnt := mount.Mount(t, mount.FUSE{}, img, mount.Options{}).Root
-		verify(t, mnt, true)
-	})
+	if mount.TraitsOf(adapter).Daemonless {
+		mount.MustHaveEROFS(t, img.Layout)
+	} else {
+		adapter.Require(t)
+	}
+
+	return mount.Mount(t, adapter, img, mount.Options{}).Root
+}
+
+func forEachMergedMount(t *testing.T, img fixture.Image, verify func(t *testing.T, mnt string)) {
+	t.Helper()
+	for _, backend := range mergedMountBackends {
+		t.Run(backend.name, func(t *testing.T) {
+			verify(t, mountMerged(t, backend.adapter, img))
+		})
+	}
+}
+
+func verifyMergedTree(t *testing.T, img fixture.Image, ref string, checkXattrs, checkNlink bool) {
+	t.Helper()
+	wantTree := zeroDirMtimes(fstest.ScanTree(t, ref))
+
+	for _, backend := range mergedMountBackends {
+		t.Run(backend.name, func(t *testing.T) {
+			mnt := mountMerged(t, backend.adapter, img)
+			_, isFUSE := backend.adapter.(mount.FUSE)
+			if !isFUSE {
+				assert.NoError(t, contfstest.CheckDirectoryEqual(ref, mnt))
+			}
+			if isFUSE || checkXattrs || checkNlink {
+				fstest.CompareTree(t, wantTree, zeroDirMtimes(fstest.ScanTree(t, mnt)), fstest.CompareOptions{Nlink: isFUSE || checkNlink})
+			}
+		})
+	}
+}
+
+func zeroDirMtimes(entries []fstest.Entry) []fstest.Entry {
+	for i := range entries {
+		if entries[i].Type == fstest.TypeDir {
+			entries[i].MtimeSec = 0
+			entries[i].MtimeNsec = 0
+		}
+	}
+
+	return entries
 }
 
 func tryBuildTarLayer(t *testing.T, blobDir, boot string, layer []byte, layout fixture.Layout) (string, error) {

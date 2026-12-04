@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -17,7 +18,11 @@ import (
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 )
 
-const overlayfsSuperMagic = 0x794c7630
+const (
+	overlayfsSuperMagic = 0x794c7630
+	overlayLowerLayout  = "erofs-lz4"
+	overlayOfflineOpts  = "index=off,redirect_dir=off,xino=off"
+)
 
 type overlayMount struct {
 	merged string
@@ -96,13 +101,7 @@ func mountOverlayWith(t testing.TB, lowers []string, upperKind, extraOpts string
 		t.FailNow()
 	}
 
-	if extraOpts == "index=off" || extraOpts == "default_permissions,index=off" {
-		// Explicitly disable redirect_dir and xino alongside index=off so
-		// kernels compiled with CONFIG_OVERLAY_FS_REDIRECT_DIR=y satisfy
-		// ovl_allow_offline_changes() and do not decode null-UUID FUSE origins
-		// across concurrent drop_caches (Linux >= 6.16 fuse_get_dentry bug).
-		extraOpts += ",redirect_dir=off,xino=off"
-	}
+	extraOpts = normalizeOverlayOpts(extraOpts)
 
 	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", strings.Join(lowers, ":"), upper, work)
 	if extraOpts != "" {
@@ -117,54 +116,62 @@ func mountOverlayWith(t testing.TB, lowers []string, upperKind, extraOpts string
 	return &overlayMount{merged: merged, upper: upper, work: work, lowers: lowers, opts: opts}
 }
 
-type overlayLowerBackend struct {
-	name       string
-	layoutName string
+func normalizeOverlayOpts(extraOpts string) string {
+	if extraOpts == "" {
+		return ""
+	}
+
+	tokens := strings.Split(extraOpts, ",")
+	if !slices.Contains(tokens, "index=off") {
+		return extraOpts
+	}
+
+	for _, tok := range tokens {
+		if strings.HasPrefix(tok, "redirect_dir=") || strings.HasPrefix(tok, "xino=") {
+			return extraOpts
+		}
+	}
+
+	// Explicitly disable redirect_dir and xino alongside bare index=off so
+	// kernels with CONFIG_OVERLAY_FS_REDIRECT_DIR=y satisfy
+	// ovl_allow_offline_changes() and skip lower origin handle decoding.
+	return extraOpts + ",redirect_dir=off,xino=off"
+}
+
+type overlayLower struct {
+	name    string
+	adapter mount.Adapter
 	// hasUUID reports whether the lower filesystem exposes a persistent non-null
-	// superblock UUID (sb->s_uuid). Kernel EROFS embeds a per-image UUID; Linux
-	// FUSE leaves s_uuid null, so overlayfs cannot verify origin across multiple
-	// null-UUID lower mounts (fs/overlayfs/super.c:ovl_lower_uuid_ok).
-	hasUUID    bool
-	require    func(t testing.TB)
-	mountImage func(t testing.TB, img fixture.Image) string
+	// superblock UUID (sb->s_uuid); Linux FUSE leaves s_uuid null, so overlayfs
+	// rejects multi-lower origin verification (ovl_lower_uuid_ok).
+	hasUUID bool
 }
 
-var overlayLowerBackends = []overlayLowerBackend{
-	{
-		name:       "EROFS",
-		layoutName: "erofs-lz4",
-		hasUUID:    true,
-		require: func(t testing.TB) {
-			t.Helper()
-			mount.MustHaveEROFS(t, fixture.MustLayout(t, "erofs-lz4"))
-			env.MustHaveFilesystem(t, "overlay")
-		},
-		mountImage: func(t testing.TB, img fixture.Image) string {
-			t.Helper()
-
-			return mountEROFS(t, img.Bootstrap, mount.DeviceFiles(t, img.Bootstrap, img.BlobDir, ""))
-		},
-	},
-	{
-		name:       "FUSE",
-		layoutName: "erofs-lz4",
-		hasUUID:    false,
-		require: func(t testing.TB) {
-			t.Helper()
-			mount.FUSE{}.Require(t)
-			env.MustHaveFilesystem(t, "overlay")
-		},
-		mountImage: func(t testing.TB, img fixture.Image) string {
-			t.Helper()
-
-			return mount.Mount(t, mount.FUSE{}, img, mount.Options{}).Root
-		},
-	},
+var overlayLowers = []overlayLower{
+	{name: "EROFS", adapter: mount.Kernel{}, hasUUID: true},
+	{name: "FUSE", adapter: mount.FUSE{}, hasUUID: false},
 }
 
-func (b overlayLowerBackend) buildCustomLower(t testing.TB, name string, populate func(src string)) (fixture.Image, string) {
+func (l overlayLower) require(t testing.TB) {
 	t.Helper()
-	layout := fixture.MustLayout(t, b.layoutName)
+	if mount.TraitsOf(l.adapter).Daemonless {
+		mount.MustHaveEROFS(t, fixture.MustLayout(t, overlayLowerLayout))
+	} else {
+		l.adapter.Require(t)
+	}
+
+	env.MustHaveFilesystem(t, "overlay")
+}
+
+func (l overlayLower) mount(t testing.TB, img fixture.Image) string {
+	t.Helper()
+
+	return mount.Mount(t, l.adapter, img, mount.Options{}).Root
+}
+
+func (l overlayLower) build(t testing.TB, name string, populate func(src string)) (fixture.Image, string) {
+	t.Helper()
+	layout := fixture.MustLayout(t, overlayLowerLayout)
 	dir := filepath.Join(env.WorkDir(t), name)
 	src := filepath.Join(dir, "src")
 	if !assert.NoError(t, os.MkdirAll(src, 0o755)) {
@@ -174,25 +181,27 @@ func (b overlayLowerBackend) buildCustomLower(t testing.TB, name string, populat
 	populate(src)
 	img := fixture.BuildImage(t, dir, src, layout)
 
-	return img, b.mountImage(t, img)
+	return img, l.mount(t, img)
 }
 
-// On Linux >= 6.16 (through 7.0), fuse_get_dentry() allocates a disconnected
-// dentry via d_obtain_alias() without setting entry->d_time = fc->epoch
-// (leaving d_time=0 while fc->epoch starts at 1). When overlayfs decodes a
-// FUSE lower origin handle after slab eviction (drop_caches=2/3), any later
-// cached path lookup triggers ovl_revalidate_real() -> fuse_dentry_revalidate(),
-// which immediately sees entry->d_time < fc->epoch -> 0 -> -ESTALE without
-// sending FUSE_LOOKUP to userspace and without dropping the overlay dentry.
-// EROFS and FUSE on Linux < 6.16 do not have this kernel bug.
-func fuseDisconnectedEpochBug(b overlayLowerBackend) bool {
-	return !b.hasUUID && env.KernelAtLeast(6, 16)
+func (l overlayLower) isFUSE() bool {
+	_, ok := l.adapter.(mount.FUSE)
+
+	return ok
 }
 
-func guardAgainstDropCaches(t testing.TB, b overlayLowerBackend) {
+// hasDisconnectedDentryEpochBug reports whether the running kernel hits the
+// Linux >= 6.16 fuse_get_dentry() bug where disconnected dentries keep
+// d_time=0 < fc->epoch=1, causing subsequent cached ovl_revalidate_real()
+// calls after drop_caches to fail with ESTALE.
+func (l overlayLower) hasDisconnectedDentryEpochBug() bool {
+	return l.isFUSE() && env.KernelAtLeast(6, 16)
+}
+
+func (l overlayLower) guardDropCaches(t testing.TB) {
 	t.Helper()
-	if fuseDisconnectedEpochBug(b) {
-		fstest.HoldDropCaches(t)
+	if l.hasDisconnectedDentryEpochBug() {
+		fstest.BlockDropCaches(t)
 	}
 }
 
@@ -214,18 +223,18 @@ func assertDirentInos(t *testing.T, dir string) {
 
 func TestOverlayUpperReuse(t *testing.T) {
 	t.Parallel()
-	for _, b := range overlayLowerBackends {
-		t.Run(b.name, func(t *testing.T) {
+	for _, lower := range overlayLowers {
+		t.Run(lower.name, func(t *testing.T) {
 			t.Parallel()
-			b.require(t)
-			guardAgainstDropCaches(t, b)
-			runOverlayUpperReuse(t, b)
+			lower.require(t)
+			lower.guardDropCaches(t)
+			runOverlayUpperReuse(t, lower)
 		})
 	}
 }
 
-func runOverlayUpperReuse(t *testing.T, b overlayLowerBackend) {
-	layout := fixture.MustLayout(t, b.layoutName)
+func runOverlayUpperReuse(t *testing.T, lower overlayLower) {
+	layout := fixture.MustLayout(t, overlayLowerLayout)
 
 	dir := env.WorkDir(t)
 	tmpfsDir := filepath.Join(dir, "tmpfs")
@@ -245,7 +254,7 @@ func runOverlayUpperReuse(t *testing.T, b overlayLowerBackend) {
 	second := buildOverlayImage(t, dir, "second", layout, fileCount, "e")
 
 	require.True(t, t.Run("WriteUpperLayer", func(t *testing.T) {
-		mergedDir := mountOverlay(t, b, first, upperDir, workDir)
+		mergedDir := mountOverlay(t, lower, first, upperDir, workDir)
 		for i := fileCount / 2; i < fileCount; i++ {
 			appendFile(t, filepath.Join(mergedDir, fmt.Sprintf("f%02d", i)), appendedBytes)
 		}
@@ -268,7 +277,7 @@ func runOverlayUpperReuse(t *testing.T, b overlayLowerBackend) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			assert := assert.New(t)
-			mergedDir := mountOverlay(t, b, second, upperDir, workDir)
+			mergedDir := mountOverlay(t, lower, second, upperDir, workDir)
 
 			for _, wantChanged := range []bool{tc.verifyChangedFirst, !tc.verifyChangedFirst} {
 				for i := range fileCount {
@@ -299,9 +308,9 @@ func mountTmpfs(t testing.TB, target string) {
 	t.Cleanup(func() { mount.Unmount(target) })
 }
 
-func mountOverlay(t testing.TB, b overlayLowerBackend, image fixture.Image, upperDir, workDir string) string {
+func mountOverlay(t testing.TB, lower overlayLower, image fixture.Image, upperDir, workDir string) string {
 	t.Helper()
-	lowerDir := b.mountImage(t, image)
+	lowerDir := lower.mount(t, image)
 	mergedDir := filepath.Join(env.WorkDir(t), "merged")
 	require.NoError(t, os.Mkdir(mergedDir, 0o755))
 

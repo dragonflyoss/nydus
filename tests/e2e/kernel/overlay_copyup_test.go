@@ -29,16 +29,16 @@ const (
 
 func TestOverlayCopyUp(t *testing.T) {
 	t.Parallel()
-	for _, b := range overlayLowerBackends {
-		t.Run(b.name, func(t *testing.T) {
+	for _, lower := range overlayLowers {
+		t.Run(lower.name, func(t *testing.T) {
 			t.Parallel()
-			b.require(t)
-			runOverlayCopyUp(t, b)
+			lower.require(t)
+			runOverlayCopyUp(t, lower)
 		})
 	}
 }
 
-func runOverlayCopyUp(t *testing.T, b overlayLowerBackend) {
+func runOverlayCopyUp(t *testing.T, lower overlayLower) {
 	capNetBind := fstest.EncodeFileCaps(1<<unix.CAP_NET_BIND_SERVICE, 0)
 	defaultDirACL := fstest.EncodePOSIXACL([]fstest.ACLEntry{
 		{Tag: fstest.ACLUserObj, Perm: 7, ID: fstest.ACLUndefined},
@@ -48,7 +48,7 @@ func runOverlayCopyUp(t *testing.T, b overlayLowerBackend) {
 		{Tag: fstest.ACLOther, Perm: 5, ID: fstest.ACLUndefined},
 	})
 
-	_, lower := b.buildCustomLower(t, "copyup", func(src string) {
+	_, lowerDir := lower.build(t, "copyup", func(src string) {
 		if !assert.NoError(t, os.WriteFile(filepath.Join(src, "base"), []byte("hello-lower"), 0o644)) ||
 			!assert.NoError(t, os.WriteFile(filepath.Join(src, "mode000"), []byte("secret"), 0o000)) ||
 			!assert.NoError(t, os.WriteFile(filepath.Join(src, "lockme"), []byte("lock-data"), 0o644)) ||
@@ -93,7 +93,7 @@ func runOverlayCopyUp(t *testing.T, b overlayLowerBackend) {
 
 	t.Run("PwriteFsyncMode000ROFdAndLocks", func(t *testing.T) {
 		t.Parallel()
-		ov := mountOverlayWith(t, []string{lower}, "ext4", "index=off")
+		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=off")
 
 		fd, err := unix.Open(filepath.Join(ov.merged, "base"), unix.O_RDWR|unix.O_CLOEXEC, 0)
 		if !assert.NoError(t, err) {
@@ -188,7 +188,7 @@ func runOverlayCopyUp(t *testing.T, b overlayLowerBackend) {
 
 	t.Run("CapabilitiesSUIDSparseACLAndChattr", func(t *testing.T) {
 		t.Parallel()
-		ov := mountOverlayWith(t, []string{lower}, "ext4", "index=off")
+		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=off")
 
 		capPath := filepath.Join(ov.merged, "cap_suid")
 		assert.Equal(t, capNetBind, fstest.Xattr(t, capPath, "security.capability"))
@@ -277,10 +277,10 @@ func runOverlayCopyUp(t *testing.T, b overlayLowerBackend) {
 
 	t.Run("TmpfsUpperACLAndENOSPC", func(t *testing.T) {
 		t.Parallel()
-		ovTmp := mountOverlayWith(t, []string{lower}, "tmpfs", "index=off")
+		ovTmp := mountOverlayWith(t, []string{lowerDir}, "tmpfs", "index=off")
 		assert.Equal(t, defaultDirACL, fstest.Xattr(t, filepath.Join(ovTmp.merged, "acl_parent"), "system.posix_acl_default"))
 
-		ovSmall := mountOverlayWith(t, []string{lower}, "tmpfs-small", "index=off")
+		ovSmall := mountOverlayWith(t, []string{lowerDir}, "tmpfs-small", "index=off")
 		_, err := os.OpenFile(filepath.Join(ovSmall.merged, "too_big_for_small_upper"), os.O_WRONLY|unix.O_APPEND, 0)
 		assert.ErrorIs(t, err, unix.ENOSPC)
 	})
@@ -289,7 +289,7 @@ func runOverlayCopyUp(t *testing.T, b overlayLowerBackend) {
 		t.Parallel()
 		const totalSize = int64(64 << 20)
 
-		_, sparseLower := b.buildCustomLower(t, "ov_sparse64m", func(src string) {
+		_, sparseLower := lower.build(t, "ov_sparse64m", func(src string) {
 			p := filepath.Join(src, "sparse64m")
 			f, err := os.Create(p)
 			if !assert.NoError(t, err) {
@@ -364,8 +364,8 @@ func runOverlayCopyUp(t *testing.T, b overlayLowerBackend) {
 			t.FailNow()
 		}
 
-		img := fixture.BuildImage(t, imgDir, srcDir, fixture.MustLayout(t, b.layoutName))
-		lowerSrc := b.mountImage(t, img)
+		img := fixture.BuildImage(t, imgDir, srcDir, fixture.MustLayout(t, overlayLowerLayout))
+		lowerSrc := lower.mount(t, img)
 		usernsLower := filepath.Join(pubDir, "lower")
 		if !assert.NoError(t, os.MkdirAll(usernsLower, 0o755)) ||
 			!assert.NoError(t, unix.Mount(lowerSrc, usernsLower, "", unix.MS_BIND, "")) {
