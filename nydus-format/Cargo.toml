@@ -10,7 +10,6 @@ readme = "README.md"
 
 [dependencies]
 blake3 = "1"
-zstd = "0.13"
 crc32c = "0.6"
 hex = { workspace = true }
 libc = { workspace = true }

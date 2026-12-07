@@ -1825,7 +1825,7 @@ mod tests {
             nydus_format::blob::finish_full_blob(
                 &mut rebuilt,
                 data_size as u64,
-                Some(&bootstrap),
+                Some(&zstd::encode_all(&bootstrap[..], zstd::DEFAULT_COMPRESSION_LEVEL).unwrap()),
                 image.blob_metadata.as_ref(),
             )
             .unwrap();

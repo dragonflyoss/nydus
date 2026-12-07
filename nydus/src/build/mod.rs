@@ -443,25 +443,23 @@ fn finish_z_image<W: Write>(
         .device_slots(&device_slots)
         .z_erofs(z_cfgs, packed_index);
     // Only a standalone bootstrap needs the rendered bytes, which it is
-    // retagged from below; otherwise the bootstrap streams into the blob.
-    let (footer, bootstrap) = if options.render_standalone_bootstrap {
+    // retagged from below; otherwise the bootstrap streams into the encoder.
+    let (compressed_bootstrap, bootstrap) = if options.render_standalone_bootstrap {
         let bootstrap = builder.build()?;
         drop(inodes);
-        let footer =
-            nydus_format::blob::finish_full_blob(&mut writer, sealed.len, Some(&bootstrap), None)?;
-        (footer, Some(bootstrap))
+        let compressed = zstd::encode_all(&bootstrap[..], zstd::DEFAULT_COMPRESSION_LEVEL)?;
+        (compressed, Some(bootstrap))
     } else {
-        let footer = nydus_format::blob::finish_full_blob_streaming(
-            &mut writer,
-            sealed.len,
-            Some(|mut out: &mut dyn Write| {
-                builder.write_to(&mut out).map_err(io::Error::other)?;
-                Ok(())
-            }),
-            None,
-        )?;
-        (footer, None)
+        let mut encoder = zstd::Encoder::new(Vec::new(), zstd::DEFAULT_COMPRESSION_LEVEL)?;
+        builder.write_to(&mut encoder)?;
+        (encoder.finish()?, None)
     };
+    let footer = nydus_format::blob::finish_full_blob(
+        &mut writer,
+        sealed.len,
+        Some(&compressed_bootstrap),
+        None,
+    )?;
     let full_blob_digest = writer
         .finish()
         .context("failed to flush full blob")?
@@ -603,32 +601,26 @@ fn finish_image<W: Write>(
         .epoch(epoch)
         .device_slots(&device_slots);
     // Only a standalone bootstrap needs the rendered bytes, which it is
-    // retargeted from below; otherwise the bootstrap streams into the blob.
-    let (footer, bootstrap) = if options.render_standalone_bootstrap {
+    // retargeted from below; otherwise the bootstrap streams into the encoder.
+    let (compressed_bootstrap, bootstrap) = if options.render_standalone_bootstrap {
         let bootstrap = builder.build()?;
         // Nothing after rendering reads the inode tree (the standalone bootstrap
         // is patched from the rendered bytes), so free its tens of MiB before
         // final assembly.
         drop(inodes);
-        let footer = nydus_format::blob::finish_full_blob(
-            &mut blob_writer_stream,
-            compressed_data_size,
-            Some(&bootstrap),
-            blob_metadata.as_ref(),
-        )?;
-        (footer, Some(bootstrap))
+        let compressed = zstd::encode_all(&bootstrap[..], zstd::DEFAULT_COMPRESSION_LEVEL)?;
+        (compressed, Some(bootstrap))
     } else {
-        let footer = nydus_format::blob::finish_full_blob_streaming(
-            &mut blob_writer_stream,
-            compressed_data_size,
-            Some(|mut out: &mut dyn Write| {
-                builder.write_to(&mut out).map_err(io::Error::other)?;
-                Ok(())
-            }),
-            blob_metadata.as_ref(),
-        )?;
-        (footer, None)
+        let mut encoder = zstd::Encoder::new(Vec::new(), zstd::DEFAULT_COMPRESSION_LEVEL)?;
+        builder.write_to(&mut encoder)?;
+        (encoder.finish()?, None)
     };
+    let footer = nydus_format::blob::finish_full_blob(
+        &mut blob_writer_stream,
+        compressed_data_size,
+        Some(&compressed_bootstrap),
+        blob_metadata.as_ref(),
+    )?;
     let full_blob_digest = blob_writer_stream
         .finish()
         .context("failed to flush blob")?
