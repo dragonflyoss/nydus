@@ -170,6 +170,8 @@ pub struct BlobWriter<W> {
     // pclusters and one read serves many of them. Zero disables fragments.
     z_frag_threshold: u64,
     z_packed: Option<ZPackedStream>,
+    /// Optional explicit worker thread count for compression pipelines.
+    threads: Option<usize>,
 }
 
 /// A chunk group under construction: the chunks packed so far, their
@@ -389,11 +391,19 @@ struct ZPipeline {
 }
 
 impl ZPipeline {
-    fn new(algorithm: ZErofsCompressor, pcluster: usize) -> Self {
-        let threads = std::thread::available_parallelism()
+    fn worker_count(threads: Option<usize>) -> usize {
+        let default_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
             .min(8);
+        threads
+            .filter(|&n| n > 0)
+            .unwrap_or(default_threads)
+            .min(32)
+    }
+
+    fn new(algorithm: ZErofsCompressor, pcluster: usize, threads: Option<usize>) -> Self {
+        let threads = Self::worker_count(threads);
         let (tx, rx) = mpsc::channel::<ZJob>();
         let (done_tx, done_rx) = mpsc::channel();
         let rx = Arc::new(Mutex::new(rx));
@@ -907,11 +917,12 @@ struct ChunkGroupEncoder {
 }
 
 impl ChunkGroupEncoder {
-    fn new(compressor: BlobMetadataCompressor) -> Self {
+    fn new(compressor: BlobMetadataCompressor, threads: Option<usize>) -> Self {
+        let worker_count = threads.filter(|&n| n > 0).unwrap_or(ENCODE_WORKERS).min(32);
         let (tx, rx) = mpsc::channel::<EncodeJob>();
         let (encoded_tx, encoded_rx) = mpsc::channel();
         let rx = Arc::new(Mutex::new(rx));
-        let workers = (0..ENCODE_WORKERS)
+        let workers = (0..worker_count)
             .map(|_| {
                 let rx = Arc::clone(&rx);
                 let encoded_tx = encoded_tx.clone();
@@ -1125,6 +1136,7 @@ impl<W: Write> BlobWriter<W> {
             z_open_files: VecDeque::new(),
             z_frag_threshold: 0,
             z_packed: None,
+            threads: None,
         };
         match layout {
             BlobLayout::ChunkGroups {
@@ -1205,6 +1217,12 @@ impl<W: Write> BlobWriter<W> {
         (self.dedup_hits, self.dedup_bytes_saved)
     }
 
+    /// Caps the number of background compression worker threads (`None` uses
+    /// the layout's default).
+    pub fn with_threads(mut self, threads: Option<usize>) -> Self {
+        self.threads = threads.filter(|&n| n > 0);
+        self
+    }
     /// Whether the writer is in raw device mode (see [`BlobLayout::RawDevice`]).
     pub fn is_raw_device(&self) -> bool {
         self.raw_device
@@ -1374,8 +1392,9 @@ impl<W: Write> BlobWriter<W> {
     fn z_pipeline(&mut self) -> &mut ZPipeline {
         let pcluster = self.z_pcluster as usize;
         let algorithm = self.z_algorithm;
+        let threads = self.threads;
         self.z_pipeline
-            .get_or_insert_with(|| ZPipeline::new(algorithm, pcluster))
+            .get_or_insert_with(|| ZPipeline::new(algorithm, pcluster, threads))
     }
 
     /// Segments the pipeline holds before the producer must commit one.
@@ -2096,9 +2115,10 @@ impl<W: Write> BlobWriter<W> {
         self.next_blkaddr = end_block;
 
         let compressor = self.compressor;
+        let threads = self.threads;
         let encoder = self
             .encoder
-            .get_or_insert_with(|| ChunkGroupEncoder::new(compressor));
+            .get_or_insert_with(|| ChunkGroupEncoder::new(compressor, threads));
         encoder.submit(bin.data, first_block as u32, first_chunk_index)?;
         while self
             .encoder

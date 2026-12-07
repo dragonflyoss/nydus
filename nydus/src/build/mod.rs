@@ -98,6 +98,9 @@ pub struct BuildImageOptions {
     /// occurrence (see [`ChunkDedup`]); on by default, skipped when the
     /// layout or the digester cannot support it.
     chunk_dedup: ChunkDedup,
+    /// Optional worker thread count for compression pipelines (`None` uses
+    /// the layout's default).
+    threads: Option<usize>,
 }
 
 /// The built image as the caller sees it: the digests, blob meta and footer
@@ -164,6 +167,7 @@ impl BuildImageOptions {
             native: None,
             z_data_alignment: 0,
             chunk_dedup: ChunkDedup::LoneChunk,
+            threads: None,
         })
     }
 
@@ -224,6 +228,12 @@ impl BuildImageOptions {
     /// The caller-assigned blob id, if any.
     pub fn blob_id(&self) -> Option<[u8; EROFS_BLOB_ID_SIZE]> {
         self.blob_id
+    }
+
+    /// Sets the compression worker thread count (`None` uses the default).
+    pub fn with_threads(mut self, threads: Option<usize>) -> Self {
+        self.threads = threads.filter(|&n| n > 0);
+        self
     }
 
     /// Selects native EROFS output (see [`NativeLayout`]) with the given
@@ -343,6 +353,7 @@ impl BuildImageOptions {
                 data_alignment_threshold: u64::from(self.z_data_alignment),
             },
         )
+        .map(|w| w.with_threads(self.threads))
     }
 
     /// A chunk-based blob writer over `writer`: compressed chunk groups with
@@ -369,7 +380,8 @@ impl BuildImageOptions {
             self.blob_id.is_none(),
             layout,
         )?
-        .with_chunk_dedup(self.chunk_dedup))
+        .with_chunk_dedup(self.chunk_dedup)
+        .with_threads(self.threads))
     }
 }
 

@@ -107,6 +107,13 @@ pub struct BuildCommand {
 
     #[arg(
         long,
+        env = "NYDUS_BUILD_THREADS",
+        help = "Specify the number of compression worker threads (defaults to available parallelism capped at 8 for z_erofs and 2 for chunk groups)"
+    )]
+    threads: Option<std::num::NonZeroUsize>,
+
+    #[arg(
+        long,
         help = "Specify the absolute or current-working-directory-relative paths to exclude. May be specified multiple times. Entries inside the source tree are omitted from the blob and the resulting filesystem tree entirely"
     )]
     exclude: Vec<PathBuf>,
@@ -398,7 +405,8 @@ impl BuildCommand {
             self.bootstrap.is_some(),
         )?
         .with_digester(self.digester.blob_metadata_digester())
-        .with_blob_id(self.blob_id);
+        .with_blob_id(self.blob_id)
+        .with_threads(self.threads.map(std::num::NonZeroUsize::get));
         let options = match self.chunk_group_min_size {
             Some(chunk_group_min_size) => {
                 let chunk_group_min_size =
