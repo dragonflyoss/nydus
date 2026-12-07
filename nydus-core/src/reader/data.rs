@@ -131,7 +131,11 @@ impl ErofsReader {
         1u64 << self.chunk_bits(inode)
     }
 
-    fn chunk_index_bytes<'a>(&'a self, nid: u64, inode: &ErofsInode<'_>) -> io::Result<&'a [u8]> {
+    pub(crate) fn chunk_index_bytes<'a>(
+        &'a self,
+        nid: u64,
+        inode: &ErofsInode<'_>,
+    ) -> io::Result<&'a [u8]> {
         if inode.data_layout() != EROFS_INODE_CHUNK_BASED {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -151,6 +155,21 @@ impl ErofsReader {
     fn chunk_index_entry_at(index_bytes: &[u8], i: usize) -> io::Result<&ErofsChunkIndex> {
         ErofsChunkIndex::from_bytes(&index_bytes[i * EROFS_CHUNK_INDEX_SIZE..])
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+
+    pub(crate) fn checked_chunk_addr_at(
+        &self,
+        index_bytes: &[u8],
+        index: usize,
+    ) -> io::Result<ErofsChunkAddr> {
+        let addr = Self::chunk_index_entry_at(index_bytes, index)?.addr();
+        if !addr.is_hole() && addr.device_id > self.superblock().extra_devices() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("chunk refers to missing device {}", addr.device_id),
+            ));
+        }
+        Ok(addr)
     }
 
     fn lcluster_index_entry_at(index_bytes: &[u8], i: usize) -> io::Result<&ZErofsLclusterIndex> {
@@ -210,17 +229,9 @@ impl ErofsReader {
         let chunk_size = self.chunk_size(inode);
         let index_bytes = self.chunk_index_bytes(nid, inode)?;
         let nchunks = inode.size().div_ceil(chunk_size) as usize;
-        let device_count = self.superblock().extra_devices();
         let mut result = Vec::with_capacity(nchunks);
         for index in 0..nchunks {
-            let addr = Self::chunk_index_entry_at(index_bytes, index)?.addr();
-            if !addr.is_hole() && addr.device_id > device_count {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("chunk refers to missing device {}", addr.device_id),
-                ));
-            }
-            result.push(addr);
+            result.push(self.checked_chunk_addr_at(index_bytes, index)?);
         }
         Ok(result)
     }

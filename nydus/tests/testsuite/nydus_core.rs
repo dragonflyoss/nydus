@@ -893,6 +893,26 @@ fn fetch_ranges_and_probe_ranges_reject_an_overflowing_range() {
 }
 
 #[test]
+fn fetch_ranges_reads_an_unaligned_subrange_of_a_chunk() {
+    let dir = tempdir().unwrap();
+    let (core, data) = build_sparse_core(dir.path());
+    let node = core.fs.open("sparse").unwrap();
+    let offset = EROFS_BLOCK_SIZE as u64 + 17;
+    let mut actual = [0; 512];
+    let len = actual.len() as u64;
+
+    assert!(node.probe_ranges(offset, len).unwrap().is_empty());
+    let ranges = node.fetch_ranges(offset, len).unwrap();
+    let [extent] = ranges.as_slice() else {
+        panic!("expected one extent, got {ranges:?}");
+    };
+    assert_eq!((extent.source_offset, extent.len), (offset, len));
+    assert_eq!(node.probe_ranges(offset, len).unwrap(), ranges);
+    pread_exact(extent.fd, &mut actual, extent.offset).unwrap();
+    assert_eq!(actual, data[17..17 + actual.len()]);
+}
+
+#[test]
 fn fetch_ranges_maps_the_data_between_holes_at_its_file_offset() {
     let dir = tempdir().unwrap();
     let (core, data) = build_sparse_core(dir.path());

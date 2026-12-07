@@ -382,15 +382,19 @@ impl Node {
         mode: ResolveMode,
     ) -> Result<Vec<Extent>> {
         let chunk_size = self.reader.chunk_size(inode);
-        let chunk_index_entries = self
+        let nchunks = inode.size().div_ceil(chunk_size) as usize;
+        let index_bytes = self
             .reader
-            .read_chunk_index_entries(self.ino, inode)
+            .chunk_index_bytes(self.ino, inode)
             .with_context(|| format!("failed to read chunk indexes for inode {}", self.ino))?;
         let blob_layout = self.reader.blob_infos()?;
 
         let mut resolver = ExtentResolver::new(&self.reader, self.zero_file.as_raw_fd());
-        for_each_chunk_span(offset, len, chunk_size, chunk_index_entries.len(), |span| {
-            let entry = &chunk_index_entries[span.index];
+        for_each_chunk_span(offset, len, chunk_size, nchunks, |span| {
+            let entry = self
+                .reader
+                .checked_chunk_addr_at(index_bytes, span.index)
+                .with_context(|| format!("failed to read chunk indexes for inode {}", self.ino))?;
             match locate_chunk(blob_layout, entry.blkaddr, entry.device_id)? {
                 ChunkLocation::Hole => {
                     resolver.push(Extent::new(
