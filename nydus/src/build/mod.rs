@@ -424,24 +424,24 @@ fn finish_z_image<W: Write>(
         Z_LAYER_BASE_BLKADDR,
     )?];
     bootstrap::fit_z_devices_past_bootstrap(&mut inodes, epoch, &mut device_slots)?;
-    let mut bootstrap = BootstrapBuilder::new(&mut inodes)
-        .epoch(epoch)
-        .device_slots(&device_slots)
-        .z_erofs(z_cfgs, packed_index)
-        .build()?;
-    drop(inodes);
+    let (footer, full_blob_digest, standalone_bootstrap) = if options.render_standalone_bootstrap {
+        let mut bootstrap = BootstrapBuilder::new(&mut inodes)
+            .epoch(epoch)
+            .device_slots(&device_slots)
+            .z_erofs(z_cfgs, packed_index)
+            .build()?;
+        drop(inodes);
 
-    let footer =
-        nydus_format::blob::finish_full_blob(&mut writer, sealed.len, Some(&bootstrap), None)?;
-    let full_blob_digest = writer
-        .finish()
-        .context("failed to flush full blob")?
-        .unwrap_or(data_tag);
+        let footer =
+            nydus_format::blob::finish_full_blob(&mut writer, sealed.len, Some(&bootstrap), None)?;
+        let full_blob_digest = writer
+            .finish()
+            .context("failed to flush full blob")?
+            .unwrap_or(data_tag);
 
-    // Same metadata, same mapped address (the pcluster addresses in the inode
-    // tails depend on it); only the slot tag changes to the full blob digest
-    // that stores and registries serve the file under.
-    let standalone_bootstrap = if options.render_standalone_bootstrap {
+        // Same metadata, same mapped address (the pcluster addresses in the inode
+        // tails depend on it); only the slot tag changes to the full blob digest
+        // that stores and registries serve the file under.
         let mapped_blkaddr = device_slots[0].mapped_blkaddr();
         device_slots[0] = ErofsDeviceSlot::with_blob_id_and_mapped_blkaddr(
             blob_blocks,
@@ -449,9 +449,28 @@ fn finish_z_image<W: Write>(
             mapped_blkaddr,
         )?;
         bootstrap::patch_device_slots(&mut bootstrap, &device_slots)?;
-        Some(bootstrap)
+        (footer, full_blob_digest, Some(bootstrap))
     } else {
-        None
+        let footer = nydus_format::blob::finish_full_blob_streaming(
+            &mut writer,
+            sealed.len,
+            Some(|mut out: &mut dyn Write| {
+                BootstrapBuilder::new(&mut inodes)
+                    .epoch(epoch)
+                    .device_slots(&device_slots)
+                    .z_erofs(z_cfgs, packed_index)
+                    .write_to(&mut out)
+                    .map_err(|e| nydus_format::Error::Io(io::Error::other(e.to_string())))?;
+                Ok(())
+            }),
+            None,
+        )?;
+        drop(inodes);
+        let full_blob_digest = writer
+            .finish()
+            .context("failed to flush full blob")?
+            .unwrap_or(data_tag);
+        (footer, full_blob_digest, None)
     };
     Ok(Image {
         data_blob_digest: data_tag,
@@ -562,14 +581,6 @@ fn finish_image<W: Write>(
     };
     let device_slots = [ErofsDeviceSlot::with_blob_id(blob_blocks, &blob_id)?];
     set_root_prefetch_blobs_xattr(&mut inodes[0], &[1])?;
-    let bootstrap_bytes = BootstrapBuilder::new(&mut inodes)
-        .epoch(epoch)
-        .device_slots(&device_slots)
-        .build()?;
-    // Nothing after rendering reads the inode tree (the standalone bootstrap
-    // is patched from the rendered bytes), so free its tens of MiB before
-    // final assembly.
-    drop(inodes);
 
     let compressed_data_size = blob_writer.data_size();
     let chunk_dedup = blob_writer.chunk_dedup();
@@ -577,32 +588,57 @@ fn finish_image<W: Write>(
     let (writer, full_blob_hasher, blob_metadata) = blob_writer.into_parts_with_metadata()?;
     let mut blob_writer_stream = HashingWriter::new(BufWriter::new(writer), full_blob_hasher);
 
-    let footer = nydus_format::blob::finish_full_blob(
-        &mut blob_writer_stream,
-        compressed_data_size,
-        Some(&bootstrap_bytes),
-        blob_metadata.as_ref(),
-    )?;
-    let full_blob_digest = blob_writer_stream
-        .finish()
-        .context("failed to flush blob")?
-        .unwrap_or(blob_id);
+    let (footer, full_blob_digest, standalone_bootstrap) = if options.render_standalone_bootstrap {
+        let mut bootstrap_bytes = BootstrapBuilder::new(&mut inodes)
+            .epoch(epoch)
+            .device_slots(&device_slots)
+            .build()?;
+        // Nothing after rendering reads the inode tree (the standalone bootstrap
+        // is patched from the rendered bytes), so free its tens of MiB before
+        // final assembly.
+        drop(inodes);
 
-    // The standalone bootstrap differs from the embedded one only in its
-    // device table (full-blob id, flattened mapped addresses), so the
-    // rendered buffer is retargeted in place instead of rendering a second
-    // 30+ MiB copy from the inode tree.
-    let standalone_bootstrap = if options.render_standalone_bootstrap {
-        let mut standalone = bootstrap_bytes;
+        let footer = nydus_format::blob::finish_full_blob(
+            &mut blob_writer_stream,
+            compressed_data_size,
+            Some(&bootstrap_bytes),
+            blob_metadata.as_ref(),
+        )?;
+        let full_blob_digest = blob_writer_stream
+            .finish()
+            .context("failed to flush blob")?
+            .unwrap_or(blob_id);
+
+        // The standalone bootstrap differs from the embedded one only in its
+        // device table (full-blob id, flattened mapped addresses), so the
+        // rendered buffer is retargeted in place instead of rendering a second
+        // 30+ MiB copy from the inode tree.
         let standalone_device_slots = [ErofsDeviceSlot::with_blob_id(
             blob_blocks,
             &full_blob_digest,
         )?];
-        bootstrap::flatten_bootstrap_in_place(&mut standalone, &standalone_device_slots)?;
-        Some(standalone)
+        bootstrap::flatten_bootstrap_in_place(&mut bootstrap_bytes, &standalone_device_slots)?;
+        (footer, full_blob_digest, Some(bootstrap_bytes))
     } else {
-        drop(bootstrap_bytes);
-        None
+        let footer = nydus_format::blob::finish_full_blob_streaming(
+            &mut blob_writer_stream,
+            compressed_data_size,
+            Some(|mut out: &mut dyn Write| {
+                BootstrapBuilder::new(&mut inodes)
+                    .epoch(epoch)
+                    .device_slots(&device_slots)
+                    .write_to(&mut out)
+                    .map_err(|e| nydus_format::Error::Io(io::Error::other(e.to_string())))?;
+                Ok(())
+            }),
+            blob_metadata.as_ref(),
+        )?;
+        drop(inodes);
+        let full_blob_digest = blob_writer_stream
+            .finish()
+            .context("failed to flush blob")?
+            .unwrap_or(blob_id);
+        (footer, full_blob_digest, None)
     };
 
     Ok(Image {

@@ -247,7 +247,7 @@ impl<'a> BootstrapBuilder<'a> {
             .iter()
             .enumerate()
             .filter_map(|(index, inode)| {
-                matches!(inode.data, InodeData::Directory { .. }).then_some(index)
+                matches!(inode.data, InodeData::Directory(_)).then_some(index)
             })
             .collect();
 
@@ -256,10 +256,10 @@ impl<'a> BootstrapBuilder<'a> {
         for index in dir_indexes {
             if let Some(data_offset) = place_dir_data(&mut layout, self.inodes, index) {
                 let dir_data = serialize_dir_data(self.inodes, index);
-                let InodeData::Directory { data_size, .. } = self.inodes[index].data else {
+                let InodeData::Directory(ref dir) = self.inodes[index].data else {
                     unreachable!("dir_indexes only collects directory inodes");
                 };
-                layout.write_at(data_offset, &dir_data[..dir_data.len().min(data_size)]);
+                layout.write_at(data_offset, &dir_data[..dir_data.len().min(dir.data_size)]);
             }
         }
 
@@ -503,7 +503,7 @@ fn size_bootstrap(
     // target.
     let mut data_entries: Vec<(usize, usize)> = Vec::new();
     for index in 0..inodes.len() {
-        if !matches!(inodes[index].data, InodeData::Directory { .. }) {
+        if !matches!(inodes[index].data, InodeData::Directory(_)) {
             continue;
         }
         if let Some(data_offset) = place_dir_data(&mut layout, inodes, index) {
@@ -577,9 +577,9 @@ impl PreparedBootstrap {
             debug_assert!(data_offset >= cursor);
             write_zeros(writer, data_offset - cursor)?;
             match &inodes[index].data {
-                InodeData::Directory { data_size, .. } => {
+                InodeData::Directory(dir) => {
                     let dir_data = serialize_dir_data(inodes, index);
-                    let block_part = &dir_data[..dir_data.len().min(*data_size)];
+                    let block_part = &dir_data[..dir_data.len().min(dir.data_size)];
                     writer
                         .write_all(block_part)
                         .context("failed to write bootstrap directory data")?;
@@ -603,15 +603,11 @@ impl PreparedBootstrap {
 /// Serialize the directory data of `inodes[index]` from its child refs,
 /// resolving child nids through the shared inode table.
 fn serialize_dir_data(inodes: &[InodeInfo], index: usize) -> Vec<u8> {
-    let InodeData::Directory {
-        ref children,
-        parent_nid,
-        ..
-    } = inodes[index].data
-    else {
+    let InodeData::Directory(ref dir) = inodes[index].data else {
         unreachable!("serialize_dir_data is only called for directories");
     };
-    let dir_children: Vec<DirChild> = children
+    let dir_children: Vec<DirChild> = dir
+        .children
         .iter()
         .map(|de| DirChild {
             name: de.name.clone(),
@@ -619,7 +615,7 @@ fn serialize_dir_data(inodes: &[InodeInfo], index: usize) -> Vec<u8> {
             file_type: de.file_type,
         })
         .collect();
-    serialize_directory(&dir_children, inodes[index].nid, parent_nid)
+    serialize_directory(&dir_children, inodes[index].nid, dir.parent_nid)
 }
 
 /// Lays out one directory's data: the full blocks (if any) get a data-region
@@ -633,9 +629,10 @@ fn place_dir_data(
     index: usize,
 ) -> Option<usize> {
     let data = serialize_dir_data(inodes, index);
-    let InodeData::Directory { inline_len, .. } = inodes[index].data else {
+    let InodeData::Directory(ref dir) = inodes[index].data else {
         unreachable!("place_dir_data is only called for directories");
     };
+    let inline_len = dir.inline_len;
     let (block_len, size) = if inline_len > 0 {
         debug_assert_eq!(data.len() % EROFS_BLOCK_SIZE as usize, inline_len);
         (data.len() - inline_len, data.len())
@@ -645,16 +642,10 @@ fn place_dir_data(
         (padded, padded)
     };
     let placed = (block_len > 0).then(|| layout.alloc_dir_data(block_len));
-    if let InodeData::Directory {
-        ref mut startblk,
-        ref mut data_size,
-        ref mut inline_tail,
-        ..
-    } = inodes[index].data
-    {
-        *startblk = placed.map_or(0, |(_, startblk)| startblk);
-        *data_size = block_len;
-        *inline_tail = data[data.len() - inline_len..].to_vec();
+    if let InodeData::Directory(ref mut dir) = inodes[index].data {
+        dir.startblk = placed.map_or(0, |(_, startblk)| startblk);
+        dir.data_size = block_len;
+        dir.inline_tail = data[data.len() - inline_len..].to_vec();
     }
     inodes[index].size = size as u64;
     placed.map(|(offset, _)| offset)
@@ -765,12 +756,8 @@ fn alloc_inodes(layout: &mut MetadataLayout, inodes: &mut [InodeInfo], epoch: u6
             inode.is_extended = true;
         }
         let inline_len = directory_inline_len(inode);
-        if let InodeData::Directory {
-            inline_len: ref mut slot,
-            ..
-        } = inode.data
-        {
-            *slot = inline_len;
+        if let InodeData::Directory(ref mut dir) = inode.data {
+            dir.inline_len = inline_len;
         }
     }
     for index in allocation_order(inodes) {
@@ -800,8 +787,8 @@ fn allocation_order(inodes: &[InodeInfo]) -> Vec<usize> {
     while next_dir < order.len() {
         let dir = order[next_dir];
         next_dir += 1;
-        if let InodeData::Directory { ref children, .. } = inodes[dir].data {
-            for child in children {
+        if let InodeData::Directory(ref dir) = inodes[dir].data {
+            for child in &dir.children {
                 // Hardlinked inodes are listed under several parents.
                 if !placed[child.inode_index] {
                     placed[child.inode_index] = true;
@@ -816,18 +803,16 @@ fn allocation_order(inodes: &[InodeInfo]) -> Vec<usize> {
 
 pub(crate) fn set_parent_nids(inodes: &mut [InodeInfo]) {
     let root_nid = inodes[0].nid;
-    if let InodeData::Directory {
-        ref mut parent_nid, ..
-    } = inodes[0].data
-    {
-        *parent_nid = root_nid;
+    if let InodeData::Directory(ref mut dir) = inodes[0].data {
+        dir.parent_nid = root_nid;
     }
 
     let dir_infos: Vec<(u64, Vec<usize>)> = inodes
         .iter()
         .filter_map(|inode| {
-            if let InodeData::Directory { ref children, .. } = inode.data {
-                let child_dir_indexes: Vec<usize> = children
+            if let InodeData::Directory(ref dir) = inode.data {
+                let child_dir_indexes: Vec<usize> = dir
+                    .children
                     .iter()
                     .filter(|de| de.file_type == EROFS_FT_DIR)
                     .map(|de| de.inode_index)
@@ -845,11 +830,8 @@ pub(crate) fn set_parent_nids(inodes: &mut [InodeInfo]) {
 
     for (parent_nid_val, child_indexes) in dir_infos {
         for child_index in child_indexes {
-            if let InodeData::Directory {
-                ref mut parent_nid, ..
-            } = inodes[child_index].data
-            {
-                *parent_nid = parent_nid_val;
+            if let InodeData::Directory(ref mut dir) = inodes[child_index].data {
+                dir.parent_nid = parent_nid_val;
             }
         }
     }
@@ -888,18 +870,14 @@ mod tests {
                 nid: 0,
                 meta_offset: 0,
                 is_extended: true,
-                data: InodeData::Directory {
+                data: InodeData::Directory(Box::new(crate::build::inode::DirectoryData {
                     children: vec![ChildRef {
                         name: b"link".to_vec(),
                         file_type: EROFS_FT_SYMLINK,
                         inode_index: 1,
                     }],
-                    startblk: 0,
-                    data_size: 0,
-                    inline_len: 0,
-                    inline_tail: Vec::new(),
-                    parent_nid: 0,
-                },
+                    ..crate::build::inode::DirectoryData::default()
+                })),
                 xattrs: Vec::new(),
             },
             InodeInfo {
@@ -996,10 +974,10 @@ mod tests {
 
         let build_uuid = |name: &[u8], mode: BuildMode| {
             let mut inodes = symlink_tree(8, false, 0, Vec::new());
-            let InodeData::Directory { children, .. } = &mut inodes[0].data else {
+            let InodeData::Directory(dir) = &mut inodes[0].data else {
                 unreachable!()
             };
-            children[0].name = name.to_vec();
+            dir.children[0].name = name.to_vec();
             let image = match mode {
                 BuildMode::Standard => BootstrapBuilder::new(&mut inodes).build().unwrap(),
                 BuildMode::StandardStream => {
@@ -1076,14 +1054,10 @@ mod tests {
                     xattrs: Vec::new(),
                 });
             }
-            let InodeData::Directory {
-                children: root_children,
-                ..
-            } = &mut inodes[0].data
-            else {
+            let InodeData::Directory(dir) = &mut inodes[0].data else {
                 unreachable!()
             };
-            *root_children = children;
+            dir.children = children;
             inodes
         };
         let mut before = make_tree();

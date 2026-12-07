@@ -59,6 +59,33 @@ pub struct InodeInfo {
     pub xattrs: Vec<XattrEntry>,
 }
 
+/// Directory-specific fields boxed inside [`InodeData::Directory`] so
+/// non-directory inodes (the vast majority of entries in a container image)
+/// do not pay for directory layout state.
+#[derive(Default)]
+pub struct DirectoryData {
+    /// List of child entries (name, file type, inode index in the inodes vector).
+    pub children: Vec<ChildRef>,
+
+    /// Starting block address of the block-backed directory data (set
+    /// during layout; 0 when everything is inline).
+    pub startblk: u64,
+
+    /// Size of the block-backed directory data in bytes (set during
+    /// layout).
+    pub data_size: usize,
+
+    /// NID of the parent directory (set during layout, 0 for root).
+    pub parent_nid: u64,
+
+    /// Bytes of dirent data packed behind the inode; 0 when the
+    /// directory is laid out FLAT_PLAIN (decided before allocation).
+    pub inline_len: usize,
+
+    /// The packed tail itself (set during layout, `inline_len` bytes).
+    pub inline_tail: Vec<u8>,
+}
+
 /// File-type-specific data for an inode.
 pub enum InodeData {
     /// Regular file: chunk indexes for chunk-based layout.
@@ -89,28 +116,7 @@ pub enum InodeData {
     /// in the inode's block, so looking a name up in a small directory costs
     /// one metadata block instead of two; only the full blocks before it get
     /// data blocks of their own.
-    Directory {
-        // List of child entries (name, file type, inode index in the inodes vector).
-        children: Vec<ChildRef>,
-
-        /// Starting block address of the block-backed directory data (set
-        /// during layout; 0 when everything is inline).
-        startblk: u64,
-
-        /// Size of the block-backed directory data in bytes (set during
-        /// layout).
-        data_size: usize,
-
-        /// NID of the parent directory (set during layout, 0 for root).
-        parent_nid: u64,
-
-        /// Bytes of dirent data packed behind the inode; 0 when the
-        /// directory is laid out FLAT_PLAIN (decided before allocation).
-        inline_len: usize,
-
-        /// The packed tail itself (set during layout, `inline_len` bytes).
-        inline_tail: Vec<u8>,
-    },
+    Directory(Box<DirectoryData>),
 
     /// Symbolic link: target path.
     ///
@@ -133,8 +139,13 @@ pub enum InodeData {
 /// bootstrap.
 pub fn resolve_z_files(inodes: &mut [InodeInfo]) -> Result<()> {
     for inode in inodes.iter_mut() {
-        if let InodeData::ZPending(zfile) = &inode.data {
-            let meta = zfile.resolve()?;
+        if matches!(inode.data, InodeData::ZPending(_)) {
+            let InodeData::ZPending(zfile) =
+                std::mem::replace(&mut inode.data, InodeData::FifoOrSocket)
+            else {
+                unreachable!()
+            };
+            let meta = zfile.into_meta()?;
             inode.data = InodeData::ZFile {
                 tail: meta.tail,
                 compressed_blocks: meta.compressed_blocks,
@@ -257,7 +268,7 @@ pub(crate) fn erofs_inode_size(inode: &InodeInfo) -> usize {
             align_up_usize(inode_isize + xattr_isize, 8).expect("alignment overflowed") + tail.len()
         }
         InodeData::ZPending(_) => unreachable!("z_erofs files are resolved before layout"),
-        InodeData::Directory { inline_len, .. } => inode_isize + xattr_isize + inline_len,
+        InodeData::Directory(dir) => inode_isize + xattr_isize + dir.inline_len,
         InodeData::Symlink { target, .. } => {
             if symlink_is_inline(inode) {
                 inode_isize + xattr_isize + target.len()
@@ -298,9 +309,10 @@ pub(crate) fn symlink_is_inline(inode: &InodeInfo) -> bool {
 /// the header and xattrs. A directory whose data ends exactly on a block
 /// boundary has no partial block to pack and stays FLAT_PLAIN.
 pub(crate) fn directory_inline_len(inode: &InodeInfo) -> usize {
-    let InodeData::Directory { ref children, .. } = inode.data else {
+    let InodeData::Directory(ref dir) = inode.data else {
         return 0;
     };
+    let children = &dir.children;
     let size = directory_size(children.iter().map(|child| child.name.as_slice()));
     let tail = size % EROFS_BLOCK_SIZE as usize;
     let header = if inode.is_extended {
@@ -319,7 +331,7 @@ pub(crate) fn directory_inline_len(inode: &InodeInfo) -> usize {
 /// inside the inode's metadata block.
 pub(crate) fn has_inline_data(inode: &InodeInfo) -> bool {
     match inode.data {
-        InodeData::Directory { inline_len, .. } => inline_len > 0,
+        InodeData::Directory(ref dir) => dir.inline_len > 0,
         InodeData::Symlink { .. } => symlink_is_inline(inode),
         _ => false,
     }
@@ -552,14 +564,7 @@ fn flatten_tree_node<C, N: TreeNode<C>>(
             nid: 0,
             meta_offset: 0,
             is_extended: false,
-            data: InodeData::Directory {
-                children: Vec::new(),
-                startblk: 0,
-                data_size: 0,
-                parent_nid: 0,
-                inline_len: 0,
-                inline_tail: Vec::new(),
-            },
+            data: InodeData::Directory(Box::default()),
             xattrs: attrs.xattrs,
         });
 
@@ -593,12 +598,8 @@ fn flatten_tree_node<C, N: TreeNode<C>>(
         inodes[inode_index].nlink = nlink;
         inodes[inode_index].is_extended =
             ErofsInodeExtended::is_needed(0, attrs.uid, attrs.gid, nlink as u64);
-        if let InodeData::Directory {
-            children: ref mut dir_children,
-            ..
-        } = inodes[inode_index].data
-        {
-            *dir_children = child_entries;
+        if let InodeData::Directory(ref mut dir) = inodes[inode_index].data {
+            dir.children = child_entries;
         }
     } else {
         let data = node.leaf_data(ctx)?;
@@ -608,7 +609,7 @@ fn flatten_tree_node<C, N: TreeNode<C>>(
             }
             InodeData::Symlink { target, .. } => target.len() as u64,
             InodeData::Device { .. } | InodeData::FifoOrSocket => 0,
-            InodeData::Directory { .. } => {
+            InodeData::Directory(_) => {
                 unreachable!("leaf_data is only called for non-directories")
             }
         };
@@ -887,12 +888,10 @@ pub(crate) fn serialize_inode(
             let tail_offset = align_up_usize(base + xattr_size, 8).expect("alignment overflowed");
             buf[tail_offset..tail_offset + tail.len()].copy_from_slice(tail);
         }
-        InodeData::Directory {
-            startblk,
-            inline_len,
-            inline_tail,
-            ..
-        } => {
+        InodeData::Directory(dir) => {
+            let startblk = &dir.startblk;
+            let inline_len = &dir.inline_len;
+            let inline_tail = &dir.inline_tail;
             let inline = *inline_len > 0;
             debug_assert_eq!(inline_tail.len(), *inline_len);
             let datalayout = if inline {
@@ -1222,14 +1221,7 @@ mod tests {
             nid: 0,
             meta_offset: 0,
             is_extended: false,
-            data: InodeData::Directory {
-                children: Vec::new(),
-                startblk: 0,
-                data_size: 0,
-                parent_nid: 0,
-                inline_len: 0,
-                inline_tail: Vec::new(),
-            },
+            data: InodeData::Directory(Box::default()),
             xattrs,
         }
     }
@@ -1543,14 +1535,10 @@ mod tests {
         for is_extended in [false, true] {
             inode.is_extended = is_extended;
             for address in [u32::MAX as u64, 1u64 << 32] {
-                inode.data = InodeData::Directory {
-                    children: Vec::new(),
+                inode.data = InodeData::Directory(Box::new(DirectoryData {
                     startblk: address,
-                    data_size: 0,
-                    inline_len: 0,
-                    inline_tail: Vec::new(),
-                    parent_nid: 0,
-                };
+                    ..DirectoryData::default()
+                }));
                 let encoded = serialize_inode(&inode, 0, None);
                 if address <= u32::MAX as u64 {
                     let bytes = encoded.unwrap();

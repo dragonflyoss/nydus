@@ -58,38 +58,92 @@ pub fn finish_full_blob(
     bootstrap: Option<&[u8]>,
     blob_metadata: Option<&BlobMetadata>,
 ) -> Result<BlobFooter> {
-    let compressed_bootstrap = bootstrap
-        .map(|bootstrap| zstd::stream::encode_all(bootstrap, zstd::DEFAULT_COMPRESSION_LEVEL))
-        .transpose()?;
+    finish_full_blob_streaming(
+        writer,
+        compressed_data_size,
+        bootstrap.map(|bytes| {
+            move |out: &mut dyn Write| {
+                out.write_all(bytes)?;
+                Ok(())
+            }
+        }),
+        blob_metadata,
+    )
+}
 
+struct Crc32cCountingWriter<'a> {
+    inner: &'a mut dyn Write,
+    written: u64,
+    crc: u32,
+}
+
+impl<'a> Crc32cCountingWriter<'a> {
+    fn new(inner: &'a mut dyn Write) -> Self {
+        Self {
+            inner,
+            written: 0,
+            crc: 0,
+        }
+    }
+
+    fn finish_padded_block(mut self) -> Result<(u64, u32, u64)> {
+        let compressed_len = self.written;
+        let bootstrap_size = align_up_u64(compressed_len, EROFS_BLOCK_SIZE as u64)
+            .ok_or_else(|| Error::Overflow("bootstrap region overflow".to_string()))?;
+        let padding = (bootstrap_size - compressed_len) as usize;
+        if padding > 0 {
+            let zeros = [0u8; EROFS_BLOCK_SIZE as usize];
+            self.write_all(&zeros[..padding])?;
+        }
+        Ok((bootstrap_size, self.crc, compressed_len))
+    }
+}
+
+impl Write for Crc32cCountingWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.crc = crc32c::crc32c_append(self.crc, &buf[..n]);
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Like [`finish_full_blob`], but streams the uncompressed bootstrap directly
+/// through a zstd encoder into `writer` so neither the uncompressed nor the
+/// compressed bootstrap needs to be buffered in memory.
+pub fn finish_full_blob_streaming<F>(
+    writer: &mut dyn Write,
+    compressed_data_size: u64,
+    write_bootstrap: Option<F>,
+    blob_metadata: Option<&BlobMetadata>,
+) -> Result<BlobFooter>
+where
+    F: FnOnce(&mut dyn Write) -> Result<()>,
+{
     let bootstrap_offset = align_up_u64(compressed_data_size, EROFS_BLOCK_SIZE as u64)
         .ok_or_else(|| Error::Overflow("bootstrap offset overflow".to_string()))?;
-    let (bootstrap_size, bootstrap_crc32) = match &compressed_bootstrap {
-        None => (0, 0),
-        Some(compressed_bootstrap) => {
-            let bootstrap_size =
-                align_up_u64(compressed_bootstrap.len() as u64, EROFS_BLOCK_SIZE as u64)
-                    .ok_or_else(|| Error::Overflow("bootstrap region overflow".to_string()))?;
-            let padding = (bootstrap_size - compressed_bootstrap.len() as u64) as usize;
-            let bootstrap_crc32 = crc32c::crc32c_append(
-                crc32c::crc32c(compressed_bootstrap),
-                &[0u8; EROFS_BLOCK_SIZE as usize][..padding],
-            );
-            (bootstrap_size, bootstrap_crc32)
-        }
-    };
 
     io::copy(
         &mut io::repeat(0).take(bootstrap_offset - compressed_data_size),
         writer,
     )?;
-    if let Some(compressed_bootstrap) = &compressed_bootstrap {
-        writer.write_all(compressed_bootstrap)?;
-        io::copy(
-            &mut io::repeat(0).take(bootstrap_size - compressed_bootstrap.len() as u64),
-            writer,
-        )?;
-    }
+
+    let (bootstrap_size, bootstrap_crc32, bootstrap_compressed_size) = match write_bootstrap {
+        None => (0, 0, None),
+        Some(write_fn) => {
+            let mut encoder = zstd::stream::Encoder::new(
+                Crc32cCountingWriter::new(writer),
+                zstd::DEFAULT_COMPRESSION_LEVEL,
+            )?;
+            write_fn(&mut encoder)?;
+            let (bootstrap_size, crc, compressed_len) = encoder.finish()?.finish_padded_block()?;
+            (bootstrap_size, crc, Some(compressed_len))
+        }
+    };
 
     if let Some(blob_metadata) = blob_metadata {
         blob_metadata.write_to(writer)?;
@@ -107,9 +161,7 @@ pub fn finish_full_blob(
         bootstrap_crc32,
         blob_metadata_offset,
         blob_metadata.map_or(0, BlobMetadata::size),
-        compressed_bootstrap
-            .as_ref()
-            .map(|compressed_bootstrap| compressed_bootstrap.len() as u64),
+        bootstrap_compressed_size,
     )?;
 
     footer.write_to(writer)?;

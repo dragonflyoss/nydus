@@ -1362,18 +1362,14 @@ fn reads_large_xattrs_and_chunk_indexes_after_large_ibody() {
             nid: 0,
             meta_offset: 0,
             is_extended: true,
-            data: InodeData::Directory {
+            data: InodeData::Directory(Box::new(nydus_core::build::inode::DirectoryData {
                 children: vec![ChildRef {
                     name: "huge_xattrs".into(),
                     file_type: EROFS_FT_REG_FILE,
                     inode_index: 1,
                 }],
-                startblk: 0,
-                data_size: 0,
-                parent_nid: 0,
-                inline_len: 0,
-                inline_tail: Vec::new(),
-            },
+                ..nydus_core::build::inode::DirectoryData::default()
+            })),
             xattrs: Vec::new(),
         },
         InodeInfo {

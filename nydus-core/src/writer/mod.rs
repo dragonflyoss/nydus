@@ -333,14 +333,7 @@ impl IncrementalWriter {
             nid: 0,
             meta_offset: 0,
             is_extended: false,
-            data: InodeData::Directory {
-                children: Vec::new(),
-                startblk: 0,
-                data_size: 0,
-                parent_nid: 0,
-                inline_len: 0,
-                inline_tail: Vec::new(),
-            },
+            data: InodeData::Directory(Box::default()),
             xattrs: Vec::new(),
         };
         let mut path_index = HashMap::new();
@@ -497,7 +490,7 @@ impl IncrementalWriter {
                 parent_key.display()
             ))
         })?;
-        if !matches!(self.inodes[parent_index].data, InodeData::Directory { .. }) {
+        if !matches!(self.inodes[parent_index].data, InodeData::Directory(_)) {
             return Err(Error::InvalidParameter(format!(
                 "parent path is not a directory: {}",
                 parent_key.display()
@@ -539,10 +532,10 @@ impl IncrementalWriter {
             .expect("non-empty normalized path")
             .as_bytes()
             .to_vec();
-        let InodeData::Directory { children, .. } = &mut self.inodes[parent_index].data else {
+        let InodeData::Directory(dir) = &mut self.inodes[parent_index].data else {
             unreachable!();
         };
-        children.push(ChildRef {
+        dir.children.push(ChildRef {
             name,
             file_type: EROFS_FT_REG_FILE,
             inode_index,
@@ -1673,8 +1666,9 @@ impl IncrementalWriter {
     }
     fn sort_directory_children(&mut self) {
         for inode in &mut self.inodes {
-            if let InodeData::Directory { children, .. } = &mut inode.data {
-                children.sort_by(|left, right| left.name.cmp(&right.name));
+            if let InodeData::Directory(dir) = &mut inode.data {
+                dir.children
+                    .sort_by(|left, right| left.name.cmp(&right.name));
             }
         }
     }
