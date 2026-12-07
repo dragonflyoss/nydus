@@ -1,6 +1,6 @@
 use std::ffi::CStr;
 
-/// The mimalloc tuning of the mount services.
+/// The mimalloc tuning of the mount services and the one-shot tools.
 ///
 /// mimalloc reads its options and reserves its first arena before `main`
 /// runs, so [`Mimalloc::tune`] runs from `.init_array` ahead of mimalloc's own
@@ -12,7 +12,7 @@ struct Mimalloc;
 impl Mimalloc {
     /// The options of the mount services, as the environment variables
     /// mimalloc reads when it initializes.
-    const OPTIONS: [(&'static CStr, &'static CStr); 4] = [
+    const DAEMON_OPTIONS: [(&'static CStr, &'static CStr); 4] = [
         // A huge page makes a whole 2 MiB resident for a few small objects.
         (c"MIMALLOC_ALLOW_THP", c"0"),
         // Freed pages go back to the OS at once, not a second later.
@@ -22,6 +22,17 @@ impl Mimalloc {
         (c"MIMALLOC_ARENA_MAX_OBJECT_SIZE", c"4MiB"),
         // A 1 GiB arena keeps up to 2 MiB of page metadata resident.
         (c"MIMALLOC_ARENA_RESERVE", c"64MiB"),
+    ];
+
+    /// The options of the one-shot tools, as the environment variables
+    /// mimalloc reads when it initializes.
+    const TOOL_OPTIONS: [(&'static CStr, &'static CStr); 2] = [
+        // A huge page makes a whole 2 MiB resident for a few small objects.
+        (c"MIMALLOC_ALLOW_THP", c"0"),
+        // Freed pages go back to the OS after 10 ms, the mimalloc v2 default,
+        // not v3's second that keeps a build's freed buffers resident through
+        // its peak. 0 would purge every chunk buffer the data path recycles.
+        (c"MIMALLOC_PURGE_DELAY", c"10"),
     ];
 
     /// The subcommands that run a mount service, see
@@ -39,7 +50,8 @@ impl Mimalloc {
             .is_some_and(|subcommand| Self::DAEMON_COMMANDS.contains(&subcommand))
     }
 
-    /// Sets [`Self::OPTIONS`] for a mount service, each unless already set.
+    /// Sets [`Self::DAEMON_OPTIONS`] for a mount service, or
+    /// [`Self::TOOL_OPTIONS`] for a one-shot tool, each unless already set.
     /// It must not allocate, which would initialize mimalloc first.
     extern "C" fn tune() {
         // SAFETY: the path is a NUL-terminated literal.
@@ -65,12 +77,12 @@ impl Mimalloc {
             return;
         };
 
-        // Leave the one-shot tools alone.
-        if !Self::is_daemon(&cmdline[..len]) {
-            return;
-        }
-
-        for (name, value) in &Self::OPTIONS {
+        let options: &[(&CStr, &CStr)] = if Self::is_daemon(&cmdline[..len]) {
+            &Self::DAEMON_OPTIONS
+        } else {
+            &Self::TOOL_OPTIONS
+        };
+        for (name, value) in options {
             // SAFETY: no other thread runs yet, and both strings are
             // NUL-terminated.
             unsafe { libc::setenv(name.as_ptr(), value.as_ptr(), 0) };
