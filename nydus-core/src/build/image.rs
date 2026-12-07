@@ -174,6 +174,7 @@ pub(crate) fn fill_image_head(
 /// the first block boundary at or after the end of the device table so the two
 /// regions never overlap. With up to 23 device slots the table fits in block 0
 /// and this returns 1, preserving the original layout.
+#[cfg(test)]
 pub(crate) fn device_table_meta_blkaddr(device_count: usize) -> Result<u32> {
     Ok(head_layout(device_count, false)?.1)
 }
