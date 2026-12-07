@@ -69,13 +69,23 @@ pub fn finish_full_blob(
 /// needs to be buffered in memory. Writing nothing yields the ondemand
 /// layout without a bootstrap region.
 pub struct BootstrapWriter<W> {
+    /// The blob being finished.
     writer: W,
+
+    /// The size of the data region at the start of the blob.
     compressed_data_size: u64,
+
+    /// The 4 KiB aligned offset of the bootstrap region.
     bootstrap_offset: u64,
-    bootstrap_size: u64,
+
+    /// The bytes of the zstd frame written so far.
+    bootstrap_compressed_size: u64,
+
+    /// The crc32c of the bytes written so far.
     bootstrap_crc32: u32,
 }
 
+/// Implements the bootstrap writer.
 impl<W: Write> BootstrapWriter<W> {
     /// Pads the `compressed_data_size` bytes already in `writer` up to the
     /// bootstrap offset.
@@ -88,14 +98,14 @@ impl<W: Write> BootstrapWriter<W> {
             writer,
             compressed_data_size,
             bootstrap_offset,
-            bootstrap_size: 0,
+            bootstrap_compressed_size: 0,
             bootstrap_crc32: 0,
         })
     }
 
     /// Pads the bootstrap, appends the blob meta and the footer.
     pub fn finish(mut self, blob_metadata: Option<&BlobMetadata>) -> Result<BlobFooter> {
-        let compressed_size = self.bootstrap_size;
+        let compressed_size = self.bootstrap_compressed_size;
         let bootstrap_size = align_up_u64(compressed_size, EROFS_BLOCK_SIZE as u64)
             .ok_or_else(|| Error::Overflow("bootstrap region overflow".to_string()))?;
         let zeros = [0u8; EROFS_BLOCK_SIZE as usize];
@@ -128,14 +138,17 @@ impl<W: Write> BootstrapWriter<W> {
     }
 }
 
+/// Implements [Write] by passing the bytes through to the blob.
 impl<W: Write> Write for BootstrapWriter<W> {
+    /// Writes the next bytes of the zstd frame, checksumming what was written.
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.writer.write(buf)?;
         self.bootstrap_crc32 = crc32c::crc32c_append(self.bootstrap_crc32, &buf[..n]);
-        self.bootstrap_size += n as u64;
+        self.bootstrap_compressed_size += n as u64;
         Ok(n)
     }
 
+    /// Flushes the blob.
     fn flush(&mut self) -> std::io::Result<()> {
         self.writer.flush()
     }
