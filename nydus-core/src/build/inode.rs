@@ -13,6 +13,7 @@ use nydus_format::utils::align_up_usize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
+use std::mem;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -139,18 +140,18 @@ pub enum InodeData {
 /// bootstrap.
 pub fn resolve_z_files(inodes: &mut [InodeInfo]) -> Result<()> {
     for inode in inodes.iter_mut() {
-        if matches!(inode.data, InodeData::ZPending(_)) {
-            let InodeData::ZPending(zfile) =
-                std::mem::replace(&mut inode.data, InodeData::FifoOrSocket)
-            else {
-                unreachable!()
-            };
-            let meta = zfile.into_meta()?;
-            inode.data = InodeData::ZFile {
-                tail: meta.tail,
-                compressed_blocks: meta.compressed_blocks,
-            };
-        }
+        // Take the data out so the last handle can move its tail instead of
+        // cloning it; every other variant goes straight back.
+        inode.data = match mem::replace(&mut inode.data, InodeData::FifoOrSocket) {
+            InodeData::ZPending(zfile) => {
+                let meta = zfile.into_meta()?;
+                InodeData::ZFile {
+                    tail: meta.tail,
+                    compressed_blocks: meta.compressed_blocks,
+                }
+            }
+            data => data,
+        };
     }
     Ok(())
 }
@@ -312,8 +313,7 @@ pub(crate) fn directory_inline_len(inode: &InodeInfo) -> usize {
     let InodeData::Directory(ref dir) = inode.data else {
         return 0;
     };
-    let children = &dir.children;
-    let size = directory_size(children.iter().map(|child| child.name.as_slice()));
+    let size = directory_size(dir.children.iter().map(|child| child.name.as_slice()));
     let tail = size % EROFS_BLOCK_SIZE as usize;
     let header = if inode.is_extended {
         EROFS_INODE_EXTENDED_SIZE
@@ -889,9 +889,12 @@ pub(crate) fn serialize_inode(
             buf[tail_offset..tail_offset + tail.len()].copy_from_slice(tail);
         }
         InodeData::Directory(dir) => {
-            let startblk = &dir.startblk;
-            let inline_len = &dir.inline_len;
-            let inline_tail = &dir.inline_tail;
+            let DirectoryData {
+                startblk,
+                inline_len,
+                inline_tail,
+                ..
+            } = &**dir;
             let inline = *inline_len > 0;
             debug_assert_eq!(inline_tail.len(), *inline_len);
             let datalayout = if inline {

@@ -11,6 +11,7 @@ use nydus_telemetry::logging::init_command_tracing;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
+use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use tabled::{settings::Style, Table, Tabled};
@@ -110,7 +111,7 @@ pub struct BuildCommand {
         env = "NYDUS_BUILD_THREADS",
         help = "Specify the number of compression worker threads (defaults to available parallelism capped at 8 for z_erofs and 2 for chunk groups)"
     )]
-    threads: Option<std::num::NonZeroUsize>,
+    threads: Option<NonZeroUsize>,
 
     #[arg(
         long,
@@ -406,7 +407,7 @@ impl BuildCommand {
         )?
         .with_digester(self.digester.blob_metadata_digester())
         .with_blob_id(self.blob_id)
-        .with_threads(self.threads.map(std::num::NonZeroUsize::get));
+        .with_threads(self.threads);
         let options = match self.chunk_group_min_size {
             Some(chunk_group_min_size) => {
                 let chunk_group_min_size =

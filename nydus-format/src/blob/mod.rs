@@ -61,60 +61,14 @@ pub fn finish_full_blob(
     finish_full_blob_streaming(
         writer,
         compressed_data_size,
-        bootstrap.map(|bytes| {
-            move |out: &mut dyn Write| {
-                out.write_all(bytes)?;
-                Ok(())
-            }
-        }),
+        bootstrap.map(|bootstrap| move |out: &mut dyn Write| out.write_all(bootstrap)),
         blob_metadata,
     )
 }
 
-struct Crc32cCountingWriter<'a> {
-    inner: &'a mut dyn Write,
-    written: u64,
-    crc: u32,
-}
-
-impl<'a> Crc32cCountingWriter<'a> {
-    fn new(inner: &'a mut dyn Write) -> Self {
-        Self {
-            inner,
-            written: 0,
-            crc: 0,
-        }
-    }
-
-    fn finish_padded_block(mut self) -> Result<(u64, u32, u64)> {
-        let compressed_len = self.written;
-        let bootstrap_size = align_up_u64(compressed_len, EROFS_BLOCK_SIZE as u64)
-            .ok_or_else(|| Error::Overflow("bootstrap region overflow".to_string()))?;
-        let padding = (bootstrap_size - compressed_len) as usize;
-        if padding > 0 {
-            let zeros = [0u8; EROFS_BLOCK_SIZE as usize];
-            self.write_all(&zeros[..padding])?;
-        }
-        Ok((bootstrap_size, self.crc, compressed_len))
-    }
-}
-
-impl Write for Crc32cCountingWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.crc = crc32c::crc32c_append(self.crc, &buf[..n]);
-        self.written += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-/// Like [`finish_full_blob`], but streams the uncompressed bootstrap directly
-/// through a zstd encoder into `writer` so neither the uncompressed nor the
-/// compressed bootstrap needs to be buffered in memory.
+/// Like [`finish_full_blob`], but `write_bootstrap` writes the uncompressed
+/// bootstrap straight into the zstd encoder, so neither the uncompressed nor
+/// the compressed bootstrap is buffered in memory.
 pub fn finish_full_blob_streaming<F>(
     writer: &mut dyn Write,
     compressed_data_size: u64,
@@ -122,11 +76,10 @@ pub fn finish_full_blob_streaming<F>(
     blob_metadata: Option<&BlobMetadata>,
 ) -> Result<BlobFooter>
 where
-    F: FnOnce(&mut dyn Write) -> Result<()>,
+    F: FnOnce(&mut dyn Write) -> io::Result<()>,
 {
     let bootstrap_offset = align_up_u64(compressed_data_size, EROFS_BLOCK_SIZE as u64)
         .ok_or_else(|| Error::Overflow("bootstrap offset overflow".to_string()))?;
-
     io::copy(
         &mut io::repeat(0).take(bootstrap_offset - compressed_data_size),
         writer,
@@ -134,14 +87,21 @@ where
 
     let (bootstrap_size, bootstrap_crc32, bootstrap_compressed_size) = match write_bootstrap {
         None => (0, 0, None),
-        Some(write_fn) => {
+        Some(write_bootstrap) => {
             let mut encoder = zstd::stream::Encoder::new(
-                Crc32cCountingWriter::new(writer),
+                Crc32cWriter::new(writer),
                 zstd::DEFAULT_COMPRESSION_LEVEL,
             )?;
-            write_fn(&mut encoder)?;
-            let (bootstrap_size, crc, compressed_len) = encoder.finish()?.finish_padded_block()?;
-            (bootstrap_size, crc, Some(compressed_len))
+            write_bootstrap(&mut encoder)?;
+            let mut out = encoder.finish()?;
+            let compressed_size = out.written;
+            let bootstrap_size = align_up_u64(compressed_size, EROFS_BLOCK_SIZE as u64)
+                .ok_or_else(|| Error::Overflow("bootstrap region overflow".to_string()))?;
+            io::copy(
+                &mut io::repeat(0).take(bootstrap_size - compressed_size),
+                &mut out,
+            )?;
+            (bootstrap_size, out.crc, Some(compressed_size))
         }
     };
 
@@ -166,4 +126,43 @@ where
 
     footer.write_to(writer)?;
     Ok(footer)
+}
+
+/// A writer that passes bytes through to `inner` while tracking their count
+/// and crc32c, so the bootstrap region is checksummed as it streams out.
+struct Crc32cWriter<'a> {
+    /// The writer the bytes go to.
+    inner: &'a mut dyn Write,
+
+    /// The number of bytes written so far.
+    written: u64,
+
+    /// The crc32c of the bytes written so far.
+    crc: u32,
+}
+
+/// Implements the crc32c writer.
+impl<'a> Crc32cWriter<'a> {
+    /// Creates a writer over `inner` with nothing written yet.
+    fn new(inner: &'a mut dyn Write) -> Self {
+        Self {
+            inner,
+            written: 0,
+            crc: 0,
+        }
+    }
+}
+
+/// Implements [Write] for the crc32c writer.
+impl Write for Crc32cWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.crc = crc32c::crc32c_append(self.crc, &buf[..n]);
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }

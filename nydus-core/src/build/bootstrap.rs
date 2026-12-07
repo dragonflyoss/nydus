@@ -841,7 +841,9 @@ pub(crate) fn set_parent_nids(inodes: &mut [InodeInfo]) {
 mod tests {
     use super::*;
     use crate::build::blob_chunk::BlobWriter;
-    use crate::build::inode::{build_tree, choose_epoch, resolve_chunk_addrs, ChildRef};
+    use crate::build::inode::{
+        build_tree, choose_epoch, resolve_chunk_addrs, ChildRef, DirectoryData,
+    };
     use crate::ErofsReader;
     use nydus_format::erofs::{
         ErofsInode, XattrEntry, EROFS_FT_SYMLINK, EROFS_INODE_COMPACT_SIZE,
@@ -870,13 +872,13 @@ mod tests {
                 nid: 0,
                 meta_offset: 0,
                 is_extended: true,
-                data: InodeData::Directory(Box::new(crate::build::inode::DirectoryData {
+                data: InodeData::Directory(Box::new(DirectoryData {
                     children: vec![ChildRef {
                         name: b"link".to_vec(),
                         file_type: EROFS_FT_SYMLINK,
                         inode_index: 1,
                     }],
-                    ..crate::build::inode::DirectoryData::default()
+                    ..DirectoryData::default()
                 })),
                 xattrs: Vec::new(),
             },
