@@ -23,6 +23,7 @@ nydus-format = { version = "3.0.0-rc.2", path = "../nydus-format" }
 nydus-storage = { version = "3.0.0-rc.2", path = "../nydus-storage" }
 nydus-telemetry = { version = "3.0.0-rc.2", path = "../nydus-telemetry" }
 sha2 = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 xattr = { workspace = true }
@@ -31,4 +32,3 @@ xattr = { workspace = true }
 blake3 = "1"
 nydus-test-utils = { path = "../nydus-test-utils", features = ["fault-backend"] }
 serde_yaml = "0.9"
-tempfile = { workspace = true }

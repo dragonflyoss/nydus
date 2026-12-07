@@ -76,7 +76,7 @@ impl ErofsReader {
     /// Open a nydus blob / bootstrap file for metadata-only inspection.
     pub fn open_metadata_only(path: &Path) -> io::Result<Self> {
         let mmap = Self::mmap_file(path, false)?;
-        let (mmap, image_offset) = match Self::unpack_embedded_image(mmap)? {
+        let (mmap, image_offset) = match Self::unpack_embedded_image(mmap, path)? {
             (mmap, Some(image_offset)) => (mmap, image_offset),
             (mmap, None) => (mmap, 0),
         };
@@ -113,7 +113,7 @@ impl ErofsReader {
         options: CacheOptions,
     ) -> io::Result<Self> {
         let mmap = Self::mmap_file(blob_path, false)?;
-        let (mmap, image_offset) = match Self::unpack_embedded_image(mmap)? {
+        let (mmap, image_offset) = match Self::unpack_embedded_image(mmap, blob_path)? {
             (mmap, Some(image_offset)) => (mmap, image_offset),
             (_, None) => {
                 return Err(io::Error::new(
@@ -213,10 +213,10 @@ impl ErofsReader {
 
     /// Resolve the EROFS image inside `mmap`: `(mmap, None)` for a bare
     /// bootstrap without a footer, `(mmap, Some(offset))` for a full blob
-    /// with a raw embedded bootstrap, and a fresh anonymous mapping holding
-    /// the decompressed bytes (offset 0) when the footer declares the
+    /// with a raw embedded bootstrap, and a file-backed read-only mapping
+    /// holding the decompressed bytes (offset 0) when the footer declares the
     /// bootstrap region zstd-compressed.
-    fn unpack_embedded_image(mmap: Mmap) -> io::Result<(Mmap, Option<usize>)> {
+    fn unpack_embedded_image(mmap: Mmap, source_path: &Path) -> io::Result<(Mmap, Option<usize>)> {
         if !mmap
             .last_chunk::<{ BlobFooter::SIZE }>()
             .is_some_and(|tail| BlobFooter::has_magic(tail))
@@ -285,13 +285,47 @@ impl ErofsReader {
             ));
         }
 
-        let decoded = zstd::stream::decode_all(&mmap[bootstrap_offset..end])
+        let compressed = &mmap[bootstrap_offset..end];
+        let unpacked = Self::decompress_bootstrap_to_mmap(compressed, source_path)?;
+        Ok((unpacked, Some(0)))
+    }
+
+    /// Stream-decompress an embedded zstd bootstrap into an unlinked temp
+    /// file and map it read-only, so the image sits in reclaimable page cache
+    /// rather than anonymous memory. The blob's own directory is tried first,
+    /// then the system temp dir; with neither writable the bytes go to an
+    /// anonymous mapping.
+    fn decompress_bootstrap_to_mmap(compressed: &[u8], source_path: &Path) -> io::Result<Mmap> {
+        let temp_file = source_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .and_then(|dir| tempfile::tempfile_in(dir).ok())
+            .or_else(|| tempfile::tempfile().ok());
+        let Some(mut file) = temp_file else {
+            let decoded = zstd::stream::decode_all(compressed)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            let mut anon = memmap2::MmapOptions::new().len(decoded.len()).map_anon()?;
+            anon.copy_from_slice(&decoded);
+            return anon.make_read_only();
+        };
+
+        let mut decoder = zstd::stream::Decoder::with_buffer(compressed)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        // An anonymous mapping keeps the field type (and every downstream
-        // zero-copy cast) unchanged; the file mapping is dropped here.
-        let mut anon = memmap2::MmapOptions::new().len(decoded.len()).map_anon()?;
-        anon.copy_from_slice(&decoded);
-        Ok((anon.make_read_only()?, Some(0)))
+        let mut writer = io::BufWriter::with_capacity(64 * 1024, &mut file);
+        let decoded_len = io::copy(&mut decoder, &mut writer)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        writer.flush()?;
+        drop(writer);
+        if decoded_len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "decompressed bootstrap is empty",
+            ));
+        }
+
+        // SAFETY: the temp file is unlinked and only this process holds it,
+        // so nothing can truncate or rewrite it while it is mapped.
+        unsafe { memmap2::MmapOptions::new().map(&file) }
     }
 
     fn superblock_from(mmap: &[u8], sb_offset: usize) -> io::Result<&ErofsSuperblock> {

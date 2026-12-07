@@ -13,7 +13,9 @@ use nydus::build::{build_image, BuildImageOptions, NativeLayout};
 use nydus_backend::{Backend, Local};
 use nydus_core::build::blob_chunk::{BlobLayout, BlobWriter};
 use nydus_core::build::bootstrap::BootstrapBuilder;
-use nydus_core::build::inode::{build_tree, resolve_chunk_addrs, ChildRef, InodeData, InodeInfo};
+use nydus_core::build::inode::{
+    build_tree, resolve_chunk_addrs, ChildRef, DirectoryData, InodeData, InodeInfo,
+};
 use nydus_core::{CacheOptions, ErofsReader};
 use nydus_format::blob::{BlobFooter, BlobMetadata, BlobMetadataCompressor, BlobMetadataDigester};
 use nydus_format::erofs::{
@@ -1362,18 +1364,14 @@ fn reads_large_xattrs_and_chunk_indexes_after_large_ibody() {
             nid: 0,
             meta_offset: 0,
             is_extended: true,
-            data: InodeData::Directory {
+            data: InodeData::Directory(Box::new(DirectoryData {
                 children: vec![ChildRef {
                     name: "huge_xattrs".into(),
                     file_type: EROFS_FT_REG_FILE,
                     inode_index: 1,
                 }],
-                startblk: 0,
-                data_size: 0,
-                parent_nid: 0,
-                inline_len: 0,
-                inline_tail: Vec::new(),
-            },
+                ..DirectoryData::default()
+            })),
             xattrs: Vec::new(),
         },
         InodeInfo {

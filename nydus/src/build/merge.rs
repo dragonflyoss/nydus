@@ -721,13 +721,11 @@ fn merge_z_sources_to_bootstrap_writer(
     };
 
     fit_z_devices_past_bootstrap(&mut inodes, epoch, &mut device_slots)?;
-    let bootstrap = BootstrapBuilder::new(&mut inodes)
+    BootstrapBuilder::new(&mut inodes)
         .epoch(epoch)
         .device_slots(&device_slots)
         .z_erofs(z_cfgs, packed_index)
-        .build()?;
-    writer
-        .write_all(&bootstrap)
+        .write_to(writer)
         .context("failed to write merged bootstrap")?;
     Ok(())
 }
@@ -1652,14 +1650,7 @@ mod tests {
                 nid: 0,
                 meta_offset: 0,
                 is_extended: true,
-                data: InodeData::Directory {
-                    children: Vec::new(),
-                    startblk: 0,
-                    data_size: 0,
-                    inline_len: 0,
-                    inline_tail: Vec::new(),
-                    parent_nid: 0,
-                },
+                data: InodeData::Directory(Box::default()),
                 xattrs: Vec::new(),
             }];
             let mut children = Vec::new();
@@ -1707,12 +1698,8 @@ mod tests {
                     xattrs: Vec::new(),
                 });
             }
-            if let InodeData::Directory {
-                children: root_children,
-                ..
-            } = &mut inodes[0].data
-            {
-                *root_children = children;
+            if let InodeData::Directory(dir) = &mut inodes[0].data {
+                dir.children = children;
             }
             let slots = [ErofsDeviceSlot::with_blob_id(0, &[0x11; 32]).unwrap()];
             let parent = directory.path().join("parent");
@@ -1838,7 +1825,7 @@ mod tests {
             nydus_format::blob::finish_full_blob(
                 &mut rebuilt,
                 data_size as u64,
-                Some(&bootstrap),
+                Some(&zstd::encode_all(&bootstrap[..], zstd::DEFAULT_COMPRESSION_LEVEL).unwrap()),
                 image.blob_metadata.as_ref(),
             )
             .unwrap();
@@ -2297,16 +2284,9 @@ mod tests {
                         );
                     }
                 }
-                (
-                    InodeData::Directory {
-                        children: children_a,
-                        ..
-                    },
-                    InodeData::Directory {
-                        children: children_b,
-                        ..
-                    },
-                ) => {
+                (InodeData::Directory(dir_a), InodeData::Directory(dir_b)) => {
+                    let children_a = &dir_a.children;
+                    let children_b = &dir_b.children;
                     assert_eq!(
                         children_a.len(),
                         children_b.len(),
@@ -2354,7 +2334,8 @@ mod tests {
         // reports for directories.
         let mut directories = 0;
         for (i, inode) in built.iter().enumerate() {
-            if let InodeData::Directory { children, .. } = &inode.data {
+            if let InodeData::Directory(dir) = &inode.data {
+                let children = &dir.children;
                 directories += 1;
                 let subdirs = children
                     .iter()
@@ -2516,9 +2497,10 @@ mod tests {
         };
         let inodes = flatten_tree(root, &mut ()).unwrap();
 
-        let InodeData::Directory { children, .. } = &inodes[0].data else {
+        let InodeData::Directory(dir) = &inodes[0].data else {
             panic!("root should be a directory")
         };
+        let children = &dir.children;
         let index_of = |name: &str| {
             children
                 .iter()

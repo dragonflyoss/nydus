@@ -899,8 +899,8 @@ mod tests {
         writer.finish().unwrap();
         resolve_chunk_addrs(&mut inodes, &writer).unwrap();
         let mut devices = Vec::new();
-        if let InodeData::Directory { children, .. } = &mut inodes[0].data {
-            for child in children {
+        if let InodeData::Directory(dir) = &mut inodes[0].data {
+            for child in &mut dir.children {
                 let (file_type, mode) = match child.name.as_slice() {
                     b"chr" => (EROFS_FT_CHRDEV, libc::S_IFCHR),
                     b"blk" => (EROFS_FT_BLKDEV, libc::S_IFBLK),

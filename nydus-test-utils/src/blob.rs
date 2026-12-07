@@ -81,11 +81,14 @@ impl<'a> FullBlob<'a> {
             Bootstrap::None => None,
             Bootstrap::Bytes(bytes) => Some(bytes.to_vec()),
         };
+        let compressed_bootstrap = bootstrap.map(|bootstrap| {
+            zstd::encode_all(&bootstrap[..], zstd::DEFAULT_COMPRESSION_LEVEL).unwrap()
+        });
         let mut blob = self.data.to_vec();
         finish_full_blob(
             &mut blob,
             self.data.len() as u64,
-            bootstrap.as_deref(),
+            compressed_bootstrap.as_deref(),
             self.blob_metadata,
         )
         .unwrap();

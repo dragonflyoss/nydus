@@ -13,6 +13,7 @@ pub use nydus_core::build::{blob_metadata_sidecar_path, save_blob_metadata_sidec
 
 use std::collections::HashSet;
 use std::io::{self, BufWriter, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -98,6 +99,9 @@ pub struct BuildImageOptions {
     /// occurrence (see [`ChunkDedup`]); on by default, skipped when the
     /// layout or the digester cannot support it.
     chunk_dedup: ChunkDedup,
+    /// Worker count of the compression pools; `None` keeps each pool's
+    /// default.
+    threads: Option<NonZeroUsize>,
 }
 
 /// The built image as the caller sees it: the digests, blob meta and footer
@@ -164,6 +168,7 @@ impl BuildImageOptions {
             native: None,
             z_data_alignment: 0,
             chunk_dedup: ChunkDedup::LoneChunk,
+            threads: None,
         })
     }
 
@@ -224,6 +229,13 @@ impl BuildImageOptions {
     /// The caller-assigned blob id, if any.
     pub fn blob_id(&self) -> Option<[u8; EROFS_BLOB_ID_SIZE]> {
         self.blob_id
+    }
+
+    /// Sets the worker count of the compression pools; `None` keeps each
+    /// pool's default.
+    pub fn with_threads(mut self, threads: Option<NonZeroUsize>) -> Self {
+        self.threads = threads;
+        self
     }
 
     /// Selects native EROFS output (see [`NativeLayout`]) with the given
@@ -328,7 +340,7 @@ impl BuildImageOptions {
         let algorithm = self
             .z_erofs()
             .ok_or_else(|| Error::InvalidParameter("z_erofs output not selected".to_string()))?;
-        BlobWriter::new(
+        Ok(BlobWriter::new(
             ZDataWriter::new(writer, self.blob_id.is_none()),
             self.chunk_size,
             BlobMetadataCompressor::None,
@@ -342,7 +354,8 @@ impl BuildImageOptions {
                 data_alignment: self.z_data_alignment,
                 data_alignment_threshold: u64::from(self.z_data_alignment),
             },
-        )
+        )?
+        .with_threads(self.threads))
     }
 
     /// A chunk-based blob writer over `writer`: compressed chunk groups with
@@ -369,7 +382,8 @@ impl BuildImageOptions {
             self.blob_id.is_none(),
             layout,
         )?
-        .with_chunk_dedup(self.chunk_dedup))
+        .with_chunk_dedup(self.chunk_dedup)
+        .with_threads(self.threads))
     }
 }
 
@@ -424,15 +438,28 @@ fn finish_z_image<W: Write>(
         Z_LAYER_BASE_BLKADDR,
     )?];
     bootstrap::fit_z_devices_past_bootstrap(&mut inodes, epoch, &mut device_slots)?;
-    let mut bootstrap = BootstrapBuilder::new(&mut inodes)
+    let builder = BootstrapBuilder::new(&mut inodes)
         .epoch(epoch)
         .device_slots(&device_slots)
-        .z_erofs(z_cfgs, packed_index)
-        .build()?;
-    drop(inodes);
-
-    let footer =
-        nydus_format::blob::finish_full_blob(&mut writer, sealed.len, Some(&bootstrap), None)?;
+        .z_erofs(z_cfgs, packed_index);
+    // Only a standalone bootstrap needs the rendered bytes, which it is
+    // retagged from below; otherwise the bootstrap streams into the encoder.
+    let (compressed_bootstrap, bootstrap) = if options.render_standalone_bootstrap {
+        let bootstrap = builder.build()?;
+        drop(inodes);
+        let compressed = zstd::encode_all(&bootstrap[..], zstd::DEFAULT_COMPRESSION_LEVEL)?;
+        (compressed, Some(bootstrap))
+    } else {
+        let mut encoder = zstd::Encoder::new(Vec::new(), zstd::DEFAULT_COMPRESSION_LEVEL)?;
+        builder.write_to(&mut encoder)?;
+        (encoder.finish()?, None)
+    };
+    let footer = nydus_format::blob::finish_full_blob(
+        &mut writer,
+        sealed.len,
+        Some(&compressed_bootstrap),
+        None,
+    )?;
     let full_blob_digest = writer
         .finish()
         .context("failed to flush full blob")?
@@ -441,17 +468,18 @@ fn finish_z_image<W: Write>(
     // Same metadata, same mapped address (the pcluster addresses in the inode
     // tails depend on it); only the slot tag changes to the full blob digest
     // that stores and registries serve the file under.
-    let standalone_bootstrap = if options.render_standalone_bootstrap {
-        let mapped_blkaddr = device_slots[0].mapped_blkaddr();
-        device_slots[0] = ErofsDeviceSlot::with_blob_id_and_mapped_blkaddr(
-            blob_blocks,
-            &full_blob_digest,
-            mapped_blkaddr,
-        )?;
-        bootstrap::patch_device_slots(&mut bootstrap, &device_slots)?;
-        Some(bootstrap)
-    } else {
-        None
+    let standalone_bootstrap = match bootstrap {
+        Some(mut bootstrap) => {
+            let mapped_blkaddr = device_slots[0].mapped_blkaddr();
+            device_slots[0] = ErofsDeviceSlot::with_blob_id_and_mapped_blkaddr(
+                blob_blocks,
+                &full_blob_digest,
+                mapped_blkaddr,
+            )?;
+            bootstrap::patch_device_slots(&mut bootstrap, &device_slots)?;
+            Some(bootstrap)
+        }
+        None => None,
     };
     Ok(Image {
         data_blob_digest: data_tag,
@@ -562,14 +590,6 @@ fn finish_image<W: Write>(
     };
     let device_slots = [ErofsDeviceSlot::with_blob_id(blob_blocks, &blob_id)?];
     set_root_prefetch_blobs_xattr(&mut inodes[0], &[1])?;
-    let bootstrap_bytes = BootstrapBuilder::new(&mut inodes)
-        .epoch(epoch)
-        .device_slots(&device_slots)
-        .build()?;
-    // Nothing after rendering reads the inode tree (the standalone bootstrap
-    // is patched from the rendered bytes), so free its tens of MiB before
-    // final assembly.
-    drop(inodes);
 
     let compressed_data_size = blob_writer.data_size();
     let chunk_dedup = blob_writer.chunk_dedup();
@@ -577,10 +597,28 @@ fn finish_image<W: Write>(
     let (writer, full_blob_hasher, blob_metadata) = blob_writer.into_parts_with_metadata()?;
     let mut blob_writer_stream = HashingWriter::new(BufWriter::new(writer), full_blob_hasher);
 
+    let builder = BootstrapBuilder::new(&mut inodes)
+        .epoch(epoch)
+        .device_slots(&device_slots);
+    // Only a standalone bootstrap needs the rendered bytes, which it is
+    // retargeted from below; otherwise the bootstrap streams into the encoder.
+    let (compressed_bootstrap, bootstrap) = if options.render_standalone_bootstrap {
+        let bootstrap = builder.build()?;
+        // Nothing after rendering reads the inode tree (the standalone bootstrap
+        // is patched from the rendered bytes), so free its tens of MiB before
+        // final assembly.
+        drop(inodes);
+        let compressed = zstd::encode_all(&bootstrap[..], zstd::DEFAULT_COMPRESSION_LEVEL)?;
+        (compressed, Some(bootstrap))
+    } else {
+        let mut encoder = zstd::Encoder::new(Vec::new(), zstd::DEFAULT_COMPRESSION_LEVEL)?;
+        builder.write_to(&mut encoder)?;
+        (encoder.finish()?, None)
+    };
     let footer = nydus_format::blob::finish_full_blob(
         &mut blob_writer_stream,
         compressed_data_size,
-        Some(&bootstrap_bytes),
+        Some(&compressed_bootstrap),
         blob_metadata.as_ref(),
     )?;
     let full_blob_digest = blob_writer_stream
@@ -592,17 +630,16 @@ fn finish_image<W: Write>(
     // device table (full-blob id, flattened mapped addresses), so the
     // rendered buffer is retargeted in place instead of rendering a second
     // 30+ MiB copy from the inode tree.
-    let standalone_bootstrap = if options.render_standalone_bootstrap {
-        let mut standalone = bootstrap_bytes;
-        let standalone_device_slots = [ErofsDeviceSlot::with_blob_id(
-            blob_blocks,
-            &full_blob_digest,
-        )?];
-        bootstrap::flatten_bootstrap_in_place(&mut standalone, &standalone_device_slots)?;
-        Some(standalone)
-    } else {
-        drop(bootstrap_bytes);
-        None
+    let standalone_bootstrap = match bootstrap {
+        Some(mut bootstrap) => {
+            let standalone_device_slots = [ErofsDeviceSlot::with_blob_id(
+                blob_blocks,
+                &full_blob_digest,
+            )?];
+            bootstrap::flatten_bootstrap_in_place(&mut bootstrap, &standalone_device_slots)?;
+            Some(bootstrap)
+        }
+        None => None,
     };
 
     Ok(Image {

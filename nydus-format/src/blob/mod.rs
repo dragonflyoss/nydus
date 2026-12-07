@@ -12,7 +12,7 @@
 use crate::erofs::EROFS_BLOCK_SIZE;
 use crate::error::{Error, Result};
 use crate::utils::align_up_u64;
-use std::io::{self, Read, Write};
+use std::io::Write;
 
 pub mod compressor;
 pub mod digester;
@@ -48,48 +48,38 @@ pub use metadata::{
 /// footer           the sealed NDFOOTER block, 4 KiB at the tail
 /// ```
 ///
-/// `bootstrap` of `None` yields the ondemand layout without a bootstrap
-/// region. `blob_metadata` of `None` yields the raw device layout of native
-/// `erofs-*` layers, with no blob meta region, the footer's RAW_DEVICE
-/// flag set, and a bootstrap required.
+/// `bootstrap` is the region as stored, the zstd frame of the bootstrap;
+/// `None` yields the ondemand layout without a bootstrap region.
+/// `blob_metadata` of `None` yields the raw device layout of native
+/// `erofs-*` layers, with no blob meta region, the footer's RAW_DEVICE flag
+/// set, and a bootstrap required.
 pub fn finish_full_blob(
     writer: &mut dyn Write,
     compressed_data_size: u64,
     bootstrap: Option<&[u8]>,
     blob_metadata: Option<&BlobMetadata>,
 ) -> Result<BlobFooter> {
-    let compressed_bootstrap = bootstrap
-        .map(|bootstrap| zstd::stream::encode_all(bootstrap, zstd::DEFAULT_COMPRESSION_LEVEL))
-        .transpose()?;
-
+    // Both paddings below stay under one block.
+    let zeros = [0u8; EROFS_BLOCK_SIZE as usize];
     let bootstrap_offset = align_up_u64(compressed_data_size, EROFS_BLOCK_SIZE as u64)
         .ok_or_else(|| Error::Overflow("bootstrap offset overflow".to_string()))?;
-    let (bootstrap_size, bootstrap_crc32) = match &compressed_bootstrap {
-        None => (0, 0),
-        Some(compressed_bootstrap) => {
-            let bootstrap_size =
-                align_up_u64(compressed_bootstrap.len() as u64, EROFS_BLOCK_SIZE as u64)
-                    .ok_or_else(|| Error::Overflow("bootstrap region overflow".to_string()))?;
-            let padding = (bootstrap_size - compressed_bootstrap.len() as u64) as usize;
-            let bootstrap_crc32 = crc32c::crc32c_append(
-                crc32c::crc32c(compressed_bootstrap),
-                &[0u8; EROFS_BLOCK_SIZE as usize][..padding],
-            );
-            (bootstrap_size, bootstrap_crc32)
+    writer.write_all(&zeros[..(bootstrap_offset - compressed_data_size) as usize])?;
+
+    let (bootstrap_size, bootstrap_crc32, bootstrap_compressed_size) = match bootstrap {
+        None => (0, 0, None),
+        Some(bootstrap) => {
+            let compressed_size = bootstrap.len() as u64;
+            let bootstrap_size = align_up_u64(compressed_size, EROFS_BLOCK_SIZE as u64)
+                .ok_or_else(|| Error::Overflow("bootstrap region overflow".to_string()))?;
+            let padding = (bootstrap_size - compressed_size) as usize;
+            let bootstrap_crc32 =
+                crc32c::crc32c_append(crc32c::crc32c(bootstrap), &zeros[..padding]);
+
+            writer.write_all(bootstrap)?;
+            writer.write_all(&zeros[..padding])?;
+            (bootstrap_size, bootstrap_crc32, Some(compressed_size))
         }
     };
-
-    io::copy(
-        &mut io::repeat(0).take(bootstrap_offset - compressed_data_size),
-        writer,
-    )?;
-    if let Some(compressed_bootstrap) = &compressed_bootstrap {
-        writer.write_all(compressed_bootstrap)?;
-        io::copy(
-            &mut io::repeat(0).take(bootstrap_size - compressed_bootstrap.len() as u64),
-            writer,
-        )?;
-    }
 
     if let Some(blob_metadata) = blob_metadata {
         blob_metadata.write_to(writer)?;
@@ -107,9 +97,7 @@ pub fn finish_full_blob(
         bootstrap_crc32,
         blob_metadata_offset,
         blob_metadata.map_or(0, BlobMetadata::size),
-        compressed_bootstrap
-            .as_ref()
-            .map(|compressed_bootstrap| compressed_bootstrap.len() as u64),
+        bootstrap_compressed_size,
     )?;
 
     footer.write_to(writer)?;

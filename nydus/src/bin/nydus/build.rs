@@ -11,6 +11,7 @@ use nydus_telemetry::logging::init_command_tracing;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
+use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use tabled::{settings::Style, Table, Tabled};
@@ -104,6 +105,13 @@ pub struct BuildCommand {
         help = "Name the blob with this 64-hex id (e.g. the OCI layer digest) instead of its SHA256, skipping the data and full-blob hashing; with --blob-dir an existing entry of that name is replaced. Only local stores resolve such blobs (the id is the file name under --blob-dir); a registry serves blobs by their real digest"
     )]
     blob_id: Option<[u8; EROFS_BLOB_ID_SIZE]>,
+
+    #[arg(
+        long,
+        env = "NYDUS_BUILD_THREADS",
+        help = "Specify the number of compression worker threads (defaults to available parallelism capped at 8 for z_erofs and 2 for chunk groups)"
+    )]
+    threads: Option<NonZeroUsize>,
 
     #[arg(
         long,
@@ -398,7 +406,8 @@ impl BuildCommand {
             self.bootstrap.is_some(),
         )?
         .with_digester(self.digester.blob_metadata_digester())
-        .with_blob_id(self.blob_id);
+        .with_blob_id(self.blob_id)
+        .with_threads(self.threads);
         let options = match self.chunk_group_min_size {
             Some(chunk_group_min_size) => {
                 let chunk_group_min_size =

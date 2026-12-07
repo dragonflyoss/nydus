@@ -22,43 +22,78 @@ use nydus_format::erofs::{
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
+use std::num::NonZeroU32;
 use std::path::Path;
 
 /// Name suffix of `security.capability`, the file capabilities xattr.
 const XATTR_CAPABILITY_SUFFIX: &[u8] = b"capability";
 
+/// The xattrs of a [TarNode], boxed so the common case of none costs one
+/// null pointer (8 bytes) instead of an inline `Vec` (24 bytes).
+#[derive(Clone, Default)]
+#[allow(clippy::box_collection)]
+struct CompactXattrs(Option<Box<Vec<XattrEntry>>>);
+
+/// Implements the compact xattrs.
+impl CompactXattrs {
+    /// Takes the xattrs out, leaving none behind.
+    fn take(&mut self) -> Vec<XattrEntry> {
+        self.0.take().map(|xattrs| *xattrs).unwrap_or_default()
+    }
+}
+
+/// Implements [From] for an xattr list, boxing it only when non-empty.
+impl From<Vec<XattrEntry>> for CompactXattrs {
+    fn from(xattrs: Vec<XattrEntry>) -> Self {
+        Self((!xattrs.is_empty()).then(|| Box::new(xattrs)))
+    }
+}
+
+/// The chunk table of a chunk-based regular file.
+#[derive(Clone)]
+struct ChunkedFile {
+    /// The chunk addresses in file order.
+    chunks: Vec<ErofsChunkAddr>,
+
+    /// The log2 of the chunk size.
+    chunk_size_bits: u32,
+}
+
 /// One filesystem object accumulated from the layer streams.
+/// Kept compact because every entry in a layer lives in this tree until the
+/// layer finishes streaming.
 struct TarNode {
-    mode: u16,
-    uid: u32,
-    gid: u32,
     size: u64,
     mtime: u64,
+    uid: u32,
+    gid: u32,
     mtime_nsec: u32,
     nlink: u32,
-    xattrs: Vec<XattrEntry>,
     /// Hardlink group; nodes sharing a group flatten into a single inode.
-    link_group: Option<u32>,
+    link_group: Option<NonZeroU32>,
+    mode: u16,
+    xattrs: CompactXattrs,
     data: TarNodeData,
 }
 
+/// The type-specific part of a [TarNode]. Payloads are boxed to keep every
+/// variant at one pointer.
+#[allow(clippy::box_collection)]
 enum TarNodeData {
-    Dir(BTreeMap<Vec<u8>, TarNode>),
-    File {
-        chunks: Vec<ErofsChunkAddr>,
-        chunk_size_bits: u32,
-    },
+    Dir(Box<BTreeMap<Box<[u8]>, TarNode>>),
+    File(Box<ChunkedFile>),
     /// z_erofs LZ4 compressed file: its metadata handle (resolved after the
     /// blob is finished).
     ZFile(ZFileRef),
-    Symlink {
-        target: Vec<u8>,
-    },
+    Symlink(Box<Vec<u8>>),
     Device {
         rdev: u32,
     },
     Fifo,
 }
+
+// A layer can hold millions of entries; keep each node within a cache line.
+const _: () = assert!(std::mem::size_of::<TarNode>() <= 64);
 
 impl TarNode {
     fn root_dir() -> Self {
@@ -70,16 +105,15 @@ impl TarNode {
             mtime: 0,
             mtime_nsec: 0,
             nlink: 1,
-            xattrs: Vec::new(),
+            xattrs: CompactXattrs::default(),
             link_group: None,
-            data: TarNodeData::Dir(BTreeMap::new()),
+            data: TarNodeData::Dir(Box::default()),
         }
     }
 
     fn implicit_dir() -> Self {
         let mut dir = Self::root_dir();
-        dir.xattrs
-            .push(XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, b"1"));
+        dir.xattrs = vec![XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, b"1")].into();
         dir
     }
 
@@ -89,7 +123,7 @@ impl TarNode {
 }
 
 impl TreeNode<()> for TarNode {
-    type LinkKey = u32;
+    type LinkKey = NonZeroU32;
 
     fn attrs(&mut self) -> Result<NodeAttrs> {
         Ok(NodeAttrs {
@@ -100,11 +134,11 @@ impl TreeNode<()> for TarNode {
             mtime: self.mtime,
             mtime_nsec: self.mtime_nsec,
             nlink: self.nlink,
-            xattrs: std::mem::take(&mut self.xattrs),
+            xattrs: self.xattrs.take(),
         })
     }
 
-    fn link_key(&mut self) -> Result<Option<u32>> {
+    fn link_key(&mut self) -> Result<Option<NonZeroU32>> {
         Ok(self.link_group)
     }
 
@@ -113,7 +147,12 @@ impl TreeNode<()> for TarNode {
             TarNodeData::Dir(children) => {
                 // BTreeMap iterates in name order, matching the sorted-children
                 // contract of the flattening pass.
-                Ok(Some(std::mem::take(children).into_iter().collect()))
+                Ok(Some(
+                    std::mem::take(children.as_mut())
+                        .into_iter()
+                        .map(|(name, node)| (name.into_vec(), node))
+                        .collect(),
+                ))
             }
             _ => Ok(None),
         }
@@ -121,16 +160,13 @@ impl TreeNode<()> for TarNode {
 
     fn leaf_data(&mut self, _ctx: &mut ()) -> Result<InodeData> {
         Ok(match std::mem::replace(&mut self.data, TarNodeData::Fifo) {
-            TarNodeData::File {
-                chunks,
-                chunk_size_bits,
-            } => InodeData::RegularFile {
-                chunk_index_entries: chunks,
-                chunk_size_bits,
+            TarNodeData::File(file) => InodeData::RegularFile {
+                chunk_index_entries: file.chunks,
+                chunk_size_bits: file.chunk_size_bits,
             },
             TarNodeData::ZFile(zfile) => InodeData::ZPending(zfile),
-            TarNodeData::Symlink { target } => InodeData::Symlink {
-                target,
+            TarNodeData::Symlink(target) => InodeData::Symlink {
+                target: *target,
                 startblk: 0,
             },
             TarNodeData::Device { rdev } => InodeData::Device { rdev },
@@ -149,15 +185,23 @@ fn ensure_dir<'a>(root: &'a mut TarNode, comps: &[Vec<u8>]) -> &'a mut TarNode {
         let TarNodeData::Dir(children) = &mut current.data else {
             unreachable!("ensure_dir only descends through directories");
         };
-        let child = children
-            .entry(comp.clone())
-            .or_insert_with(TarNode::implicit_dir);
-        if !child.is_dir() {
-            *child = TarNode::implicit_dir();
-        }
-        current = child;
+        current = child_dir(children, comp);
     }
     current
+}
+
+/// Returns the directory `name` in `children`, inserting an implicit one
+/// when it is missing or replacing a non-directory in its place.
+fn child_dir<'a>(children: &'a mut BTreeMap<Box<[u8]>, TarNode>, name: &[u8]) -> &'a mut TarNode {
+    // Look up before inserting: the owned key is only allocated on a miss.
+    if !children.contains_key(name) {
+        children.insert(name.into(), TarNode::implicit_dir());
+    }
+    let child = children.get_mut(name).expect("inserted above");
+    if !child.is_dir() {
+        *child = TarNode::implicit_dir();
+    }
+    child
 }
 
 /// Converts xattrs to EROFS entries, sorted for deterministic bootstraps.
@@ -177,7 +221,7 @@ fn find_node<'a>(root: &'a TarNode, comps: &[Vec<u8>]) -> Option<&'a TarNode> {
         let TarNodeData::Dir(children) = &current.data else {
             return None;
         };
-        current = children.get(comp)?;
+        current = children.get(comp.as_slice())?;
     }
     Some(current)
 }
@@ -188,13 +232,13 @@ fn find_node_mut<'a>(root: &'a mut TarNode, comps: &[Vec<u8>]) -> Option<&'a mut
         let TarNodeData::Dir(children) = &mut current.data else {
             return None;
         };
-        current = children.get_mut(comp)?;
+        current = children.get_mut(comp.as_slice())?;
     }
     Some(current)
 }
 
 /// Counts only hardlink names surviving archive entry replacements.
-fn count_links(node: &TarNode, counts: &mut HashMap<u32, u32>) {
+fn count_links(node: &TarNode, counts: &mut HashMap<NonZeroU32, u32>) {
     if let Some(group) = node.link_group {
         *counts.entry(group).or_default() += 1;
     }
@@ -207,7 +251,11 @@ fn count_links(node: &TarNode, counts: &mut HashMap<u32, u32>) {
 
 /// Gives every member of a hardlink group its surviving link count and the
 /// metadata the group's latest link member stamped.
-fn fixup_links(node: &mut TarNode, counts: &HashMap<u32, u32>, meta: &HashMap<u32, LinkMeta>) {
+fn fixup_links(
+    node: &mut TarNode,
+    counts: &HashMap<NonZeroU32, u32>,
+    meta: &HashMap<NonZeroU32, LinkMeta>,
+) {
     if let Some(group) = node.link_group {
         if let Some(count) = counts.get(&group) {
             node.nlink = *count;
@@ -218,7 +266,7 @@ fn fixup_links(node: &mut TarNode, counts: &HashMap<u32, u32>, meta: &HashMap<u3
             node.gid = meta.gid;
             node.mtime = meta.mtime;
             node.mtime_nsec = meta.mtime_nsec;
-            node.xattrs = meta.xattrs.clone();
+            node.xattrs = meta.xattrs.clone().into();
         }
     }
     if let TarNodeData::Dir(children) = &mut node.data {
@@ -233,7 +281,7 @@ fn fixup_links(node: &mut TarNode, counts: &HashMap<u32, u32>, meta: &HashMap<u3
 #[derive(Default)]
 struct LinkGroups {
     next: u32,
-    meta: HashMap<u32, LinkMeta>,
+    meta: HashMap<NonZeroU32, LinkMeta>,
 }
 
 struct LinkMeta {
@@ -357,12 +405,7 @@ fn apply_member<W: Write>(
             let TarNodeData::Dir(children) = &mut parent.data else {
                 unreachable!("ensure_dir returns a directory");
             };
-            let dir = children
-                .entry(name.clone())
-                .or_insert_with(TarNode::implicit_dir);
-            if !dir.is_dir() {
-                *dir = TarNode::implicit_dir();
-            }
+            let dir = child_dir(children, name);
             dir.mode = 0o040000 | (mode & 0o7777);
             dir.uid = uid;
             dir.gid = gid;
@@ -372,7 +415,7 @@ fn apply_member<W: Write>(
                 xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, b"1"));
                 xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
             }
-            dir.xattrs = xattrs;
+            dir.xattrs = xattrs.into();
             return Ok(());
         }
         Kind::Reg(size) => {
@@ -382,10 +425,10 @@ fn apply_member<W: Write>(
                 TarNodeData::ZFile(blob_writer.write_reader_z(data, size)?)
             } else {
                 let chunks = blob_writer.write_reader_chunks(data, size)?;
-                TarNodeData::File {
+                TarNodeData::File(Box::new(ChunkedFile {
                     chunks,
                     chunk_size_bits,
-                }
+                }))
             };
             TarNode {
                 mode: 0o100000 | (mode & 0o7777),
@@ -395,7 +438,7 @@ fn apply_member<W: Write>(
                 mtime,
                 mtime_nsec,
                 nlink: 1,
-                xattrs,
+                xattrs: xattrs.into(),
                 link_group: None,
                 data,
             }
@@ -415,44 +458,45 @@ fn apply_member<W: Write>(
                 Some(group) => group,
                 None => {
                     groups.next += 1;
-                    target.link_group = Some(groups.next);
-                    groups.next
+                    let group = NonZeroU32::new(groups.next).expect("group ids start at 1");
+                    target.link_group = Some(group);
+                    group
                 }
             };
             // Each link is a separate copy; the inode as the group's latest
             // link member left it is the one this member updates.
-            if let Some(meta) = groups.meta.get(&group) {
+            let mut target_xattrs = if let Some(meta) = groups.meta.get(&group) {
                 target.mode = meta.mode;
                 target.uid = meta.uid;
                 target.gid = meta.gid;
                 target.mtime = meta.mtime;
                 target.mtime_nsec = meta.mtime_nsec;
-                target.xattrs = meta.xattrs.clone();
-            }
+                meta.xattrs.clone()
+            } else {
+                target.xattrs.take()
+            };
             // As containerd applies it, the link member's metadata lands on
             // the shared inode; chmod does not apply to a symlink. Its lchown
             // runs first and, on a non-directory, always kills file
             // capabilities (ATTR_KILL_PRIV), even as root with an unchanged
             // owner; the member's own xattrs are set afterwards, so only a
             // capability the member itself carries survives.
-            target.xattrs.retain(|x| {
+            target_xattrs.retain(|x| {
                 let key = (x.name_index, x.suffix.as_slice());
                 key != (EROFS_XATTR_INDEX_SECURITY, XATTR_CAPABILITY_SUFFIX)
                     && !xattrs
                         .iter()
                         .any(|new| key == (new.name_index, new.suffix.as_slice()))
             });
-            if !matches!(target.data, TarNodeData::Symlink { .. }) {
+            if !matches!(target.data, TarNodeData::Symlink(_)) {
                 target.mode = (target.mode & 0o170000) | (mode & 0o7777);
             }
             target.uid = uid;
             target.gid = gid;
             target.mtime = mtime;
             target.mtime_nsec = mtime_nsec;
-            target.xattrs.extend(xattrs);
-            target
-                .xattrs
-                .sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
+            target_xattrs.extend(xattrs);
+            target_xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
             groups.meta.insert(
                 group,
                 LinkMeta {
@@ -461,9 +505,10 @@ fn apply_member<W: Write>(
                     gid,
                     mtime,
                     mtime_nsec,
-                    xattrs: target.xattrs.clone(),
+                    xattrs: target_xattrs.clone(),
                 },
             );
+            target.xattrs = target_xattrs.into();
             let target = find_node(root, &target_comps).expect("target exists");
             TarNode {
                 mode: target.mode,
@@ -476,17 +521,9 @@ fn apply_member<W: Write>(
                 xattrs: target.xattrs.clone(),
                 link_group: Some(group),
                 data: match &target.data {
-                    TarNodeData::File {
-                        chunks,
-                        chunk_size_bits,
-                    } => TarNodeData::File {
-                        chunks: chunks.clone(),
-                        chunk_size_bits: *chunk_size_bits,
-                    },
+                    TarNodeData::File(file) => TarNodeData::File(file.clone()),
                     TarNodeData::ZFile(zfile) => TarNodeData::ZFile(zfile.clone()),
-                    TarNodeData::Symlink { target } => TarNodeData::Symlink {
-                        target: target.clone(),
-                    },
+                    TarNodeData::Symlink(target) => TarNodeData::Symlink(target.clone()),
                     TarNodeData::Device { rdev } => TarNodeData::Device { rdev: *rdev },
                     TarNodeData::Fifo => TarNodeData::Fifo,
                     TarNodeData::Dir(_) => {
@@ -503,9 +540,9 @@ fn apply_member<W: Write>(
             mtime,
             mtime_nsec,
             nlink: 1,
-            xattrs,
+            xattrs: xattrs.into(),
             link_group: None,
-            data: TarNodeData::Symlink { target },
+            data: TarNodeData::Symlink(Box::new(target)),
         },
         Kind::Char(rdev) | Kind::Block(rdev) => TarNode {
             mode: if matches!(kind, Kind::Char(_)) {
@@ -519,7 +556,7 @@ fn apply_member<W: Write>(
             mtime,
             mtime_nsec,
             nlink: 1,
-            xattrs,
+            xattrs: xattrs.into(),
             link_group: None,
             data: TarNodeData::Device { rdev },
         },
@@ -531,7 +568,7 @@ fn apply_member<W: Write>(
             mtime,
             mtime_nsec,
             nlink: 1,
-            xattrs,
+            xattrs: xattrs.into(),
             link_group: None,
             data: TarNodeData::Fifo,
         },
@@ -541,7 +578,7 @@ fn apply_member<W: Write>(
     let TarNodeData::Dir(children) = &mut parent.data else {
         unreachable!("ensure_dir returns a directory");
     };
-    children.insert(name.clone(), node);
+    children.insert(name.as_slice().into(), node);
     Ok(())
 }
 
@@ -607,7 +644,7 @@ mod tests {
 
     fn children(inodes: &[InodeInfo], index: usize) -> &[ChildRef] {
         match &inodes[index].data {
-            InodeData::Directory { children, .. } => children,
+            InodeData::Directory(dir) => &dir.children,
             _ => panic!("inode {index} is not a directory"),
         }
     }

@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::mem;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -170,6 +171,8 @@ pub struct BlobWriter<W> {
     // pclusters and one read serves many of them. Zero disables fragments.
     z_frag_threshold: u64,
     z_packed: Option<ZPackedStream>,
+    // Worker count of the compression pools; `None` keeps each pool's default.
+    threads: Option<NonZeroUsize>,
 }
 
 /// A chunk group under construction: the chunks packed so far, their
@@ -253,10 +256,11 @@ impl ZAccum {
         }
     }
 
-    fn into_meta(self) -> Result<ZFileMeta> {
+    fn into_meta(mut self) -> Result<ZFileMeta> {
         let compressed_blocks = u32::try_from(self.blocks).map_err(|err| {
             Error::Overflow(format!("z_erofs compressed block count exceeds u32: {err}"))
         })?;
+        self.tail.shrink_to_fit();
         Ok(ZFileMeta {
             tail: self.tail,
             compressed_blocks,
@@ -301,8 +305,13 @@ impl ZFileRef {
     }
 
     /// The published metadata; an error while the file is still in flight.
-    pub(crate) fn resolve(&self) -> Result<ZFileMeta> {
-        self.0.get().cloned().ok_or_else(|| {
+    /// Moves the metadata out without a copy when this is the last handle.
+    pub(crate) fn into_meta(self) -> Result<ZFileMeta> {
+        match Arc::try_unwrap(self.0) {
+            Ok(cell) => cell.into_inner(),
+            Err(arc) => arc.get().cloned(),
+        }
+        .ok_or_else(|| {
             Error::Runtime("z_erofs file metadata read before the blob was finished".to_string())
         })
     }
@@ -310,17 +319,36 @@ impl ZFileRef {
 
 /// Source bytes handed to one z_erofs compression job. Pcluster boundaries
 /// are forced at segment ends, which costs at most one under-filled
-/// pcluster per segment; 4MiB keeps that under 1% while bounding the memory
-/// of a job (its source plus output) and letting a single large file spread
-/// over every worker.
-const Z_SEGMENT_SIZE: usize = 4 << 20;
+/// pcluster per segment; 2MiB lets a single large file spread over every
+/// worker while keeping highly compressible 8GiB files well under 64MiB
+/// (48MiB of 4KiB pclusters at 3 blocks per 2MiB LZ4 segment).
+const Z_SEGMENT_SIZE: usize = 2 << 20;
 /// Jobs in flight per worker before the producer commits one; bounds peak
-/// memory to about `2 * workers * 2 * Z_SEGMENT_SIZE`.
-const Z_MAX_IN_FLIGHT_PER_WORKER: usize = 2;
+/// memory to about `workers * 2 * Z_SEGMENT_SIZE`.
+const Z_MAX_IN_FLIGHT_PER_WORKER: usize = 1;
+/// Upper bound on the workers of any compression pool, whatever is asked.
+const MAX_WORKERS: usize = 32;
+
+/// The worker count of a compression pool: `threads` when set, `default`
+/// otherwise, capped at [`MAX_WORKERS`].
+fn worker_count(threads: Option<NonZeroUsize>, default: usize) -> usize {
+    threads.map_or(default, NonZeroUsize::get).min(MAX_WORKERS)
+}
+
+/// Clears `buf` and keeps it in `free` for reuse while `free` holds fewer
+/// than `cap` buffers; drops it otherwise.
+fn recycle(free: &mut Vec<Vec<u8>>, mut buf: Vec<u8>, cap: usize) {
+    if free.len() < cap {
+        buf.clear();
+        free.push(buf);
+    }
+}
 
 struct ZJob {
     seq: u64,
     src: Vec<u8>,
+    data: Vec<u8>,
+    indexes: Vec<u8>,
     /// Whether the segment ends its inode: only then may the last pcluster
     /// take a partial lcluster.
     at_eof: bool,
@@ -367,15 +395,18 @@ struct ZPipeline {
     next_seq_out: u64,
     pending: VecDeque<ZPending>,
     free_buffers: Vec<Vec<u8>>,
+    free_data_buffers: Vec<Vec<u8>>,
+    free_index_buffers: Vec<Vec<u8>>,
     workers: Vec<JoinHandle<()>>,
 }
 
 impl ZPipeline {
-    fn new(algorithm: ZErofsCompressor, pcluster: usize) -> Self {
-        let threads = std::thread::available_parallelism()
+    fn new(algorithm: ZErofsCompressor, pcluster: usize, threads: Option<NonZeroUsize>) -> Self {
+        let default_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
             .min(8);
+        let threads = worker_count(threads, default_threads);
         let (tx, rx) = mpsc::channel::<ZJob>();
         let (done_tx, done_rx) = mpsc::channel();
         let rx = Arc::new(Mutex::new(rx));
@@ -390,8 +421,14 @@ impl ZPipeline {
                             Ok(job) => job,
                             Err(_) => break,
                         };
-                        let segment =
-                            z_compress_segment(job.src, job.at_eof, pcluster, &mut compressor);
+                        let segment = z_compress_segment(
+                            job.src,
+                            job.data,
+                            job.indexes,
+                            job.at_eof,
+                            pcluster,
+                            &mut compressor,
+                        );
                         if done_tx.send((job.seq, segment)).is_err() {
                             break;
                         }
@@ -407,6 +444,8 @@ impl ZPipeline {
             next_seq_out: 0,
             pending: VecDeque::new(),
             free_buffers: Vec::new(),
+            free_data_buffers: Vec::new(),
+            free_index_buffers: Vec::new(),
             workers,
         }
     }
@@ -420,9 +459,13 @@ impl ZPipeline {
     }
 
     fn submit(&mut self, src: Vec<u8>, pending: ZPending) -> Result<()> {
+        let data = self.free_data_buffers.pop().unwrap_or_default();
+        let indexes = self.free_index_buffers.pop().unwrap_or_default();
         let job = ZJob {
             seq: self.next_seq_in,
             src,
+            data,
+            indexes,
             at_eof: pending.at_eof,
         };
         self.next_seq_in += 1;
@@ -458,11 +501,12 @@ impl ZPipeline {
             .unwrap_or_else(|| Vec::with_capacity(Z_SEGMENT_SIZE))
     }
 
-    fn recycle_buffer(&mut self, mut buf: Vec<u8>) {
-        if self.free_buffers.len() < self.max_in_flight() {
-            buf.clear();
-            self.free_buffers.push(buf);
-        }
+    /// Returns the buffers of a committed segment for the next jobs.
+    fn recycle_segment(&mut self, segment: ZSegment) {
+        let cap = self.max_in_flight();
+        recycle(&mut self.free_buffers, segment.src, cap);
+        recycle(&mut self.free_data_buffers, segment.data, cap);
+        recycle(&mut self.free_index_buffers, segment.indexes, cap);
     }
 }
 
@@ -499,7 +543,10 @@ impl ZCompressor {
     fn new(algorithm: ZErofsCompressor, pcluster: usize) -> Self {
         match algorithm {
             ZErofsCompressor::Lz4 => Self::Lz4 {
-                dst: vec![0u8; lz4_compress_bound(Z_SEGMENT_SIZE)],
+                // fit_pcluster only accepts compressed frames <= pcluster;
+                // LZ4_compress_default enforces dst.len() and returns 0 when
+                // output does not fit, so pcluster bytes suffice.
+                dst: vec![0u8; pcluster],
             },
             ZErofsCompressor::Zstd => {
                 let mut cctx =
@@ -622,8 +669,13 @@ impl ZCompressor {
 /// whole lclusters and is closed by the EOF index, as mkfs.erofs writes it:
 /// kernels before 6.0 size an extent up to the next HEAD/PLAIN index and
 /// fail to decompress one that runs past EOF.
+///
+/// `data` and `indexes` are recycled output buffers; their contents are
+/// discarded and their capacity reused.
 fn z_compress_segment(
     src: Vec<u8>,
+    mut data: Vec<u8>,
+    mut indexes: Vec<u8>,
     at_eof: bool,
     pcluster: usize,
     compressor: &mut ZCompressor,
@@ -632,8 +684,10 @@ fn z_compress_segment(
         Z_EROFS_LCLUSTER_TYPE_HEAD1, Z_EROFS_LCLUSTER_TYPE_PLAIN, Z_EROFS_LI_D0_CBLKCNT,
     };
     let block_size = EROFS_BLOCK_SIZE as usize;
-    let mut data = Vec::with_capacity(src.len() / 2 + pcluster);
-    let mut indexes = Vec::with_capacity(src.len() / block_size * Z_EROFS_LCLUSTER_INDEX_SIZE);
+    data.clear();
+    data.reserve(src.len() / 2 + pcluster);
+    indexes.clear();
+    indexes.reserve(src.len() / block_size * Z_EROFS_LCLUSTER_INDEX_SIZE);
     let mut rel_blk: u32 = 0;
     let mut eof_index = None;
     let mut pos = 0;
@@ -770,12 +824,6 @@ fn lz4_compress(src: &[u8], dst: &mut [u8]) -> Option<usize> {
     (written > 0).then_some(written as usize)
 }
 
-/// Worst-case LZ4 block output size for `len` input bytes.
-fn lz4_compress_bound(len: usize) -> usize {
-    // SAFETY: pure arithmetic on the argument.
-    unsafe { lz4_sys::LZ4_compressBound(len as std::os::raw::c_int) as usize }
-}
-
 /// Per-file z_erofs metadata produced by [`BlobWriter::write_reader_z`]:
 /// the inode tail (map header plus full lcluster indexes) and the file's
 /// compressed block count for the inode `i_u` field.
@@ -848,11 +896,12 @@ struct ChunkGroupEncoder {
 }
 
 impl ChunkGroupEncoder {
-    fn new(compressor: BlobMetadataCompressor) -> Self {
+    fn new(compressor: BlobMetadataCompressor, threads: Option<NonZeroUsize>) -> Self {
+        let worker_count = worker_count(threads, ENCODE_WORKERS);
         let (tx, rx) = mpsc::channel::<EncodeJob>();
         let (encoded_tx, encoded_rx) = mpsc::channel();
         let rx = Arc::new(Mutex::new(rx));
-        let workers = (0..ENCODE_WORKERS)
+        let workers = (0..worker_count)
             .map(|_| {
                 let rx = Arc::clone(&rx);
                 let encoded_tx = encoded_tx.clone();
@@ -1053,7 +1102,7 @@ impl<W: Write> BlobWriter<W> {
             dedup_index: HashMap::new(),
             dedup_hits: 0,
             dedup_bytes_saved: 0,
-            chunk_buf: vec![0u8; chunk_size as usize],
+            chunk_buf: Vec::new(),
             encoder: None,
             raw_device: false,
             data_alignment: 0,
@@ -1066,6 +1115,7 @@ impl<W: Write> BlobWriter<W> {
             z_open_files: VecDeque::new(),
             z_frag_threshold: 0,
             z_packed: None,
+            threads: None,
         };
         match layout {
             BlobLayout::ChunkGroups {
@@ -1144,6 +1194,13 @@ impl<W: Write> BlobWriter<W> {
     /// occupied, for the build summary.
     pub fn chunk_dedup_stats(&self) -> (u64, u64) {
         (self.dedup_hits, self.dedup_bytes_saved)
+    }
+
+    /// Sets the worker count of the background compression pools; `None`
+    /// keeps each pool's default.
+    pub fn with_threads(mut self, threads: Option<NonZeroUsize>) -> Self {
+        self.threads = threads;
+        self
     }
 
     /// Whether the writer is in raw device mode (see [`BlobLayout::RawDevice`]).
@@ -1315,8 +1372,9 @@ impl<W: Write> BlobWriter<W> {
     fn z_pipeline(&mut self) -> &mut ZPipeline {
         let pcluster = self.z_pcluster as usize;
         let algorithm = self.z_algorithm;
+        let threads = self.threads;
         self.z_pipeline
-            .get_or_insert_with(|| ZPipeline::new(algorithm, pcluster))
+            .get_or_insert_with(|| ZPipeline::new(algorithm, pcluster, threads))
     }
 
     /// Segments the pipeline holds before the producer must commit one.
@@ -1347,11 +1405,13 @@ impl<W: Write> BlobWriter<W> {
         )
     }
 
-    /// Commits every segment in flight.
+    /// Commits every segment in flight and releases the compression worker
+    /// pool and its recycled buffers before bootstrap construction begins.
     fn z_drain_all(&mut self) -> Result<()> {
         while self.z_pipeline.as_ref().is_some_and(|p| p.in_flight() > 0) {
             self.z_commit_next()?;
         }
+        self.z_pipeline.take();
         Ok(())
     }
 
@@ -1416,8 +1476,7 @@ impl<W: Write> BlobWriter<W> {
             let handle = accum.handle.clone();
             handle.set(accum.into_meta()?)?;
         }
-        let src = mem::take(&mut segment.src);
-        self.z_pipeline().recycle_buffer(src);
+        self.z_pipeline().recycle_segment(segment);
         Ok(())
     }
 
@@ -2031,9 +2090,10 @@ impl<W: Write> BlobWriter<W> {
         self.next_blkaddr = end_block;
 
         let compressor = self.compressor;
+        let threads = self.threads;
         let encoder = self
             .encoder
-            .get_or_insert_with(|| ChunkGroupEncoder::new(compressor));
+            .get_or_insert_with(|| ChunkGroupEncoder::new(compressor, threads));
         encoder.submit(bin.data, first_block as u32, first_chunk_index)?;
         while self
             .encoder
@@ -3111,7 +3171,7 @@ mod tests {
             .write_reader_z(&mut &source[..], source.len() as u64)
             .unwrap();
         writer.finish().unwrap();
-        let meta = handle.resolve().unwrap();
+        let meta = handle.into_meta().unwrap();
         let (data, _) = writer.into_parts();
         assert_eq!(decode_z_file(&data, &meta.tail, source.len()), source);
 
@@ -3121,15 +3181,20 @@ mod tests {
                 input.truncate(input.len() / BLOCK * BLOCK);
             }
             let mut compressor = ZCompressor::new(ZErofsCompressor::Zstd, pcluster);
-            let first = z_compress_segment(input.clone(), at_eof, pcluster, &mut compressor);
-            z_compress_segment(vec![0; Z_SEGMENT_SIZE], false, pcluster, &mut compressor);
-            z_compress_segment(
-                pseudo_random_bytes(Z_SEGMENT_SIZE),
-                false,
-                pcluster,
-                &mut compressor,
-            );
-            let repeated = z_compress_segment(input, at_eof, pcluster, &mut compressor);
+            let mut compress = |src, at_eof| {
+                z_compress_segment(
+                    src,
+                    Vec::new(),
+                    Vec::new(),
+                    at_eof,
+                    pcluster,
+                    &mut compressor,
+                )
+            };
+            let first = compress(input.clone(), at_eof);
+            compress(vec![0; Z_SEGMENT_SIZE], false);
+            compress(pseudo_random_bytes(Z_SEGMENT_SIZE), false);
+            let repeated = compress(input, at_eof);
             assert_eq!(first.data, repeated.data);
             assert_eq!(first.indexes, repeated.indexes);
             assert_eq!(first.phys_blocks, repeated.phys_blocks);
@@ -3178,7 +3243,7 @@ mod tests {
                 .unwrap()
         });
         writer.finish().unwrap();
-        let metas = handles.map(|h| h.resolve().unwrap());
+        let metas = handles.map(|h| h.into_meta().unwrap());
         let (data, _) = writer.into_parts();
 
         for meta in &metas {
@@ -3212,7 +3277,7 @@ mod tests {
             .write_reader_z(&mut &src[..], src.len() as u64)
             .unwrap();
         writer.finish().unwrap();
-        let meta = meta.resolve().unwrap();
+        let meta = meta.into_meta().unwrap();
         let (data, _) = writer.into_parts();
 
         let indexes = lclusters(&meta.tail);
@@ -3245,7 +3310,7 @@ mod tests {
             .write_reader_z(&mut &src[..], src.len() as u64)
             .unwrap();
         writer.finish().unwrap();
-        let meta = meta.resolve().unwrap();
+        let meta = meta.into_meta().unwrap();
         let (data, _) = writer.into_parts();
 
         let indexes = lclusters(&meta.tail);
@@ -3297,7 +3362,7 @@ mod tests {
             let src: Vec<u8> = (0..size).map(|i| b'a' + (i / 64 % 7) as u8).collect();
             let meta = writer.write_reader_z(&mut &src[..], size as u64).unwrap();
             writer.finish().unwrap();
-            let meta = meta.resolve().unwrap();
+            let meta = meta.into_meta().unwrap();
             let (data, _) = writer.into_parts();
 
             let indexes = lclusters(&meta.tail);
@@ -3333,7 +3398,7 @@ mod tests {
             .write_reader_z(&mut &src[..], src.len() as u64)
             .unwrap();
         writer.finish().unwrap();
-        let meta = meta.resolve().unwrap();
+        let meta = meta.into_meta().unwrap();
         let (data, _) = writer.into_parts();
         assert_eq!(data.len(), meta.compressed_blocks as usize * BLOCK);
         assert_eq!(decode_z_file(&data, &meta.tail, src.len()), src);
@@ -3360,9 +3425,9 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
         let (small_meta, big_meta, again) = (
-            small_meta.resolve().unwrap(),
-            big_meta.resolve().unwrap(),
-            again.resolve().unwrap(),
+            small_meta.into_meta().unwrap(),
+            big_meta.into_meta().unwrap(),
+            again.into_meta().unwrap(),
         );
         let (data, _) = writer.into_parts();
 
@@ -3403,11 +3468,11 @@ mod tests {
         assert!(writer.finish_z_packed().unwrap().is_none(), "flushed once");
         writer.finish().unwrap();
         let (ma, mb, mbig, mc, mempty) = (
-            ma.resolve().unwrap(),
-            mb.resolve().unwrap(),
-            mbig.resolve().unwrap(),
-            mc.resolve().unwrap(),
-            mempty.resolve().unwrap(),
+            ma.into_meta().unwrap(),
+            mb.into_meta().unwrap(),
+            mbig.into_meta().unwrap(),
+            mc.into_meta().unwrap(),
+            mempty.into_meta().unwrap(),
         );
         let (data, _) = writer.into_parts();
 
@@ -3463,8 +3528,8 @@ mod tests {
                 .write_reader_z(&mut &content[..], content.len() as u64)
                 .unwrap();
             assert_ne!(
-                first.resolve().unwrap().tail,
-                second.resolve().unwrap().tail
+                first.into_meta().unwrap().tail,
+                second.into_meta().unwrap().tail
             );
             let (packed, packed_size) = writer.finish_z_packed().unwrap().unwrap();
             writer.finish().unwrap();
@@ -3506,8 +3571,8 @@ mod tests {
         let (data, _) = writer.into_parts();
 
         assert_eq!(packed_size as usize, count * file.len());
-        for (i, handle) in handles.iter().enumerate() {
-            let meta = handle.resolve().unwrap();
+        for (i, handle) in handles.into_iter().enumerate() {
+            let meta = handle.into_meta().unwrap();
             let head = u64::from_le_bytes(meta.tail[..].try_into().unwrap());
             assert_eq!(head ^ Z_EROFS_FRAGMENT_INODE_FLAG, (i * file.len()) as u64);
         }
