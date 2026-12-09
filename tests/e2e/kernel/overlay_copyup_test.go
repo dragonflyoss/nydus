@@ -3,6 +3,7 @@ package kernel
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -83,6 +84,32 @@ func runOverlayCopyUp(t *testing.T, lower overlayLower) {
 		if !assert.NoError(t, os.MkdirAll(aclDir, 0o755)) ||
 			!assert.NoError(t, unix.Chmod(aclDir, 0o2755)) ||
 			!assert.NoError(t, unix.Lsetxattr(aclDir, "system.posix_acl_default", defaultDirACL, 0)) {
+			t.FailNow()
+		}
+
+		aclEnforce := filepath.Join(src, "acl_enforce")
+		enforceACL := fstest.EncodePOSIXACL([]fstest.ACLEntry{
+			{Tag: fstest.ACLUserObj, Perm: 6, ID: fstest.ACLUndefined},
+			{Tag: fstest.ACLUser, Perm: 4, ID: 10001},
+			{Tag: fstest.ACLGroupObj, Perm: 0, ID: fstest.ACLUndefined},
+			{Tag: fstest.ACLMask, Perm: 4, ID: fstest.ACLUndefined},
+			{Tag: fstest.ACLOther, Perm: 0, ID: fstest.ACLUndefined},
+		})
+		if !assert.NoError(t, os.WriteFile(aclEnforce, []byte("acl-lower-secret"), 0o600)) ||
+			!assert.NoError(t, unix.Lsetxattr(aclEnforce, "system.posix_acl_access", enforceACL, 0)) {
+			t.FailNow()
+		}
+
+		aclDefDir := filepath.Join(src, "acl_def_dir")
+		defEnforceACL := fstest.EncodePOSIXACL([]fstest.ACLEntry{
+			{Tag: fstest.ACLUserObj, Perm: 7, ID: fstest.ACLUndefined},
+			{Tag: fstest.ACLUser, Perm: 6, ID: 10001},
+			{Tag: fstest.ACLGroupObj, Perm: 0, ID: fstest.ACLUndefined},
+			{Tag: fstest.ACLMask, Perm: 6, ID: fstest.ACLUndefined},
+			{Tag: fstest.ACLOther, Perm: 0, ID: fstest.ACLUndefined},
+		})
+		if !assert.NoError(t, os.MkdirAll(aclDefDir, 0o755)) ||
+			!assert.NoError(t, unix.Lsetxattr(aclDefDir, "system.posix_acl_default", defEnforceACL, 0)) {
 			t.FailNow()
 		}
 
@@ -342,6 +369,149 @@ func runOverlayCopyUp(t *testing.T, lower overlayLower) {
 		checkAt(16<<20, make([]byte, 4096))
 		checkAt(32<<20, []byte("MID32M"))
 		checkAt(totalSize-7, []byte("TAIL64M!"))
+
+		// Stream-verify EVERY byte of the 64 MiB sparse file so both 32 MiB
+		// holes are confirmed all-zero rather than only sampled.
+		buf := make([]byte, 1<<20)
+		zeroBuf := make([]byte, 1<<20)
+		for off := int64(0); off < totalSize+1; off += int64(len(buf)) {
+			n := int(min(int64(len(buf)), totalSize+1-off))
+			if _, rerr := io.ReadFull(io.NewSectionReader(f, off, int64(n)), buf[:n]); !assert.NoError(t, rerr) {
+				t.FailNow()
+			}
+			// Mask out the three non-zero marker ranges before comparing against zeros.
+			checkSpan := func(start int64, want []byte) {
+				end := start + int64(len(want))
+				if end <= off || start >= off+int64(n) {
+					return
+				}
+				lo := max(start, off)
+				hi := min(end, off+int64(n))
+				assert.Equal(t, want[lo-start:hi-start], buf[lo-off:hi-off])
+				clear(buf[lo-off : hi-off])
+			}
+			checkSpan(0, []byte("HEAD64M"))
+			checkSpan(32<<20, []byte("MID32M"))
+			checkSpan(totalSize-7, []byte("TAIL64M!"))
+			assert.True(t, bytes.Equal(buf[:n], zeroBuf[:n]), "non-zero byte inside sparse hole at offset %d", off)
+		}
+
+		// Lower file must remain untouched after upper copy-up.
+		lowerFile, lerr := os.Open(filepath.Join(sparseLower, "sparse64m"))
+		if !assert.NoError(t, lerr) {
+			t.FailNow()
+		}
+		defer func() { _ = lowerFile.Close() }()
+		lfi, lerr := lowerFile.Stat()
+		if assert.NoError(t, lerr) {
+			assert.Equal(t, totalSize, lfi.Size())
+		}
+		tailBuf := make([]byte, 7)
+		if _, lerr := lowerFile.ReadAt(tailBuf, totalSize-7); assert.NoError(t, lerr) {
+			assert.Equal(t, []byte("TAIL64M"), tailBuf)
+		}
+	})
+
+	// Modeled on upstream fstests overlay/001: copy-up of sparse files across
+	// the 4 GiB boundary (<4 GiB, =4 GiB, >4 GiB) on both FUSE and Kernel EROFS
+	// lowers, verifying upper data and lower immutability. Uses the chunk-based
+	// erofs-none layout so 4 GiB holes encode as EROFS_NULL_ADDR without
+	// compressing or decompressing gigabytes of zeros during build or copy-up.
+	t.Run("FourGiBBoundaryCopyUp", func(t *testing.T) {
+		t.Parallel()
+		const fourGiB = int64(4 << 30)
+		var sfs unix.Statfs_t
+		if err := unix.Statfs(env.WorkDir(t), &sfs); err == nil {
+			avail := sfs.Bavail * uint64(sfs.Bsize)
+			if avail < uint64(6<<30) {
+				env.Skipf(t, "need >= 6 GiB free for 4 GiB copy-up (have %d MiB)", avail>>20)
+			}
+		}
+
+		cases := []struct {
+			name   string
+			size   int64
+			midOff int64
+		}{
+			{name: "under_4g", size: fourGiB - 4096, midOff: 2 << 30},
+			{name: "exact_4g", size: fourGiB, midOff: 2 << 30},
+			{name: "over_4g", size: fourGiB + 4096, midOff: fourGiB - 4},
+		}
+
+		workDir := filepath.Join(env.WorkDir(t), "ov_4g_copyup")
+		srcDir := filepath.Join(workDir, "src")
+		if !assert.NoError(t, os.MkdirAll(srcDir, 0o755)) {
+			t.FailNow()
+		}
+		for _, tc := range cases {
+			p := filepath.Join(srcDir, tc.name)
+			f, err := os.Create(p)
+			if !assert.NoError(t, err) {
+				t.FailNow()
+			}
+			if _, err = f.WriteAt([]byte("HEAD4G!!"), 0); !assert.NoError(t, err) {
+				t.FailNow()
+			}
+			if _, err = f.WriteAt([]byte("MID4G!!!"), tc.midOff); !assert.NoError(t, err) {
+				t.FailNow()
+			}
+			if _, err = f.WriteAt([]byte("TAIL4G!!"), tc.size-8); !assert.NoError(t, err) {
+				t.FailNow()
+			}
+			if !assert.NoError(t, f.Truncate(tc.size)) || !assert.NoError(t, f.Close()) {
+				t.FailNow()
+			}
+		}
+		img := fixture.BuildImage(t, workDir, srcDir, fixture.MustLayout(t, "erofs-none"))
+		bigLower := lower.mount(t, img)
+
+		// Copy up each size sequentially and remove the upper copy immediately
+		// after verification so peak upper disk usage stays bounded to ~4 GiB.
+		for _, tc := range cases {
+			ov := mountOverlayWith(t, []string{bigLower}, "ext4", "index=off")
+			mp := filepath.Join(ov.merged, tc.name)
+			appendFile(t, mp, "!")
+			fstest.DropCaches(t, "3")
+
+			f, err := os.Open(mp)
+			if !assert.NoError(t, err) {
+				t.FailNow()
+			}
+			fi, err := f.Stat()
+			if assert.NoError(t, err) {
+				assert.Equal(t, tc.size+1, fi.Size(), tc.name)
+			}
+			checkAt := func(off int64, want []byte) {
+				buf := make([]byte, len(want))
+				_, rerr := f.ReadAt(buf, off)
+				if assert.NoError(t, rerr, "%s@%d", tc.name, off) {
+					assert.Equal(t, want, buf, "%s@%d", tc.name, off)
+				}
+			}
+			checkAt(0, []byte("HEAD4G!!"))
+			checkAt(1<<30, make([]byte, 4096))
+			checkAt(tc.midOff, []byte("MID4G!!!"))
+			checkAt(tc.size-8, []byte("TAIL4G!!!"))
+			assert.NoError(t, f.Close())
+
+			// Confirm the lower file is untouched.
+			lf, lerr := os.Open(filepath.Join(bigLower, tc.name))
+			if assert.NoError(t, lerr) {
+				lfi, serr := lf.Stat()
+				if assert.NoError(t, serr) {
+					assert.Equal(t, tc.size, lfi.Size(), tc.name)
+				}
+				tail := make([]byte, 8)
+				if _, rerr := lf.ReadAt(tail, tc.size-8); assert.NoError(t, rerr) {
+					assert.Equal(t, []byte("TAIL4G!!"), tail, tc.name)
+				}
+				assert.NoError(t, lf.Close())
+			}
+
+			// Reclaim upper file space before copying up the next 4 GiB file.
+			mount.Unmount(ov.merged)
+			_ = os.Remove(filepath.Join(ov.upper, tc.name))
+		}
 	})
 
 	t.Run("UserNamespaceOverlayCopyUp", func(t *testing.T) {
@@ -400,6 +570,60 @@ func runOverlayCopyUp(t *testing.T, lower overlayLower) {
 		}
 
 		assert.NoError(t, err)
+	})
+
+	t.Run("POSIXACLEnforcementAcrossCopyUp", func(t *testing.T) {
+		t.Parallel()
+		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=off")
+		p := filepath.Join(ov.merged, "acl_enforce")
+
+		// Before copy-up: UID 10001 is granted read by lower POSIX ACL; UID 10002 is denied.
+		assert.NoError(t, proc.RunAsFSID(t, 10001, 10001, func() error {
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			assert.Equal(t, "acl-lower-secret", string(data))
+			return nil
+		}))
+		assert.ErrorIs(t, proc.RunAsFSID(t, 10002, 10002, func() error {
+			_, err := os.ReadFile(p)
+			return err
+		}), unix.EACCES)
+
+		// chmod(0600) triggers copy-up and clears ACL_MASK to ---, revoking UID 10001.
+		if !assert.NoError(t, os.Chmod(p, 0o600)) {
+			t.FailNow()
+		}
+		assert.ErrorIs(t, proc.RunAsFSID(t, 10001, 10001, func() error {
+			_, err := os.ReadFile(p)
+			return err
+		}), unix.EACCES)
+
+		fstest.DropCaches(t, "3")
+		assert.ErrorIs(t, proc.RunAsFSID(t, 10001, 10001, func() error {
+			_, err := os.ReadFile(p)
+			return err
+		}), unix.EACCES)
+
+		// New file created under lower dir with default ACL inherits u:10001 access
+		// while still denying unrelated UID 10002.
+		inherited := filepath.Join(ov.merged, "acl_def_dir", "child")
+		if !assert.NoError(t, os.WriteFile(inherited, []byte("from-default-acl"), 0o640)) {
+			t.FailNow()
+		}
+		assert.NoError(t, proc.RunAsFSID(t, 10001, 10001, func() error {
+			data, err := os.ReadFile(inherited)
+			if err != nil {
+				return err
+			}
+			assert.Equal(t, "from-default-acl", string(data))
+			return nil
+		}))
+		assert.ErrorIs(t, proc.RunAsFSID(t, 10002, 10002, func() error {
+			_, err := os.ReadFile(inherited)
+			return err
+		}), unix.EACCES)
 	})
 }
 
