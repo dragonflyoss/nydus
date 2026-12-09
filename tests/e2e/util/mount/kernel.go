@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -133,19 +134,95 @@ func TryEROFSWithFlags(t testing.TB, mnt, bootstrap string, devices []string, fl
 	}
 
 	primary := attach(bootstrap)
-	var opts []string
-
+	extraDevs := make([]string, 0, len(devices))
 	for _, path := range devices {
-		opts = append(opts, "device="+attach(path))
+		extraDevs = append(extraDevs, attach(path))
 	}
 
-	if err := unix.Mount(primary, mnt, "erofs", unix.MS_RDONLY|flags, strings.Join(opts, ",")); err != nil {
+	if err := mountEROFS(primary, mnt, extraDevs, flags); err != nil {
 		return primary, err
 	}
 
 	t.Cleanup(func() { Unmount(mnt) })
 
 	return primary, nil
+}
+
+// mountEROFS mounts primary and extraDevs as a read-only EROFS filesystem at
+// target. It prefers the fsopen/fsconfig/fsmount/move_mount API so each
+// `device=` option is passed in its own syscall (lifting mount(2)'s 4095-byte
+// options-page limit for deep layer stacks), falling back to unix.Mount if the
+// kernel lacks fsopen or an unmapped mount flag is requested.
+func mountEROFS(primary, target string, extraDevs []string, flags uintptr) error {
+	if mountAttrs, ok := erofsMountAttrs(flags); ok {
+		err := mountEROFSNewAPI(primary, target, extraDevs, mountAttrs)
+		if !errors.Is(err, unix.ENOSYS) {
+			return err
+		}
+	}
+
+	opts := make([]string, 0, len(extraDevs))
+	for _, dev := range extraDevs {
+		opts = append(opts, "device="+dev)
+	}
+
+	return unix.Mount(primary, target, "erofs", unix.MS_RDONLY|flags, strings.Join(opts, ","))
+}
+
+func erofsMountAttrs(flags uintptr) (int, bool) {
+	attrs := unix.MOUNT_ATTR_RDONLY
+	rem := flags &^ uintptr(unix.MS_RDONLY)
+	flagMap := []struct {
+		ms   uintptr
+		attr int
+	}{
+		{unix.MS_NOSUID, unix.MOUNT_ATTR_NOSUID},
+		{unix.MS_NODEV, unix.MOUNT_ATTR_NODEV},
+		{unix.MS_NOEXEC, unix.MOUNT_ATTR_NOEXEC},
+		{unix.MS_NOATIME, unix.MOUNT_ATTR_NOATIME},
+		{unix.MS_NODIRATIME, unix.MOUNT_ATTR_NODIRATIME},
+		{unix.MS_RELATIME, unix.MOUNT_ATTR_RELATIME},
+		{unix.MS_STRICTATIME, unix.MOUNT_ATTR_STRICTATIME},
+	}
+	for _, m := range flagMap {
+		if rem&m.ms != 0 {
+			attrs |= m.attr
+			rem &^= m.ms
+		}
+	}
+
+	return attrs, rem == 0
+}
+
+func mountEROFSNewAPI(primary, target string, extraDevs []string, mountAttrs int) error {
+	fsfd, err := unix.Fsopen("erofs", unix.FSOPEN_CLOEXEC)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fsfd) }()
+
+	if err := unix.FsconfigSetFlag(fsfd, "ro"); err != nil {
+		return err
+	}
+	if err := unix.FsconfigSetString(fsfd, "source", primary); err != nil {
+		return err
+	}
+	for _, dev := range extraDevs {
+		if err := unix.FsconfigSetString(fsfd, "device", dev); err != nil {
+			return err
+		}
+	}
+	if err := unix.FsconfigCreate(fsfd); err != nil {
+		return err
+	}
+
+	mfd, err := unix.Fsmount(fsfd, unix.FSMOUNT_CLOEXEC, mountAttrs)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(mfd) }()
+
+	return unix.MoveMount(mfd, "", unix.AT_FDCWD, target, unix.MOVE_MOUNT_F_EMPTY_PATH)
 }
 
 // DeviceFiles returns the files in dir backing the extra devices of

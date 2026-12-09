@@ -26,8 +26,7 @@ func TestRead(t *testing.T) {
 
 	dirs := versionDirs(t)
 	if len(dirs) == 0 {
-		t.Log("no versions in testdata yet; the first is committed at the v3.0.0 release")
-		return
+		t.Skip("no versions in testdata yet; the first is committed at the v3.0.0 release")
 	}
 
 	env.MustHaveRoot(t)
