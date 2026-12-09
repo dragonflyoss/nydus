@@ -1036,6 +1036,58 @@ func TestLoadParentNydusArtifact(t *testing.T) {
 			},
 		},
 		{
+			name: "load repeated blob layers as parent while preserving logical order",
+			manifest: func(t *testing.T, cs content.Store) ocispec.Descriptor {
+				ctx := context.Background()
+				otherDesc := ocispec.Descriptor{
+					MediaType: nydus.MediaTypeNydusBlob,
+					Digest:    mockOtherBlobDigest,
+					Size:      123,
+				}
+				otherMeta := nydus.BlobMetaFile{
+					Name: mockOtherBlobDigest.Encoded() + ".blob.meta",
+					Data: []byte("other-meta"),
+				}
+				bootstrap, err := oci.WriteBootstrapLayer(ctx, cs, mockBootstrapData, []nydus.BlobMetaFile{mockBlobMetaFile, otherMeta}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bootstrapDiffID := digest.Digest(bootstrap.Annotations[nydus.LayerAnnotationUncompressed])
+				config, err := oci.WriteJSON(ctx, cs, ocispec.Image{
+					Platform: mockPlatform,
+					RootFS:   ocispec.RootFS{Type: "layers", DiffIDs: []digest.Digest{mockBlobDigest, mockOtherBlobDigest, mockBlobDigest, bootstrapDiffID}},
+				}, ocispec.Descriptor{MediaType: ocispec.MediaTypeImageConfig}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				manifest, err := oci.WriteJSON(ctx, cs, ocispec.Manifest{
+					MediaType:   ocispec.MediaTypeImageManifest,
+					Config:      *config,
+					Layers:      []ocispec.Descriptor{mockBlobDesc, otherDesc, mockBlobDesc, *bootstrap},
+					Annotations: mockParentAnnotations,
+				}, ocispec.Descriptor{MediaType: ocispec.MediaTypeImageManifest}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return *manifest
+			},
+			expect: func(t *testing.T, parent ParentImageMetadata, err error) {
+				assert := assert.New(t)
+				otherDesc := ocispec.Descriptor{
+					MediaType: nydus.MediaTypeNydusBlob,
+					Digest:    mockOtherBlobDigest,
+					Size:      123,
+				}
+				otherMeta := nydus.BlobMetaFile{
+					Name: mockOtherBlobDigest.Encoded() + ".blob.meta",
+					Data: []byte("other-meta"),
+				}
+				assert.NoError(err)
+				assert.Equal([]ocispec.Descriptor{mockBlobDesc, otherDesc, mockBlobDesc}, parent.Blobs)
+				assert.Equal([]nydus.BlobMetaFile{mockBlobMetaFile, otherMeta}, parent.BlobMetas)
+			},
+		},
+		{
 			name: "reject oci layer",
 			manifest: func(t *testing.T, cs content.Store) ocispec.Descriptor {
 				return mockManifest(t, cs, mockGzipLayer)
@@ -1282,12 +1334,24 @@ func TestValidateArtifactBlobMetas(t *testing.T) {
 			},
 		},
 		{
-			name:  "reject duplicate descriptor",
+			name:  "accept compatible duplicate descriptor",
 			descs: []ocispec.Descriptor{mockBlobDesc, mockBlobDesc},
 			metas: []nydus.BlobMetaFile{mockBlobMetaFile},
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
-				assert.EqualError(err, "duplicate nydus blob layer "+mockBlobDigest.String())
+				assert.NoError(err)
+			},
+		},
+		{
+			name: "reject conflicting duplicate descriptor",
+			descs: []ocispec.Descriptor{
+				mockBlobDesc,
+				{MediaType: mockBlobDesc.MediaType, Digest: mockBlobDesc.Digest, Size: mockBlobDesc.Size + 1},
+			},
+			metas: []nydus.BlobMetaFile{mockBlobMetaFile},
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, "conflicting descriptors for nydus blob "+mockBlobDigest.String())
 			},
 		},
 		{

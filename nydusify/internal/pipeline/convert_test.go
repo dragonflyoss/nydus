@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/containerd/containerd/v2/core/content"
+	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/plugins/content/local"
 	"github.com/containerd/platforms"
 	digest "github.com/opencontainers/go-digest"
@@ -489,6 +490,61 @@ func TestConvert(t *testing.T) {
 				assert := assert.New(t)
 				assert.ErrorContains(err, "label source layer diff ids")
 				assert.Nil(desc)
+			},
+		},
+		{
+			name: "reject zero-layer scratch OCI manifest",
+			source: func(t *testing.T, cs content.Store) ocispec.Descriptor {
+				return mockManifest(t, cs)
+			},
+			expect: func(t *testing.T, cs content.Store, source ocispec.Descriptor, desc *ocispec.Descriptor, converted []ocispec.Descriptor, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "has no layers")
+				assert.Nil(desc)
+				assert.Empty(converted)
+			},
+		},
+		{
+			name: "reject zero-layer scratch Docker manifest",
+			source: func(t *testing.T, cs content.Store) ocispec.Descriptor {
+				ctx := context.Background()
+				config, err := oci.WriteJSON(ctx, cs, ocispec.Image{
+					Platform: mockPlatform,
+					Config:   mockImageConfig,
+					RootFS:   ocispec.RootFS{Type: "layers"},
+				}, ocispec.Descriptor{MediaType: images.MediaTypeDockerSchema2Config}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				desc, err := oci.WriteJSON(ctx, cs, ocispec.Manifest{
+					Versioned: specs.Versioned{SchemaVersion: 2},
+					MediaType: images.MediaTypeDockerSchema2Manifest,
+					Config:    *config,
+				}, ocispec.Descriptor{MediaType: images.MediaTypeDockerSchema2Manifest}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return *desc
+			},
+			expect: func(t *testing.T, cs content.Store, source ocispec.Descriptor, desc *ocispec.Descriptor, converted []ocispec.Descriptor, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "has no layers")
+				assert.Nil(desc)
+				assert.Empty(converted)
+			},
+		},
+		{
+			name: "reject index containing zero-layer scratch manifest",
+			source: func(t *testing.T, cs content.Store) ocispec.Descriptor {
+				m := mockManifest(t, cs)
+				m.Platform = &mockPlatform
+				return mockIndex(t, cs, m)
+			},
+			expect: func(t *testing.T, cs content.Store, source ocispec.Descriptor, desc *ocispec.Descriptor, converted []ocispec.Descriptor, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "has no layers")
+				assert.Nil(desc)
+				assert.Empty(converted)
 			},
 		},
 		{

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -180,8 +181,45 @@ func scanGoTar(data []byte) (int64, error) {
 	}
 }
 
+// isValidTarHeaderBlock reports whether blk begins with a 512-byte tar header
+// whose octal checksum matches either the unsigned or signed byte sum,
+// matching nydus/src/build/tar_normalize.rs::is_valid_tar_header_block.
+func isValidTarHeaderBlock(blk []byte) bool {
+	if len(blk) < 512 {
+		return false
+	}
+	field := bytes.Trim(blk[148:156], " \x00")
+	if i := bytes.IndexByte(field, 0); i >= 0 {
+		field = field[:i]
+	}
+	if len(field) == 0 {
+		return false
+	}
+	var want int64
+	for _, b := range field {
+		if b < '0' || b > '7' {
+			return false
+		}
+		want = want*8 + int64(b-'0')
+	}
+	var unsignedSum, signedSum int64
+	for i := range 512 {
+		b := blk[i]
+		if i >= 148 && i < 156 {
+			b = ' '
+		}
+		unsignedSum += int64(b)
+		signedSum += int64(int8(b))
+	}
+	return want == unsignedSum || want == signedSum
+}
+
+// gunzipLayer mirrors `nydus build --source-type tar`'s gzip vs raw-tar
+// sniffing: 3-byte DEFLATE gzip magic (1f 8b 08) unless the first 512-byte
+// block is itself a valid tar header (note containerd's DetectCompression
+// does not have the tar-header exception).
 func gunzipLayer(data []byte) ([]byte, error) {
-	if !bytes.HasPrefix(data, []byte{0x1f, 0x8b}) {
+	if len(data) < 3 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 0x08 || isValidTarHeaderBlock(data) {
 		return data, nil
 	}
 
@@ -240,7 +278,13 @@ func isSpuriousELOOP(err error) bool {
 }
 
 func extractReferenceOnce(data []byte, dir string) error {
+	type dirStamp struct {
+		name     string
+		resolved string
+		modTime  time.Time
+	}
 	explicit := map[string]bool{}
+	var dirStamps []dirStamp
 
 	normalize := func(hdr *tar.Header) (bool, error) {
 		switch hdr.Typeflag {
@@ -255,7 +299,9 @@ func extractReferenceOnce(data []byte, dir string) error {
 			parent, base := filepath.Split(hdr.Name)
 			resolved, err := fs.RootPath(dir, parent)
 			if err == nil {
-				explicit[filepath.Join(resolved, base)] = true
+				target := filepath.Join(resolved, base)
+				explicit[target] = true
+				dirStamps = append(dirStamps, dirStamp{name: hdr.Name, resolved: target, modTime: hdr.ModTime})
 			} else if errors.Is(err, unix.ELOOP) {
 				return false, err
 			}
@@ -264,17 +310,103 @@ func extractReferenceOnce(data []byte, dir string) error {
 		return true, nil
 	}
 
-	keepWhiteouts := func(*tar.Header, string) (bool, error) { return true, nil }
+	// Mirror `nydus build --source-type tar`: eclipse an earlier same-layer
+	// target on a direct `.wh.<victim>` whiteout while retaining the `.wh.*`
+	// marker file for `nydus merge`.
+	removedByWhiteout := map[string]bool{}
+	keepWhiteouts := func(_ *tar.Header, path string) (bool, error) {
+		base := filepath.Base(path)
+		if base != ".wh..wh..opq" && strings.HasPrefix(base, ".wh.") {
+			victim := base[len(".wh."):]
+			if !strings.HasPrefix(victim, ".wh.") {
+				target := filepath.Join(filepath.Dir(path), victim)
+				if _, lerr := os.Lstat(target); lerr == nil {
+					removedByWhiteout[target] = true
+				}
+				if err := os.RemoveAll(target); err != nil {
+					return false, err
+				}
+				for k := range explicit {
+					if k == target || strings.HasPrefix(k, target+"/") {
+						delete(explicit, k)
+					}
+				}
+			}
+		}
+		return true, nil
+	}
 
 	_, err := archive.Apply(context.Background(), dir, bytes.NewReader(data),
 		archive.WithFilter(normalize), archive.WithConvertWhiteout(keepWhiteouts))
 
+	isRemoved := func(p string) bool {
+		for target := range removedByWhiteout {
+			if p == target || strings.HasPrefix(p, target+"/") {
+				return true
+			}
+		}
+		return false
+	}
+	restampAborted := false
+	if errors.Is(err, unix.ENOENT) {
+		// `nydus build` permissively skips end-of-layer directory mtime
+		// restamping for directories deleted by a same-layer whiteout.
+		const prefix = "failed call to UtimesNanoAt for "
+		if rest, ok := strings.CutPrefix(err.Error(), prefix); ok {
+			if failedPath, _, ok := strings.Cut(rest, ":"); ok && isRemoved(failedPath) {
+				err = nil
+				restampAborted = true
+			}
+		}
+	}
 	if err != nil {
 		if errors.Is(err, unix.ENOSPC) && strings.Contains(err.Error(), "failed to setxattr") {
 			return fmt.Errorf("%w: %v", errTarUnsupported, err)
 		}
 
 		return err
+	}
+
+	// `archive.Apply` aborts its final directory-mtime loop on the first
+	// ENOENT, leaving subsequent explicit directories unstamped; and a
+	// same-layer whiteout removing a symlink can redirect an earlier dir
+	// header away from its original directory (whose disk mtime was bumped by
+	// later child writes). Re-apply the surviving directory timestamps so the
+	// reference matches `nydus build`.
+	if restampAborted || len(removedByWhiteout) > 0 {
+		stampPath := func(p string, modTime time.Time) error {
+			ts := unix.Timespec{}
+			if sec := modTime.Unix(); sec >= 0 && sec <= math.MaxInt64/1_000_000_000 {
+				ts = unix.Timespec{Sec: sec, Nsec: int64(modTime.Nanosecond())}
+			}
+			explicit[p] = true
+			return unix.UtimesNanoAt(unix.AT_FDCWD, p, []unix.Timespec{ts, ts}, unix.AT_SYMLINK_NOFOLLOW)
+		}
+		for _, ds := range dirStamps {
+			p, rerr := fs.RootPath(dir, ds.name)
+			if rerr != nil {
+				return rerr
+			}
+			if p == dir {
+				continue
+			}
+			if p != ds.resolved && !isRemoved(ds.resolved) {
+				if rstat, rerr := os.Lstat(ds.resolved); rerr == nil && rstat.IsDir() {
+					if uerr := stampPath(ds.resolved, ds.modTime); uerr != nil {
+						return uerr
+					}
+				}
+			}
+			if _, lerr := os.Lstat(p); errors.Is(lerr, os.ErrNotExist) {
+				if isRemoved(ds.resolved) || isRemoved(p) {
+					continue
+				}
+				return lerr
+			}
+			if uerr := stampPath(p, ds.modTime); uerr != nil {
+				return uerr
+			}
+		}
 	}
 
 	zero := []unix.Timespec{{}, {}}
@@ -425,6 +557,23 @@ func TestGzipTarEROFS(t *testing.T) {
 	corruptCRC := append([]byte(nil), single...)
 	corruptCRC[len(corruptCRC)-6] ^= 0xff
 
+	gzipMagicTar, err := writeGoTar(
+		tarEntry{
+			hdr:  tar.Header{Name: "\x1f\x8b\x08file", Typeflag: tar.TypeReg, Mode: 0o644, Size: 3, ModTime: time.Unix(1700000000, 0), Format: tar.FormatGNU},
+			body: []byte("abc"),
+		},
+	)
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
+	// Same raw tar with trailing garbage after NUL in the checksum field
+	// ("xxxxxx\x00X"): Go archive/tar and Rust tar_normalize truncate octal
+	// fields at the first NUL byte.
+	gzipMagicNulChecksumTar := append([]byte(nil), gzipMagicTar...)
+	gzipMagicNulChecksumTar[154] = 0
+	gzipMagicNulChecksumTar[155] = 'X'
+
 	tests := []struct {
 		name string
 		data []byte
@@ -433,12 +582,114 @@ func TestGzipTarEROFS(t *testing.T) {
 		{name: "multi-member", data: multiMember},
 		{name: "truncated", data: truncated},
 		{name: "corrupt-crc", data: corruptCRC},
+		{name: "raw-tar-gzip-magic-filename", data: gzipMagicTar},
+		{name: "raw-tar-gzip-magic-nul-checksum", data: gzipMagicNulChecksumTar},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			requireVerdict(t, erofsLZ4Layout.checkTarConversion(t, tc.data))
+		})
+	}
+}
+
+// TestRawTarGzipMagicSniffing verifies that an uncompressed tar whose first
+// member filename starts with the 3-byte gzip magic (1f 8b 08) — including
+// when its octal checksum field has trailing non-NUL bytes after a NUL
+// terminator — is routed as raw tar by both `nydus build` and the E2E
+// `gunzipLayer` helper (and mounts with identical content via FUSE).
+func TestRawTarGzipMagicSniffing(t *testing.T) {
+	t.Parallel()
+	plain, err := writeGoTar(
+		tarEntry{
+			hdr:  tar.Header{Name: "\x1f\x8b\x08file", Typeflag: tar.TypeReg, Mode: 0o644, Size: 3, ModTime: time.Unix(1700000000, 0), Format: tar.FormatGNU},
+			body: []byte("abc"),
+		},
+	)
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+	nulChecksum := append([]byte(nil), plain...)
+	nulChecksum[154] = 0
+	nulChecksum[155] = 'X'
+
+	// Leading NUL-padded checksum field (e.g. "\x00\x0012345\x00"): both Go
+	// archive/tar and Rust parse_octal trim leading/trailing spaces and NULs
+	// before truncating any internal NUL.
+	leadingNulChecksum := append([]byte(nil), plain...)
+	trimmedSum := bytes.Trim(leadingNulChecksum[148:156], " \x00")
+	if i := bytes.IndexByte(trimmedSum, 0); i >= 0 {
+		trimmedSum = trimmedSum[:i]
+	}
+	digits := string(bytes.TrimLeft(trimmedSum, "0"))
+	clear(leadingNulChecksum[148:156])
+	copy(leadingNulChecksum[155-len(digits):155], digits)
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{name: "standard-checksum", data: plain},
+		{name: "leading-nul-padded-checksum", data: leadingNulChecksum},
+		{name: "nul-terminated-checksum-with-trailing-byte", data: nulChecksum},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// Separate assertions: (1) Go archive/tar reads it as raw tar,
+			// (2) gunzipLayer routes it without gunzipping, (3) nydus build
+			// converts and mounts it identically.
+			_, rawErr := scanGoTar(tc.data)
+			assert.NoError(t, rawErr, "raw Go tar reader must accept input")
+			routed, routeErr := gunzipLayer(tc.data)
+			assert.NoError(t, routeErr, "gunzipLayer must route valid tar header as raw tar")
+			assert.Equal(t, tc.data, routed)
+			requireVerdict(t, tarLayouts["none"].checkTarConversion(t, tc.data))
+		})
+	}
+}
+
+func TestPAXSparseHeaderOnlyTypes(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []byte{tar.TypeReg, tar.TypeDir, tar.TypeSymlink, tar.TypeLink, tar.TypeChar, tar.TypeBlock, tar.TypeFifo} {
+		t.Run(fmt.Sprintf("type-%c", kind), func(t *testing.T) {
+			t.Parallel()
+			// Include a real hardlink target so an invalid sparse link is not
+			// rejected incidentally for referring to a missing inode.
+			layer := rawTarHeader("target", tar.TypeReg, 0, false, nil)
+			pax := paxRecords(map[string]string{"GNU.sparse.major": "0", "GNU.sparse.minor": "1", "GNU.sparse.numblocks": "0", "GNU.sparse.realsize": "8"})
+			layer = append(layer, rawTarHeader("PaxHeaders/m", tar.TypeXHeader, int64(len(pax)), false, nil)...)
+			layer = append(layer, pax...)
+			layer = append(layer, make([]byte, -len(pax)&511)...)
+			layer = append(layer, rawTarHeader("m", kind, 0, false, func(h []byte) { copy(h[157:257], "target") })...)
+			layer = append(layer, make([]byte, 1024)...)
+			r := tar.NewReader(bytes.NewReader(layer))
+			if !assert.NoError(t, func() error { _, err := r.Next(); return err }()) {
+				t.FailNow()
+			}
+			_, readErr := r.Next()
+			if kind == tar.TypeReg {
+				if !assert.NoError(t, readErr) {
+					t.FailNow()
+				}
+				data, err := io.ReadAll(r)
+				if !assert.NoError(t, err) {
+					t.FailNow()
+				}
+				assert.Equal(t, make([]byte, 8), data)
+				if os.Geteuid() == 0 {
+					ref, exempt, err := overlayOracle(t, env.WorkDir(t), [][]byte{layer})
+					if !assert.NoError(t, err) {
+						t.FailNow()
+					}
+					img := buildMergedImage(t, env.WorkDir(t), fixture.MustLayout(t, "erofs-lz4"), [][]byte{layer})
+					verifyMergedTree(t, img, ref, exempt, true, true)
+				}
+				return
+			}
+			assert.ErrorIs(t, readErr, tar.ErrHeader)
+			_, err := tryBuildTarLayer(t, env.WorkDir(t), filepath.Join(env.WorkDir(t), "layer.boot"), layer, randomMergeLayouts[0])
+			assert.Error(t, err, "PAX sparse on header-only type %c must be rejected", kind)
 		})
 	}
 }

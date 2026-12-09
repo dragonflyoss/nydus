@@ -393,6 +393,7 @@ fn z_reader_rejects_head_distance_before_cached_extent() {
             1
         );
         assert_eq!(output, vec![42]);
+        assert_eq!(reader.read_file_data(nid, &inode, 0, 1).unwrap(), vec![42]);
         for _ in 0..2 {
             assert_eq!(
                 reader
@@ -1158,12 +1159,7 @@ fn optimize_preserves_dense_files_and_refuses_native_layers() {
             CacheOptions::default(),
         )
         .unwrap();
-        if let Some(algorithm) = algorithm {
-            assert!(reader.z_compr_cfgs().unwrap().unwrap().contains(algorithm));
-            assert!(reader.superblock().packed_nid().is_some());
-        } else {
-            assert!(reader.z_compr_cfgs().unwrap().is_none());
-        }
+        assert!(reader.z_compr_cfgs().unwrap().is_none());
         assert_eq!(reader.blob_infos().unwrap().len(), 2);
         assert_eq!(reader.read_prefetch_order()[0], 2);
         assert!(reader.is_ondemand(2).unwrap());

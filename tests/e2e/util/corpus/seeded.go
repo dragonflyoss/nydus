@@ -496,9 +496,10 @@ func seededXattrs(t testing.TB, c *seeded) {
 	c.SetFileCaps(t, "xattr/capability", 1<<13, 0)
 	c.CreateFile(t, "xattr/acl", []byte("x"))
 	c.setACL(t, "xattr/acl", minimalACL(1000), false)
+	c.CreateDir(t, "xattr/acl_dir")
+	c.setACL(t, "xattr/acl_dir", minimalACL(3000), true)
 	c.CreateFile(t, "xattr/acl_dir/inner", []byte("x"))
 	c.setACL(t, "xattr/acl_dir", minimalACL(2000), false)
-	c.setACL(t, "xattr/acl_dir", minimalACL(3000), true)
 
 	// Every file type, through the namespaces each one accepts.
 	c.CreateFile(t, "xattr/types/dir/inner", nil)

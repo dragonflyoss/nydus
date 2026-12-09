@@ -332,24 +332,42 @@ func TestRemote(t *testing.T) {
 			}
 
 			settings.leak(t, a, img, opts, func(m *mount.Mounted) {
+				var metricsErr error
+				var tasks, uncached float64
+				var hasCacheBytes bool
+				defer func() {
+					if !t.Failed() {
+						return
+					}
+					statuses := make(map[int]int)
+					for _, req := range reg.Faults.Requests() {
+						if req.Method == http.MethodGet {
+							statuses[req.Status]++
+						}
+					}
+					t.Logf("prefetch timeout details: tasks=%g cacheMetric=%t uncachedBytes=%g metricsError=%v registryGETStatuses=%v injectedHits=%d",
+						tasks, hasCacheBytes, uncached, metricsErr, statuses, reg.Faults.Hits())
+				}()
 				m.Daemon.WaitFor(t, time.Minute, "prefetch completion before resource baseline", func() bool {
 					body, err := m.API.Get("/metrics")
+					metricsErr = err
 					if err != nil {
 						return false
 					}
 
 					metrics := mount.ParseMetrics(string(body))
+					tasks = metrics.Sum("nydus_storage_prefetch_task_total")
+					hasCacheBytes = metrics.Has("nydus_cache_bytes")
+					uncached = metrics.Sum("nydus_cache_bytes", `status="uncached"`)
 
-					return metrics.Sum("nydus_storage_prefetch_task_total") > 0 && metrics.Has("nydus_cache_bytes") &&
-						metrics.Sum("nydus_cache_bytes", `status="uncached"`) == 0
+					return tasks > 0 && hasCacheBytes && uncached == 0
 				})
 			})
 
-			if !assert.Positive(t, reg.Faults.Hits()) {
+			if !assert.Equal(t, 1, reg.Faults.Hits(), "the registry must inject exactly one 503") {
 				t.FailNow()
 			}
-
-			assert.Greater(t, len(reg.Faults.Requests()), 1)
+			assert.Greater(t, reg.Faults.BlobGets(), 1, "push requests do not count as evidence of remote reads")
 		})
 	}
 }

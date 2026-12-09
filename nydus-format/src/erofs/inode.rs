@@ -7,8 +7,10 @@ use crate::erofs::{
     EROFS_I_DATALAYOUT_BIT, EROFS_I_VERSION_BIT, EROFS_XATTR_ENTRY_HEADER_SIZE,
     EROFS_XATTR_IBODY_HEADER_SIZE, EROFS_XATTR_INDEX_LUSTRE, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS,
     EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT, EROFS_XATTR_INDEX_SECURITY, EROFS_XATTR_INDEX_TRUSTED,
-    EROFS_XATTR_INDEX_USER, NYDUS_XATTR_DIR_IMPLICIT, NYDUS_XATTR_NO_XATTR,
-    NYDUS_XATTR_PREFETCH_BLOBS, NYDUS_XATTR_SUFFIX_PREFIX,
+    EROFS_XATTR_INDEX_USER, NYDUS_XATTR_ACL_CLEAR, NYDUS_XATTR_ACL_INHERITED,
+    NYDUS_XATTR_DIR_IMPLICIT, NYDUS_XATTR_GID_INHERIT, NYDUS_XATTR_LINK_ORIGIN,
+    NYDUS_XATTR_NO_XATTR, NYDUS_XATTR_PREFETCH_BLOBS, NYDUS_XATTR_SUFFIX_PREFIX,
+    NYDUS_XATTR_TAR_ORDER, NYDUS_XATTR_UID_INHERIT,
 };
 use crate::error::{Error, Result};
 use crate::utils::bytes::{
@@ -644,6 +646,15 @@ impl XattrEntry {
         let (name_index, suffix) = EROFS_XATTR_PREFIXES
             .iter()
             .find_map(|(name_index, prefix)| Some((*name_index, name.strip_prefix(*prefix)?)))?;
+        let valid = match name_index {
+            EROFS_XATTR_INDEX_POSIX_ACL_ACCESS | EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT => {
+                suffix.is_empty()
+            }
+            _ => !suffix.is_empty(),
+        };
+        if !valid {
+            return None;
+        }
         Some(Self {
             name_index,
             suffix: suffix.to_vec(),
@@ -721,9 +732,77 @@ impl XattrEntry {
     }
 
     /// Whether the entry is the implicit-directory marker
-    /// (`trusted.nydus.dir.implicit`).
+    /// (`trusted.nydus.dir.implicit` without a promoted-order payload).
     pub fn is_nydus_dir_implicit(&self) -> bool {
         self.nydus_key() == Some(NYDUS_XATTR_DIR_IMPLICIT)
+            && self.nydus_dir_promoted_order().is_none()
+    }
+
+    /// If the entry marks an explicit directory promoted from an implicit
+    /// directory created earlier in the same layer (`trusted.nydus.dir.implicit`
+    /// = `'p'` + 4-byte LE implicit creation order), returns that implicit
+    /// creation order.
+    pub fn nydus_dir_promoted_order(&self) -> Option<u32> {
+        if self.nydus_key() == Some(NYDUS_XATTR_DIR_IMPLICIT)
+            && self.value.len() == 5
+            && self.value[0] == b'p'
+        {
+            Some(u32::from_le_bytes(self.value[1..5].try_into().ok()?))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the entry is the per-layer tar arrival order marker
+    /// (`trusted.nydus.tar.order`).
+    pub fn is_nydus_tar_order(&self) -> bool {
+        self.nydus_key() == Some(NYDUS_XATTR_TAR_ORDER)
+    }
+
+    /// Whether the entry is the cross-directory hardlink creation parent
+    /// marker (`trusted.nydus.link.origin`).
+    pub fn is_nydus_link_origin(&self) -> bool {
+        self.nydus_key() == Some(NYDUS_XATTR_LINK_ORIGIN)
+    }
+
+    /// If the entry is the explicit POSIX ACL clear marker
+    /// (`trusted.nydus.acl.clear`), returns its 1-byte bitmask.
+    pub fn nydus_acl_clear_mask(&self) -> Option<u8> {
+        (self.nydus_key() == Some(NYDUS_XATTR_ACL_CLEAR) && self.value.len() == 1)
+            .then(|| self.value[0])
+    }
+
+    /// If the entry marks POSIX ACLs synthesized via same-layer default ACL
+    /// inheritance (`trusted.nydus.acl.inherited`), returns its 1-byte bitmask.
+    pub fn nydus_acl_inherited_mask(&self) -> Option<u8> {
+        (self.nydus_key() == Some(NYDUS_XATTR_ACL_INHERITED) && self.value.len() == 1)
+            .then(|| self.value[0])
+    }
+
+    /// Whether the entry marks a promoted directory whose tar UID was `-1`
+    /// (`lchown` keeps the owner copied up by `mkparent` in `nydus merge`)
+    /// (`trusted.nydus.uid.inherit`).
+    pub fn is_nydus_uid_inherit(&self) -> bool {
+        self.nydus_key() == Some(NYDUS_XATTR_UID_INHERIT)
+    }
+
+    /// Whether the entry marks an inode whose tar GID was `-1` (keep creation
+    /// group, inheriting from a cross-layer `setgid` parent directory or
+    /// copied-up directory in `nydus merge`) (`trusted.nydus.gid.inherit`).
+    pub fn is_nydus_gid_inherit(&self) -> bool {
+        self.nydus_key() == Some(NYDUS_XATTR_GID_INHERIT)
+    }
+
+    /// Whether the entry is an internal per-layer merge hint written by
+    /// `nydus build --source-type tar` and stripped by `nydus merge`.
+    pub fn is_nydus_merge_internal(&self) -> bool {
+        self.nydus_key() == Some(NYDUS_XATTR_DIR_IMPLICIT)
+            || self.is_nydus_tar_order()
+            || self.is_nydus_link_origin()
+            || self.nydus_key() == Some(NYDUS_XATTR_ACL_CLEAR)
+            || self.nydus_key() == Some(NYDUS_XATTR_ACL_INHERITED)
+            || self.is_nydus_uid_inherit()
+            || self.is_nydus_gid_inherit()
     }
 }
 
@@ -1059,8 +1138,40 @@ mod tests {
         let marker = XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, b"1");
         assert!(marker.is_nydus());
         assert!(marker.is_nydus_dir_implicit());
+        assert!(marker.is_nydus_merge_internal());
         assert_eq!(marker.name(), b"trusted.nydus.dir.implicit");
         assert_eq!(marker.value, b"1");
+
+        let order = XattrEntry::new_nydus(NYDUS_XATTR_TAR_ORDER, 7u32.to_le_bytes());
+        assert!(order.is_nydus());
+        assert!(order.is_nydus_tar_order());
+        assert!(order.is_nydus_merge_internal());
+        assert_eq!(order.name(), b"trusted.nydus.tar.order");
+        assert_eq!(order.value, 7u32.to_le_bytes());
+
+        let acl_clear = XattrEntry::new_nydus(NYDUS_XATTR_ACL_CLEAR, [0x03]);
+        assert!(acl_clear.is_nydus());
+        assert!(acl_clear.is_nydus_merge_internal());
+        assert_eq!(acl_clear.nydus_acl_clear_mask(), Some(0x03));
+        assert_eq!(acl_clear.name(), b"trusted.nydus.acl.clear");
+
+        let acl_inherited = XattrEntry::new_nydus(NYDUS_XATTR_ACL_INHERITED, [0x03]);
+        assert!(acl_inherited.is_nydus());
+        assert!(acl_inherited.is_nydus_merge_internal());
+        assert_eq!(acl_inherited.nydus_acl_inherited_mask(), Some(0x03));
+        assert_eq!(acl_inherited.name(), b"trusted.nydus.acl.inherited");
+
+        let uid_inherit = XattrEntry::new_nydus(NYDUS_XATTR_UID_INHERIT, b"1");
+        assert!(uid_inherit.is_nydus());
+        assert!(uid_inherit.is_nydus_uid_inherit());
+        assert!(uid_inherit.is_nydus_merge_internal());
+        assert_eq!(uid_inherit.name(), b"trusted.nydus.uid.inherit");
+
+        let gid_inherit = XattrEntry::new_nydus(NYDUS_XATTR_GID_INHERIT, b"1");
+        assert!(gid_inherit.is_nydus());
+        assert!(gid_inherit.is_nydus_gid_inherit());
+        assert!(gid_inherit.is_nydus_merge_internal());
+        assert_eq!(gid_inherit.name(), b"trusted.nydus.gid.inherit");
 
         let no_xattr = XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"1");
         assert!(no_xattr.is_nydus());
@@ -1073,5 +1184,15 @@ mod tests {
         assert!(prefetch.is_nydus_prefetch_blobs());
         assert_eq!(prefetch.name(), b"trusted.nydus.prefetch.blobs");
         assert_eq!(prefetch.value, b"1,2");
+
+        // Exact POSIX ACL names must have empty suffix; namespace prefixes must
+        // carry a non-empty suffix.
+        assert!(XattrEntry::new(b"system.posix_acl_access", vec![]).is_some());
+        assert!(XattrEntry::new(b"system.posix_acl_default", vec![]).is_some());
+        assert!(XattrEntry::new(b"system.posix_acl_access_extra", vec![]).is_none());
+        assert!(XattrEntry::new(b"system.posix_acl_default.bak", vec![]).is_none());
+        for bare in [b"user.".as_slice(), b"trusted.", b"lustre.", b"security."] {
+            assert!(XattrEntry::new(bare, vec![]).is_none());
+        }
     }
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"testing"
 
@@ -69,16 +70,25 @@ func dataExtents(t testing.TB, path string) []Extent {
 	}
 
 	for i := range extents {
-		data := make([]byte, extents[i].Length)
-		if _, err := f.ReadAt(data, extents[i].Offset); !assert.NoError(t, err) {
-			t.FailNow()
-		}
-
-		sum := sha256.Sum256(data)
-		extents[i].SHA256 = hex.EncodeToString(sum[:])
+		extents[i].SHA256 = hashRange(t, f, extents[i].Offset, extents[i].Length)
 	}
 
 	return extents
+}
+
+// hashRange streams [off, off+length) of f through SHA-256 using bounded memory.
+func hashRange(t testing.TB, f *os.File, off, length int64) string {
+	t.Helper()
+	h := sha256.New()
+	n, err := io.CopyN(h, io.NewSectionReader(f, off, length), length)
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+	if !assert.Equal(t, length, n) {
+		t.FailNow()
+	}
+
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // DataRanges returns the [start, end) ranges of f that SEEK_DATA and
@@ -150,8 +160,7 @@ func VerifyExtents(t testing.TB, path string, size int64, extents []Extent) {
 
 	for _, e := range extents {
 		gap(pos, e.Offset)
-		sum := sha256.Sum256(readAt(e.Offset, e.Length))
-		if !assert.Equal(t, e.SHA256, hex.EncodeToString(sum[:])) {
+		if !assert.Equal(t, e.SHA256, hashRange(t, f, e.Offset, e.Length)) {
 			t.FailNow()
 		}
 
