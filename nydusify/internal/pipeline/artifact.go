@@ -391,16 +391,19 @@ func readBootstrapBlobMetas(ctx context.Context, cs content.Store, desc ocispec.
 }
 
 func validateArtifactBlobMetas(blobDescs []ocispec.Descriptor, blobMetas []nydus.BlobMetaFile) error {
-	expected := make(map[string]struct{}, len(blobDescs))
+	expected := make(map[string]ocispec.Descriptor, len(blobDescs))
 	for _, desc := range blobDescs {
 		if desc.Digest.Algorithm() != digest.SHA256 {
 			return errors.Errorf("nydus blob layer %s is not a sha256 digest", desc.Digest)
 		}
 		name := desc.Digest.Encoded() + ".blob.meta"
-		if _, ok := expected[name]; ok {
-			return errors.Errorf("duplicate nydus blob layer %s", desc.Digest)
+		if previous, ok := expected[name]; ok {
+			if !compatibleArtifactDescriptors(previous, desc) {
+				return errors.Errorf("conflicting descriptors for nydus blob %s", desc.Digest)
+			}
+			continue
 		}
-		expected[name] = struct{}{}
+		expected[name] = desc
 	}
 
 	seen := make(map[string]struct{}, len(blobMetas))

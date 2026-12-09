@@ -158,6 +158,29 @@ func TestConvertHookFunc(t *testing.T) {
 			},
 		},
 		{
+			name: "reject unchanged zero-layer manifest",
+			descs: func(t *testing.T, cs content.Store) (ocispec.Descriptor, *ocispec.Descriptor) {
+				return mockManifest(t, cs), nil
+			},
+			expect: func(t *testing.T, cs content.Store, orgDesc ocispec.Descriptor, newDesc, desc *ocispec.Descriptor, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "has no layers")
+				assert.Nil(desc)
+			},
+		},
+		{
+			name: "reject rewritten zero-layer manifest",
+			descs: func(t *testing.T, cs content.Store) (ocispec.Descriptor, *ocispec.Descriptor) {
+				manifest := mockManifest(t, cs)
+				return manifest, &manifest
+			},
+			expect: func(t *testing.T, cs content.Store, orgDesc ocispec.Descriptor, newDesc, desc *ocispec.Descriptor, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "has no layers")
+				assert.Nil(desc)
+			},
+		},
+		{
 			name: "reject merge of missing blob",
 			descs: func(t *testing.T, cs content.Store) (ocispec.Descriptor, *ocispec.Descriptor) {
 				manifest := mockManifest(t, cs, ocispec.Descriptor{MediaType: nydus.MediaTypeNydusBlob, Digest: digest.FromString("missing blob")})

@@ -8,7 +8,9 @@ package nydus
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"os"
 	"path/filepath"
@@ -73,20 +75,65 @@ func Merge(ctx context.Context, layers []Layer, dest io.Writer, opt MergeOption)
 		return nil, errors.Wrap(err, "close bootstrap tar writer")
 	}
 
-	blobDigests := make([]digest.Digest, 0, len(layers))
-	for _, layer := range layers {
-		blobDigests = append(blobDigests, layer.Digest)
+	blobDigests, err := erofsDeviceDigests(bootstrapData)
+	if err != nil {
+		return nil, errors.Wrap(err, "read merged bootstrap device table")
 	}
 	return blobDigests, nil
 }
 
+// erofsDeviceDigests reads the sha256 blob digests recorded in the merged
+// bootstrap's EROFS device table, in slot order. An all-empty native stack
+// emits zero extra devices and returns an empty slice.
+func erofsDeviceDigests(bootstrapData []byte) ([]digest.Digest, error) {
+	const (
+		superOffset     = 1024
+		superSize       = 128
+		superMagic      = 0xE0F5E1E2
+		extraDevicesOff = 86
+		devtSlotOff     = 88
+		devSlotSize     = 128
+		devTagLen       = 64
+	)
+	if len(bootstrapData) < superOffset+superSize {
+		return nil, errors.Errorf("bootstrap too short for EROFS superblock (%d bytes)", len(bootstrapData))
+	}
+	sb := bootstrapData[superOffset : superOffset+superSize]
+	if magic := binary.LittleEndian.Uint32(sb); magic != superMagic {
+		return nil, errors.Errorf("invalid EROFS superblock magic %#x", magic)
+	}
+	count := int(binary.LittleEndian.Uint16(sb[extraDevicesOff:]))
+	if count == 0 {
+		return []digest.Digest{}, nil
+	}
+	slotOff := int(binary.LittleEndian.Uint16(sb[devtSlotOff:])) * devSlotSize
+	end := slotOff + count*devSlotSize
+	if slotOff < superOffset+superSize || end > len(bootstrapData) {
+		return nil, errors.Errorf("EROFS device table [%d:%d] out of range (%d bytes)", slotOff, end, len(bootstrapData))
+	}
+	digests := make([]digest.Digest, 0, count)
+	for i := range count {
+		tag := bootstrapData[slotOff+i*devSlotSize : slotOff+i*devSlotSize+devTagLen]
+		hexID := string(bytes.TrimRight(tag, "\x00"))
+		dgst, err := digest.Parse("sha256:" + hexID)
+		if err != nil {
+			return nil, errors.Wrapf(err, "invalid device slot %d tag %q", i, hexID)
+		}
+		digests = append(digests, dgst)
+	}
+	return digests, nil
+}
+
 // MergeBootstrap stages the given nydus full blob layers (in order), runs
 // `nydus merge` over them, and returns the merged bootstrap bytes together
-// with the per-layer `<full_blob_sha256>.blob.meta` artifacts. It is the shared
-// core of Merge and of the store-backed merge pipelines in nydusify.
+// with the deduplicated per-layer `<full_blob_sha256>.blob.meta` artifacts. It
+// is the shared core of Merge and of the store-backed merge pipelines in
+// nydusify.
 //
 // Each layer is staged as a sparse file that materializes only the metadata
 // tail (bootstrap + blob meta + footer); the data region is never read.
+// Repeated layers keep their logical order in `nydus merge` while sharing one
+// staged blob file and one sidecar entry.
 func MergeBootstrap(ctx context.Context, layers []Layer, opt MergeOption) ([]byte, []BlobMetaFile, error) {
 	if len(layers) == 0 {
 		return nil, nil, errors.New("no layers to merge")
@@ -100,10 +147,17 @@ func MergeBootstrap(ctx context.Context, layers []Layer, opt MergeOption) ([]byt
 
 	sourcePaths := make([]string, 0, len(layers))
 	blobMetas := make([]BlobMetaFile, 0, len(layers))
+	stagedPaths := make(map[string]string, len(layers))
+	seenMetas := make(map[string][]byte, len(layers))
 	for _, layer := range layers {
-		blobPath, err := StageNydusMetadata(layer.ReaderAt, layer.ReaderAt.Size(), layer.Digest.Encoded(), mergeDir)
-		if err != nil {
-			return nil, nil, errors.Wrapf(err, "stage blob %s", layer.Digest)
+		digestHex := layer.Digest.Encoded()
+		blobPath, ok := stagedPaths[digestHex]
+		if !ok {
+			blobPath, err = StageNydusMetadata(layer.ReaderAt, layer.ReaderAt.Size(), digestHex, mergeDir)
+			if err != nil {
+				return nil, nil, errors.Wrapf(err, "stage blob %s", layer.Digest)
+			}
+			stagedPaths[digestHex] = blobPath
 		}
 		sourcePaths = append(sourcePaths, blobPath)
 
@@ -113,8 +167,16 @@ func MergeBootstrap(ctx context.Context, layers []Layer, opt MergeOption) ([]byt
 		}
 		// Native layers carry no blob meta and get no sidecar.
 		if meta != nil {
+			name := digestHex + ".blob.meta"
+			if prev, exists := seenMetas[name]; exists {
+				if !bytes.Equal(prev, meta) {
+					return nil, nil, errors.Errorf("conflicting blob meta %q", name)
+				}
+				continue
+			}
+			seenMetas[name] = meta
 			blobMetas = append(blobMetas, BlobMetaFile{
-				Name: layer.Digest.Encoded() + ".blob.meta",
+				Name: name,
 				Data: meta,
 			})
 		}

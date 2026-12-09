@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"maps"
@@ -164,6 +165,106 @@ func TestMerge(t *testing.T) {
 			},
 		},
 		{
+			name: "merge repeated chunked layer A -> whiteout -> A",
+			layers: func(t *testing.T, workDir string) ([]Layer, map[string][]byte) {
+				builder := builderPath(t)
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+
+				buildLayer := func(fileName, content string) (Layer, []byte) {
+					source := t.TempDir()
+					if err := os.WriteFile(filepath.Join(source, fileName), []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					var blob bytes.Buffer
+					if err := BuildBlob(ctx, &blob, source, PackOption{BuilderPath: builder, WorkDir: workDir, Compressor: "zstd"}); err != nil {
+						t.Fatal(err)
+					}
+					raw := blob.Bytes()
+					dgst := digest.FromBytes(raw)
+					footer := raw[len(raw)-NydusBlobFooterSize:]
+					layer := Layer{
+						Digest: dgst,
+						ReaderAt: mockReaderAt{
+							Reader:  bytes.NewReader(raw),
+							dataEnd: int64(binary.LittleEndian.Uint64(footer[bootstrapOffsetField:])),
+						},
+					}
+					var meta []byte
+					if size := binary.LittleEndian.Uint64(footer[blobMetaSizeField:]); size > 0 {
+						offset := binary.LittleEndian.Uint64(footer[blobMetaOffsetField:])
+						meta = raw[offset : offset+size]
+					}
+					return layer, meta
+				}
+
+				layerA, metaA := buildLayer("keep.txt", "restored payload")
+				layerWh, metaWh := buildLayer(".wh.keep.txt", "")
+
+				metas := map[string][]byte{}
+				if len(metaA) > 0 {
+					metas["image/"+layerA.Digest.Encoded()+".blob.meta"] = metaA
+				}
+				if len(metaWh) > 0 {
+					metas["image/"+layerWh.Digest.Encoded()+".blob.meta"] = metaWh
+				}
+				return []Layer{layerA, layerWh, layerA}, metas
+			},
+			expect: func(t *testing.T, workDir string, layers []Layer, metas map[string][]byte) {
+				assert := assert.New(t)
+				builder := builderPath(t)
+				var output bytes.Buffer
+				digests, err := Merge(context.Background(), layers, &output, MergeOption{BuilderPath: builder, WorkDir: workDir, AppendFiles: mockAppendFiles})
+				assert.NoError(err)
+				assert.Equal([]digest.Digest{layers[0].Digest, layers[1].Digest}, digests)
+
+				// mockUntar asserts that no tar entry path appears more than once.
+				files := mockUntar(t, output.Bytes())
+				assert.NotEmpty(files[BootstrapFileNameInLayer])
+				bootstrapPath := filepath.Join(t.TempDir(), "bootstrap")
+				if err := os.WriteFile(bootstrapPath, files[BootstrapFileNameInLayer], 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				out, err := exec.Command(builder, "check", "--bootstrap", bootstrapPath, "--output", "json").CombinedOutput()
+				if !assert.NoError(err, string(out)) {
+					t.FailNow()
+				}
+				var report struct {
+					Blobs []struct {
+						SlotSHA256   string `json:"slot_sha256"`
+						ChunkRefs    uint64 `json:"chunk_refs"`
+						LogicalBytes uint64 `json:"logical_bytes"`
+					} `json:"blobs"`
+				}
+				if !assert.NoError(json.Unmarshal(out, &report)) {
+					t.FailNow()
+				}
+				// The device table must reference layer A only once, with keep.txt restored by the final layer A.
+				slotCount := map[string]int{}
+				var layerAChunks, layerABytes uint64
+				for _, b := range report.Blobs {
+					slotCount[b.SlotSHA256]++
+					if b.SlotSHA256 == layers[0].Digest.Encoded() {
+						layerAChunks = b.ChunkRefs
+						layerABytes = b.LogicalBytes
+					}
+				}
+				assert.Equal(1, slotCount[layers[0].Digest.Encoded()])
+				assert.Equal(uint64(1), layerAChunks)
+				assert.Equal(uint64(len("restored payload")), layerABytes)
+
+				delete(files, BootstrapFileNameInLayer)
+				expected := map[string][]byte{"image/extra": []byte("appended metadata")}
+				maps.Copy(expected, metas)
+				assert.Equal(expected, files)
+
+				entries, err := os.ReadDir(workDir)
+				assert.NoError(err)
+				assert.Empty(entries)
+			},
+		},
+		{
 			name: "merge native layers",
 			layers: func(t *testing.T, workDir string) ([]Layer, map[string][]byte) {
 				return mockLayers(t, workDir, "erofs-lz4")
@@ -191,6 +292,98 @@ func TestMerge(t *testing.T) {
 				entries, err := os.ReadDir(workDir)
 				assert.NoError(err)
 				assert.Empty(entries)
+			},
+		},
+		{
+			name: "merge all-empty and mixed native layers returns exact device table digests",
+			layers: func(t *testing.T, workDir string) ([]Layer, map[string][]byte) {
+				builder := builderPath(t)
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+
+				buildNative := func(populate func(dir string)) Layer {
+					source := t.TempDir()
+					populate(source)
+					var blob bytes.Buffer
+					if err := BuildBlob(ctx, &blob, source, PackOption{BuilderPath: builder, WorkDir: workDir, Compressor: "erofs-lz4"}); err != nil {
+						t.Fatal(err)
+					}
+					raw := blob.Bytes()
+					dgst := digest.FromBytes(raw)
+					footer := raw[len(raw)-NydusBlobFooterSize:]
+					return Layer{
+						Digest: dgst,
+						ReaderAt: mockReaderAt{
+							Reader:  bytes.NewReader(raw),
+							dataEnd: int64(binary.LittleEndian.Uint64(footer[bootstrapOffsetField:])),
+						},
+					}
+				}
+
+				emptyDirLayer := buildNative(func(dir string) {
+					if err := os.Mkdir(filepath.Join(dir, "onlydir"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				})
+				dataLayer := buildNative(func(dir string) {
+					if err := os.WriteFile(filepath.Join(dir, "payload.bin"), bytes.Repeat([]byte("Z"), 8192), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				})
+				return []Layer{emptyDirLayer, dataLayer}, nil
+			},
+			expect: func(t *testing.T, workDir string, layers []Layer, _ map[string][]byte) {
+				assert := assert.New(t)
+				builder := builderPath(t)
+
+				// 1. All-empty native stack: 0 device slots => Merge returns empty slice.
+				var emptyOut bytes.Buffer
+				emptyDigests, err := Merge(context.Background(), []Layer{layers[0], layers[0]}, &emptyOut, MergeOption{BuilderPath: builder, WorkDir: workDir})
+				assert.NoError(err)
+				assert.Empty(emptyDigests)
+
+				emptyFiles := mockUntar(t, emptyOut.Bytes())
+				emptyBoot := filepath.Join(t.TempDir(), "empty.boot")
+				if err := os.WriteFile(emptyBoot, emptyFiles[BootstrapFileNameInLayer], 0o600); err != nil {
+					t.Fatal(err)
+				}
+				out, err := exec.Command(builder, "check", "--bootstrap", emptyBoot, "--output", "json").CombinedOutput()
+				if !assert.NoError(err, string(out)) {
+					t.FailNow()
+				}
+				var emptyReport struct {
+					Blobs []struct {
+						SlotSHA256 string `json:"slot_sha256"`
+					} `json:"blobs"`
+				}
+				assert.NoError(json.Unmarshal(out, &emptyReport))
+				assert.Empty(emptyReport.Blobs)
+
+				// 2. Mixed empty + data + repeated data native stack: only dataLayer in device table.
+				var mixedOut bytes.Buffer
+				mixedDigests, err := Merge(context.Background(), []Layer{layers[0], layers[1], layers[0], layers[1]}, &mixedOut, MergeOption{BuilderPath: builder, WorkDir: workDir})
+				assert.NoError(err)
+				assert.Equal([]digest.Digest{layers[1].Digest}, mixedDigests)
+
+				mixedFiles := mockUntar(t, mixedOut.Bytes())
+				mixedBoot := filepath.Join(t.TempDir(), "mixed.boot")
+				if err := os.WriteFile(mixedBoot, mixedFiles[BootstrapFileNameInLayer], 0o600); err != nil {
+					t.Fatal(err)
+				}
+				out, err = exec.Command(builder, "check", "--bootstrap", mixedBoot, "--output", "json").CombinedOutput()
+				if !assert.NoError(err, string(out)) {
+					t.FailNow()
+				}
+				var mixedReport struct {
+					Blobs []struct {
+						SlotSHA256 string `json:"slot_sha256"`
+					} `json:"blobs"`
+				}
+				assert.NoError(json.Unmarshal(out, &mixedReport))
+				assert.Len(mixedReport.Blobs, 1)
+				if len(mixedReport.Blobs) == 1 {
+					assert.Equal(layers[1].Digest.Encoded(), mixedReport.Blobs[0].SlotSHA256)
+				}
 			},
 		},
 		{
@@ -447,4 +640,49 @@ func TestMergeBootstrap(t *testing.T) {
 			tc.expect(t, dgst, bootstrap, metas, entries, mergeErr)
 		})
 	}
+}
+
+func TestMergeBootstrapDuplicateLayers(t *testing.T) {
+	blobA := mockBlob(0, 4)
+	blobB := mockBlob(0, 4)
+	copy(blobB[32:], "metB")
+	dgstA := digest.FromBytes(blobA)
+	dgstB := digest.FromBytes(blobB)
+
+	t.Run("preserve logical layer order while deduplicating sidecar", func(t *testing.T) {
+		assert := assert.New(t)
+		argsFile := filepath.Join(t.TempDir(), "args.txt")
+		builder := filepath.Join(t.TempDir(), "builder")
+		script := "#!/bin/sh\nset -eu\nshift\nbootstrap=\n: > \"" + argsFile + "\"\nwhile [ $# -gt 0 ]; do\ncase $1 in\n--bootstrap) bootstrap=$2; shift 2;;\n--whiteout-spec|--log-level) shift 2;;\n*) basename \"$1\" >> \"" + argsFile + "\"; shift;;\nesac\ndone\nprintf merged > \"$bootstrap\"\n"
+		if err := os.WriteFile(builder, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		workDir := t.TempDir()
+		bootstrap, metas, err := MergeBootstrap(context.Background(), []Layer{
+			{Digest: dgstA, ReaderAt: bytes.NewReader(blobA)},
+			{Digest: dgstB, ReaderAt: bytes.NewReader(blobB)},
+			{Digest: dgstA, ReaderAt: bytes.NewReader(blobA)},
+		}, MergeOption{BuilderPath: builder, WorkDir: workDir})
+		assert.NoError(err)
+		assert.Equal("merged", string(bootstrap))
+		assert.Equal([]BlobMetaFile{
+			{Name: dgstA.Encoded() + ".blob.meta", Data: []byte("meta")},
+			{Name: dgstB.Encoded() + ".blob.meta", Data: []byte("metB")},
+		}, metas)
+
+		rawArgs, err := os.ReadFile(argsFile)
+		assert.NoError(err)
+		assert.Equal(dgstA.Encoded()+"\n"+dgstB.Encoded()+"\n"+dgstA.Encoded()+"\n", string(rawArgs))
+	})
+
+	t.Run("reject conflicting blob meta for duplicate digest", func(t *testing.T) {
+		assert := assert.New(t)
+		workDir := t.TempDir()
+		_, _, err := MergeBootstrap(context.Background(), []Layer{
+			{Digest: dgstA, ReaderAt: bytes.NewReader(blobA)},
+			{Digest: dgstA, ReaderAt: bytes.NewReader(blobB)},
+		}, MergeOption{BuilderPath: mockBuilder(t, "exit 0\n"), WorkDir: workDir})
+		assert.ErrorContains(err, "conflicting blob meta")
+	})
 }
