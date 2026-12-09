@@ -168,7 +168,11 @@ impl ErofsReader {
         dirent_count: usize,
         index: usize,
     ) -> Option<(u64, &[u8])> {
+        if index >= dirent_count {
+            return None;
+        }
         let block_len = block_data.len();
+        let name_region_start = dirent_count.checked_mul(EROFS_DIRENT_SIZE)?;
         let de_off = index * EROFS_DIRENT_SIZE;
         let de = ErofsDirent::from_bytes(&block_data[de_off..]).ok()?;
         let nameoff = de.nameoff() as usize;
@@ -183,7 +187,11 @@ impl ErofsReader {
             }
             end
         };
-        if nameoff >= block_len || name_end > block_len || name_end < nameoff {
+        if nameoff < name_region_start
+            || nameoff >= block_len
+            || name_end > block_len
+            || name_end < nameoff
+        {
             return None;
         }
         Some((de.nid(), &block_data[nameoff..name_end]))
@@ -202,31 +210,34 @@ impl ErofsReader {
         let first = ErofsDirent::from_bytes(block_data).ok()?;
         let count = (first.nameoff() as usize / EROFS_DIRENT_SIZE)
             .min(block_data.len() / EROFS_DIRENT_SIZE);
+        if count == 0 {
+            return None;
+        }
         Some((block_data, count))
     }
 
     /// Searches `nblocks` directory blocks fetched through `block_at` for `target`.
     ///
-    /// Malformed directory data yields `Ok(None)`; read errors propagate.
+    /// Malformed directory blocks return `Err(InvalidData)` rather than `Ok(None)`
+    /// so callers fail closed instead of caching a negative lookup.
     fn find_dir_entry<'a>(
         nblocks: usize,
         block_at: impl Fn(usize) -> io::Result<&'a [u8]>,
         target: &[u8],
     ) -> io::Result<Option<u64>> {
-        let load_block = |index: usize| -> io::Result<Option<(&'a [u8], usize)>> {
+        let invalid_dir =
+            || io::Error::new(io::ErrorKind::InvalidData, "corrupt EROFS directory block");
+        let load_block = |index: usize| -> io::Result<(&'a [u8], usize)> {
             let data = block_at(index)?;
-            Ok(Self::dir_block(data, data.len(), 0))
+            Self::dir_block(data, data.len(), 0).ok_or_else(invalid_dir)
         };
 
         // Rightmost block whose first entry name is <= target.
         let (mut lo, mut hi) = (0usize, nblocks);
         while hi - lo > 1 {
             let mid = (lo + hi) / 2;
-            let Some((_, first_name)) =
-                load_block(mid)?.and_then(|(bd, count)| Self::dir_block_entry(bd, count, 0))
-            else {
-                return Ok(None);
-            };
+            let (bd, count) = load_block(mid)?;
+            let (_, first_name) = Self::dir_block_entry(bd, count, 0).ok_or_else(invalid_dir)?;
             if first_name <= target {
                 lo = mid;
             } else {
@@ -234,16 +245,12 @@ impl ErofsReader {
             }
         }
 
-        let Some((block_data, count)) = load_block(lo)? else {
-            return Ok(None);
-        };
+        let (block_data, count) = load_block(lo)?;
         let (mut left, mut right) = (0usize, count);
         while left < right {
             let mid = left + (right - left) / 2;
-            let Some((entry_nid, entry_name)) = Self::dir_block_entry(block_data, count, mid)
-            else {
-                return Ok(None);
-            };
+            let (entry_nid, entry_name) =
+                Self::dir_block_entry(block_data, count, mid).ok_or_else(invalid_dir)?;
             match entry_name.cmp(target) {
                 std::cmp::Ordering::Equal => return Ok(Some(entry_nid)),
                 std::cmp::Ordering::Less => left = mid + 1,
@@ -412,7 +419,10 @@ impl ErofsReader {
             let value_end = value_start + e_value_size;
 
             if value_end > xattr_data.len() {
-                break;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("inode {nid} has truncated inline xattr entry"),
+                ));
             }
 
             result.push(XattrEntry {
@@ -597,9 +607,42 @@ mod tests {
             });
             if data.is_empty() {
                 result.unwrap();
+                assert_eq!(reader.lookup_dir_entry(0, &inode, b"a").unwrap(), None);
             } else {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert_eq!(
+                    reader.lookup_dir_entry(0, &inode, b"a").unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
             }
         }
+    }
+
+    #[test]
+    fn read_xattrs_rejects_truncated_inline_entry() {
+        let block_size = EROFS_BLOCK_SIZE as usize;
+        let mut image = vec![0u8; 2 * block_size];
+        let superblock = ErofsSuperblock::new(0, 0, 0, 1, 0, 2, 1, 0, 0, &[0u8; 16]).unwrap();
+        let offset = EROFS_SUPER_OFFSET as usize;
+        image[offset..offset + superblock.as_bytes().len()].copy_from_slice(superblock.as_bytes());
+
+        // Compact inode at meta block 1 with i_xattr_icount = 2 (12 + 4 = 16 bytes
+        // ibody): 12-byte ibody header + 4-byte entry header claiming 10-byte value.
+        let mut inode_bytes =
+            ErofsInodeCompact::new(EROFS_INODE_FLAT_PLAIN, 0o100644, 1, 0, 0, 1, 0, 0, 0);
+        inode_bytes.i_xattr_icount = 2u16.to_le_bytes();
+        image[block_size..block_size + inode_bytes.as_bytes().len()]
+            .copy_from_slice(inode_bytes.as_bytes());
+        let entry_off = block_size + inode_bytes.as_bytes().len() + EROFS_XATTR_IBODY_HEADER_SIZE;
+        image[entry_off] = 1; // e_name_len
+        image[entry_off + 1] = 1; // EROFS_XATTR_INDEX_USER
+        image[entry_off + 2..entry_off + 4].copy_from_slice(&10u16.to_le_bytes());
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&image).unwrap();
+        let reader = ErofsReader::open_metadata_only(file.path()).unwrap();
+        let inode = reader.inode(0).unwrap();
+        let err = reader.read_xattrs(0, &inode).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

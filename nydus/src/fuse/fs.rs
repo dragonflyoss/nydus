@@ -43,6 +43,7 @@ pub struct ErofsFs {
     no_opendir: AtomicBool,
     no_xattr: bool,
     inode_generation: Generation,
+    total_blocks: u64,
 }
 
 impl ErofsFs {
@@ -50,6 +51,13 @@ impl ErofsFs {
         let sb = reader.superblock();
         let root_nid = sb.root_nid();
         let inode_generation = Generation(u64::from(derive_inode_generation(&sb.uuid)));
+        let total_blocks = sb.blocks().saturating_add(
+            reader
+                .blob_infos()?
+                .iter()
+                .map(|info| info.blocks)
+                .sum::<u64>(),
+        );
         let root = reader.inode(root_nid)?;
         let no_xattr = reader
             .read_xattrs(root_nid, &root)?
@@ -63,6 +71,7 @@ impl ErofsFs {
             no_opendir: AtomicBool::new(false),
             no_xattr,
             inode_generation,
+            total_blocks,
         })
     }
 
@@ -91,16 +100,24 @@ impl ErofsFs {
     }
 
     fn ino_to_nid(&self, ino: u64) -> u64 {
+        let root_nid = self.reader.superblock().root_nid();
         if ino == FUSE_ROOT_ID {
-            self.reader.superblock().root_nid()
+            root_nid
+        } else if ino == u64::MAX && root_nid != 0 {
+            0
         } else {
-            ino - FUSE_ROOT_ID
+            ino.saturating_sub(FUSE_ROOT_ID)
         }
     }
 
     fn nid_to_ino(&self, nid: u64) -> u64 {
-        if nid == self.reader.superblock().root_nid() {
+        let root_nid = self.reader.superblock().root_nid();
+        if nid == root_nid {
             FUSE_ROOT_ID
+        } else if nid == 0 {
+            // Avoid colliding nid == 0 with FUSE_ROOT_ID (1) when root_nid != 0
+            // while keeping nid + 1 unchanged for hot-upgrade compatibility.
+            u64::MAX
         } else {
             // A nid no inode can have, from a damaged dirent, must not wrap.
             nid.saturating_add(FUSE_ROOT_ID)
@@ -294,7 +311,7 @@ fn erofs_ft_to_kind(ft: u8) -> FileType {
 }
 
 fn should_hide_xattr(ino: u64, entry: &XattrEntry) -> bool {
-    (ino == FUSE_ROOT_ID && entry.is_nydus()) || entry.is_nydus_dir_implicit()
+    (ino == FUSE_ROOT_ID && entry.is_nydus()) || entry.is_nydus_merge_internal()
 }
 
 /// Derives a deterministic 32-bit FUSE inode generation from the EROFS
@@ -332,6 +349,9 @@ impl Filesystem for ErofsFs {
         // Let the kernel resolve the file handle of an inode it evicted, by
         // looking up "." on it.
         let _ = config.add_capabilities(InitFlags::FUSE_EXPORT_SUPPORT);
+        // Allow idmapped mounts (mount_setattr MOUNT_ATTR_IDMAP) on this
+        // read-only DefaultPermissions + allow_other filesystem.
+        let _ = config.add_capabilities(InitFlags::FUSE_ALLOW_IDMAP);
         // Let the kernel enforce POSIX ACL xattrs served by getxattr when
         // xattrs are enabled.
         if !self.no_xattr {
@@ -643,7 +663,7 @@ impl Filesystem for ErofsFs {
         let sb = self.reader.superblock();
         let block_size = 1u64 << sb.blkszbits;
         reply.statfs(
-            sb.blocks(),
+            self.total_blocks,
             0,
             0,
             sb.inos(),
@@ -722,7 +742,15 @@ impl Filesystem for ErofsFs {
     fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
         let mut m = FsOpMetric::new(&self.metrics.fs, metrics::FsOp::Listxattr);
         if self.no_xattr {
-            reply.error(Errno::ENOSYS);
+            // Return an empty xattr list rather than ENOSYS/EOPNOTSUPP so
+            // tools (`tar --xattrs`, `rsync -X`, `getfattr`) and OverlayFS
+            // lower-only paths match kernel EROFS semantics, while `getxattr`
+            // keeps the zero-round-trip ENOSYS fast path on hot paths.
+            if size == 0 {
+                reply.size(0);
+            } else {
+                reply.data(&[]);
+            }
             return;
         }
         let nid = self.ino_to_nid(ino.0);
@@ -743,7 +771,7 @@ impl Filesystem for ErofsFs {
             }
         };
 
-        // Build null-separated list of xattr names
+        // Build null-separated list of xattr names.
         let mut names_buf: Vec<u8> = Vec::new();
         for entry in &xattrs {
             if should_hide_xattr(ino.0, entry) {
@@ -837,6 +865,25 @@ mod tests {
         let marker = XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"1");
         assert!(should_hide_xattr(FUSE_ROOT_ID, &marker));
         assert!(!should_hide_xattr(FUSE_ROOT_ID + 1, &marker));
+
+        // Verify `total_blocks` includes extra device slot blocks.
+        let slot = nydus_format::erofs::ErofsDeviceSlot::with_blob_id(123, &[0x55; 32]).unwrap();
+        let bytes = BootstrapBuilder::new(&mut inodes)
+            .device_slots(&[slot])
+            .build()
+            .unwrap();
+        fs::write(&bootstrap, bytes).unwrap();
+        let reader = Arc::new(ErofsReader::open_metadata_only(&bootstrap).unwrap());
+        let expected_blocks = reader.superblock().blocks() + 123;
+        let filesystem = ErofsFs::new(reader).unwrap();
+        assert_eq!(filesystem.total_blocks, expected_blocks);
+        // `nid == 0` must not collide with FUSE_ROOT_ID (1) when root_nid != 0.
+        if filesystem.reader.superblock().root_nid() != 0 {
+            let zero_ino = filesystem.nid_to_ino(0);
+            assert_ne!(zero_ino, FUSE_ROOT_ID);
+            assert_eq!(filesystem.ino_to_nid(zero_ino), 0);
+            assert_eq!(filesystem.ino_to_nid(0), 0);
+        }
     }
 
     #[test]

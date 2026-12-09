@@ -673,6 +673,11 @@ impl ErofsReader {
                 self.read_flat_data_vec(nid, inode, offset, actual_size)
             }
             EROFS_INODE_CHUNK_BASED => self.read_chunk_data(nid, inode, offset, actual_size),
+            EROFS_INODE_COMPRESSED_FULL => {
+                let mut out = Vec::with_capacity(actual_size);
+                self.write_z_data_to(nid, inode, offset, actual_size, &mut out, 0)?;
+                Ok(out)
+            }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unsupported data layout: {layout}"),

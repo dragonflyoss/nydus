@@ -3504,6 +3504,49 @@ mod tests {
     }
 
     #[test]
+    fn z_erofs_never_emits_tail_pcluster_fragments() {
+        use nydus_format::erofs::Z_EROFS_ADVISE_FRAGMENT_PCLUSTER;
+
+        // Backported 5.15 EROFS kernels support whole-file fragments
+        // (Z_EROFS_FRAGMENT_INODE_FLAG) but reject tail-pcluster fragments
+        // (Z_EROFS_ADVISE_FRAGMENT_PCLUSTER) with -EOPNOTSUPP. Guard against
+        // emitting the tail-fragment advise flag on any multi-block file.
+        for algorithm in [ZErofsCompressor::Lz4, ZErofsCompressor::Zstd] {
+            let mut writer = z_writer_configured(algorithm, BLOCK as u64, 0, 0);
+            let sizes = [BLOCK + 1, BLOCK * 2 + 17, 64 * 1024 + 7, 128 * 1024 + 333];
+            let mut refs = Vec::new();
+            for (i, &size) in sizes.iter().enumerate() {
+                let payload = if i % 2 == 0 {
+                    vec![b'x'; size]
+                } else {
+                    pseudo_random_bytes(size)
+                };
+                refs.push((
+                    size,
+                    writer
+                        .write_reader_z(&mut payload.as_slice(), size as u64)
+                        .unwrap(),
+                ));
+            }
+            let _ = writer.finish_z_packed().unwrap();
+            writer.finish().unwrap();
+            for (size, file_ref) in refs {
+                let meta = file_ref.into_meta().unwrap();
+                assert!(
+                    meta.tail.len() > Z_EROFS_MAP_HEADER_SIZE,
+                    "file of {size} bytes must use regular lcluster indexes, not a whole-file fragment"
+                );
+                let advise = u16::from_le_bytes([meta.tail[4], meta.tail[5]]);
+                assert_eq!(
+                    advise & Z_EROFS_ADVISE_FRAGMENT_PCLUSTER,
+                    0,
+                    "file of {size} bytes ({algorithm:?}) must not set Z_EROFS_ADVISE_FRAGMENT_PCLUSTER"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn z_erofs_fragments_recover_from_a_short_read_and_keep_content_in_order() {
         for algorithm in [ZErofsCompressor::Lz4, ZErofsCompressor::Zstd] {
             let mut writer = z_writer_configured(algorithm, 64 << 10, 0, 0);
