@@ -174,32 +174,56 @@ func testDirents(t *testing.T, m *mounted) {
 	t.Run("InvalidSeekCookies", func(t *testing.T) {
 		t.Parallel()
 		dirFD := openDir(t, m.Path("wide/short"))
+		want := fstest.DrainDirents(t, dirFD, 4096)
 		buf := make([]byte, 4096)
 
 		for _, cookie := range []int64{0, 1, 7, 4095, 4096, 1 << 20, 1<<62 - 1} {
-			_, _ = unix.Seek(dirFD, cookie, unix.SEEK_SET)
-			_, _ = unix.Getdents(dirFD, buf)
+			if _, err := unix.Seek(dirFD, cookie, unix.SEEK_SET); err != nil {
+				assert.ErrorIs(t, err, unix.EINVAL, "unexpected seek error for cookie %d", cookie)
+			}
+			if _, err := unix.Getdents(dirFD, buf); err != nil {
+				assert.ErrorIs(t, err, unix.EINVAL, "unexpected getdents error for cookie %d", cookie)
+			}
 		}
+
+		_, err := unix.Seek(dirFD, 0, unix.SEEK_SET)
+		if !assert.NoError(t, err) {
+			t.FailNow()
+		}
+
+		assert.Equal(t, want, fstest.DrainDirents(t, dirFD, 4096))
 	})
 
 	t.Run("ConcurrentSeekAndGetdents", func(t *testing.T) {
 		t.Parallel()
 		dirFD := openDir(t, m.Path("wide/short"))
+		want := fstest.DrainDirents(t, dirFD, 4096)
 
 		var wg sync.WaitGroup
 		wg.Go(func() {
 			for i := range 200 {
-				_, _ = unix.Seek(dirFD, int64(i*17), unix.SEEK_SET)
+				if _, err := unix.Seek(dirFD, int64(i*17), unix.SEEK_SET); err != nil {
+					assert.ErrorIs(t, err, unix.EINVAL, "unexpected concurrent seek error")
+				}
 			}
 		})
 		wg.Go(func() {
 			buf := make([]byte, 4096)
 			for range 200 {
-				_, _ = unix.Getdents(dirFD, buf)
+				if _, err := unix.Getdents(dirFD, buf); err != nil {
+					assert.ErrorIs(t, err, unix.EINVAL, "unexpected concurrent getdents error")
+				}
 			}
 		})
 
 		wg.Wait()
+
+		_, err := unix.Seek(dirFD, 0, unix.SEEK_SET)
+		if !assert.NoError(t, err) {
+			t.FailNow()
+		}
+
+		assert.Equal(t, want, fstest.DrainDirents(t, dirFD, 4096))
 	})
 }
 
