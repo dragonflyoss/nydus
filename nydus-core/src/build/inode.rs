@@ -545,7 +545,7 @@ fn flatten_tree_node<C, N: TreeNode<C>>(
             attrs
                 .xattrs
                 .iter()
-                .any(|entry| !entry.is_nydus_dir_implicit())
+                .any(|entry| !entry.is_nydus_merge_internal())
         };
     }
 

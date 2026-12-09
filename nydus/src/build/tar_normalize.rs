@@ -16,9 +16,14 @@
 //! plain files for `merge` to interpret.
 
 use nydus_error::{Context, Error, Result};
+use nydus_format::erofs::{
+    XattrEntry, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT,
+    NYDUS_ACL_CLEAR_ACCESS, NYDUS_ACL_CLEAR_DEFAULT, NYDUS_ACL_INHERITED_ACCESS,
+    NYDUS_ACL_INHERITED_DEFAULT,
+};
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read};
 use std::rc::Rc;
 
@@ -75,6 +80,15 @@ pub(super) struct Member {
     pub mode: u16,
     pub uid: u32,
     pub gid: u32,
+    /// True when a directory created earlier by `mkparent` receives a late
+    /// explicit directory header with tar UID `-1` (`u32::MAX`, `lchown` keeps
+    /// the owner copied up from a lower layer) and no earlier explicit header
+    /// in this layer has already set a concrete UID.
+    pub inherit_uid: bool,
+    /// True when the member's tar GID was `-1` (`u32::MAX`, `lchown` keeps the
+    /// creation or copied-up group), so `nydus merge` can preserve a copied-up
+    /// directory group or inherit from a cross-layer `setgid` parent directory.
+    pub inherit_gid: bool,
     pub mtime: u64,
     pub mtime_nsec: u32,
     pub xattrs: Xattrs,
@@ -97,6 +111,14 @@ pub(super) enum Kind {
     /// resolving its name through the finished tree: only the member's
     /// mtime applies, to whatever inode is at its path.
     Restamp,
+    /// Delete an earlier physical entry, not an entry in a lower snapshot.
+    Remove,
+}
+
+struct DirRestamp {
+    name: Vec<u8>,
+    resolved: Vec<Vec<u8>>,
+    mtime: (u64, u32),
 }
 
 /// Normalizes the layer tar read from `r`, calling `apply` for each member
@@ -108,15 +130,21 @@ pub(super) fn normalize<R: Read>(
     let mut tr = TarReader::new(r);
     let mut tree = Tree::new();
     let mut dirs = Vec::new();
+    let mut removed = HashSet::new();
     while let Some(hdr) = tr.next().context("failed to read layer tar")? {
         let members = tree
             .apply(&hdr)
             .with_context(|| format!("layer tar member {}", show(&hdr.name)))?;
-        // Of a global header, only the directories it implied are emitted.
-        let own = (hdr.typeflag != XGLOBAL).then(|| members.len().wrapping_sub(1));
-        for (i, member) in members.into_iter().enumerate() {
-            if Some(i) == own && matches!(member.kind, Kind::Dir) {
-                dirs.push((clean(&hdr.name), (member.mtime, member.mtime_nsec)));
+        if let Some(member) = explicit_dir_member(&hdr, &members) {
+            dirs.push(DirRestamp {
+                name: clean(&hdr.name),
+                resolved: member.path.clone(),
+                mtime: (member.mtime, member.mtime_nsec),
+            });
+        }
+        for member in members {
+            if matches!(member.kind, Kind::Remove) {
+                removed.insert(member.path.clone());
             }
             if let Kind::Reg(_) = member.kind {
                 apply(member, &mut tr)?;
@@ -129,19 +157,19 @@ pub(super) fn normalize<R: Read>(
             }
         }
     }
-    if let Some(p) = tree.removed.keys().next() {
-        return Err(invalid(format!(
-            "global header removes {}, which no later member replaces",
-            show(p)
-        )));
-    }
-    for member in tree.restamp_dirs(dirs)? {
+    for member in tree.restamp_dirs(dirs, &removed)? {
         apply(member, &mut io::empty())?;
     }
     // Whatever follows the end-of-archive marker is ignored, but draining a
     // gzip stream to its end verifies its checksum, as containerd does.
     io::copy(&mut tr.r, &mut io::sink()).context("failed to drain layer tar")?;
     Ok(())
+}
+
+fn explicit_dir_member<'a>(hdr: &Header, members: &'a [Member]) -> Option<&'a Member> {
+    members
+        .last()
+        .filter(|member| hdr.typeflag != XGLOBAL && matches!(member.kind, Kind::Dir))
 }
 
 fn invalid(msg: impl Into<String>) -> Error {
@@ -320,7 +348,7 @@ impl<R: Read> TarReader<R> {
                 None => return Ok(()),
             }
         };
-        if hdr.size < 0 {
+        if hdr.size < 0 || matches!(hdr.typeflag, LINK | SYMLINK | CHAR | BLOCK_DEV | DIR | FIFO) {
             return Err(bad_header());
         }
         let mut end = 0;
@@ -563,6 +591,11 @@ fn cut_nul(b: &[u8]) -> &[u8] {
     b.split(|&c| c == 0).next().unwrap_or_default()
 }
 
+/// Reports whether a 512-byte block has a valid tar header checksum.
+pub(super) fn is_valid_tar_header_block(blk: &[u8; BLOCK]) -> bool {
+    format(blk).is_some()
+}
+
 /// Identifies the header format by its magic, if its checksum is valid,
 /// computed with bytes taken as either unsigned or signed.
 fn format(blk: &[u8; BLOCK]) -> Option<Format> {
@@ -782,7 +815,7 @@ fn merge_pax(hdr: &mut Header, records: BTreeMap<Vec<u8>, Vec<u8>>) -> Result<()
 }
 
 /// Go's `path.Clean` over bytes.
-fn clean(p: &[u8]) -> Vec<u8> {
+pub(super) fn clean(p: &[u8]) -> Vec<u8> {
     if p.is_empty() {
         return b".".to_vec();
     }
@@ -829,7 +862,7 @@ fn clean(p: &[u8]) -> Vec<u8> {
 }
 
 /// Go's `path.Join` over bytes.
-fn join(parts: &[&[u8]]) -> Vec<u8> {
+pub(super) fn join(parts: &[&[u8]]) -> Vec<u8> {
     let parts: Vec<&[u8]> = parts.iter().copied().filter(|p| !p.is_empty()).collect();
     if parts.is_empty() {
         return Vec::new();
@@ -838,7 +871,7 @@ fn join(parts: &[&[u8]]) -> Vec<u8> {
 }
 
 /// Go's `path.Split`: everything up to the last slash, and the rest.
-fn split(p: &[u8]) -> (&[u8], &[u8]) {
+pub(super) fn split(p: &[u8]) -> (&[u8], &[u8]) {
     match p.iter().rposition(|&c| c == b'/') {
         Some(i) => p.split_at(i + 1),
         None => (&[], p),
@@ -852,13 +885,15 @@ fn components(p: &[u8]) -> Vec<Vec<u8>> {
 type NodeRef = Rc<RefCell<Node>>;
 
 /// What later members observe of an applied inode. Hard links share one.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Node {
     typeflag: u8,
     linkname: Vec<u8>,
     mode: u32,
     uid: u32,
     gid: u32,
+    inherit_uid: bool,
+    inherit_gid: bool,
     mtime: (u64, u32),
     xattrs: Xattrs,
     children: HashMap<Vec<u8>, NodeRef>,
@@ -881,17 +916,11 @@ fn new_node(typeflag: u8, mode: u32) -> NodeRef {
 
 struct Tree {
     root: NodeRef,
-    /// The paths global headers removed that no later member has replaced
-    /// yet, and whether each held a directory.
-    removed: BTreeMap<Vec<u8>, bool>,
 }
 
 impl Tree {
     fn new() -> Self {
-        Tree {
-            root: new_dir(),
-            removed: BTreeMap::new(),
-        }
+        Tree { root: new_dir() }
     }
 
     /// Records `hdr` the way Apply lands it and returns the members to
@@ -929,19 +958,51 @@ impl Tree {
 
         let name = split(&target).1.to_vec();
         let existing = parent.borrow().children.get(&name).cloned();
-        if global {
-            // Apply removes whatever the name held before ignoring the
-            // header. Members cannot express that, so a later one must
-            // replace it.
-            if let Some(existing) = existing {
+        if global && !name.starts_with(b".wh.") {
+            // Apply removes an existing physical entry before ignoring the
+            // global header. Do not turn this into a whiteout of older layers.
+            if existing.is_some() {
                 parent.borrow_mut().children.remove(&name);
-                self.forget_removed_under(rel);
-                self.removed
-                    .insert(rel.to_vec(), existing.borrow().typeflag == DIR);
+                out.push(Member {
+                    path: components(rel),
+                    kind: Kind::Remove,
+                    mode: 0,
+                    uid: 0,
+                    gid: 0,
+                    inherit_uid: false,
+                    inherit_gid: false,
+                    mtime: 0,
+                    mtime_nsec: 0,
+                    xattrs: Xattrs::new(),
+                });
             }
             return Ok(out);
         }
-        self.replace_removed(rel, typeflag == DIR)?;
+        // A direct `.wh.<victim>` whiteout arriving after an earlier same-layer
+        // `<victim>` removes `<victim>` from this layer's tree in memory while
+        // still retaining the whiteout marker for lower layers.
+        if let Some(victim_name) = name
+            .strip_prefix(b".wh.")
+            .filter(|&v| name.as_slice() != b".wh..wh..opq" && !v.starts_with(b".wh."))
+        {
+            if parent.borrow_mut().children.remove(victim_name).is_some() {
+                let victim_path = join(&[&parent_path, victim_name]);
+                out.push(Member {
+                    path: components(&victim_path[1..]),
+                    kind: Kind::Remove,
+                    mode: 0,
+                    uid: 0,
+                    gid: 0,
+                    inherit_uid: false,
+                    inherit_gid: false,
+                    mtime: 0,
+                    mtime_nsec: 0,
+                    xattrs: Xattrs::new(),
+                });
+            }
+        }
+        // Preserve a global header named like a whiteout as a marker.
+        let typeflag = if global { REG } else { typeflag };
         let existing = match existing {
             Some(e) if typeflag == DIR && e.borrow().typeflag == DIR => Some(e),
             Some(_) => {
@@ -954,7 +1015,10 @@ impl Tree {
         let mut mode = (hdr.mode & 0o7777) as u32;
         let (node, kind) = match typeflag {
             DIR => (existing.clone().unwrap_or_else(new_dir), Kind::Dir),
-            REG => (new_node(REG, 0), Kind::Reg(hdr.size as u64)),
+            REG => (
+                new_node(REG, 0),
+                Kind::Reg(if global { 0 } else { hdr.size as u64 }),
+            ),
             CHAR | BLOCK_DEV => {
                 // mknod(2) keeps 12 bits of major and 20 of minor.
                 let rdev = libc::makedev(hdr.devmajor as u32 & 0xfff, hdr.devminor as u32 & 0xfffff)
@@ -996,17 +1060,34 @@ impl Tree {
             }
         };
         let is_new = !existing.is_some_and(|e| Rc::ptr_eq(&e, &node));
-        let (parent_mode, parent_gid) = {
+        let (parent_mode, parent_gid, parent_inherit_gid) = {
             let parent = parent.borrow();
-            (parent.mode, parent.gid)
+            (parent.mode, parent.gid, parent.inherit_gid)
         };
         let mut n = node.borrow_mut();
-        if is_new && typeflag != LINK && parent_mode & 0o2000 != 0 {
-            // A new inode in a setgid directory takes the directory's group.
-            n.gid = parent_gid;
+        if is_new && typeflag != LINK {
+            if parent_mode & 0o2000 != 0 {
+                // A new inode in a setgid directory takes the directory's group.
+                n.gid = parent_gid;
+                n.inherit_gid = parent_inherit_gid;
+            } else {
+                // Parent has no setgid in this layer, but may inherit one from
+                // a lower layer during merge.
+                n.inherit_gid = true;
+            }
         }
         let uid = apply_id(hdr.uid, n.uid);
         let gid = apply_id(hdr.gid, n.gid);
+        let inherit_uid = if hdr.uid as u32 == u32::MAX {
+            n.inherit_uid
+        } else {
+            false
+        };
+        let inherit_gid = if hdr.gid as u32 == u32::MAX {
+            n.inherit_gid
+        } else {
+            false
+        };
         let mut xattrs = apply_xattrs(n.typeflag, &hdr.pax)?;
         if typeflag == DIR {
             // Apply sets xattrs on the directory it merges into.
@@ -1019,7 +1100,8 @@ impl Tree {
             n.mode = mode;
         }
         let mtime = bound_time(hdr.mtime);
-        (n.uid, n.gid, n.mtime) = (uid, gid, mtime);
+        (n.uid, n.gid, n.inherit_uid, n.inherit_gid, n.mtime) =
+            (uid, gid, inherit_uid, inherit_gid, mtime);
         drop(n);
         parent.borrow_mut().children.insert(name, node);
         out.push(Member {
@@ -1028,6 +1110,8 @@ impl Tree {
             mode: mode as u16,
             uid,
             gid,
+            inherit_uid,
+            inherit_gid,
             mtime: mtime.0,
             mtime_nsec: mtime.1,
             xattrs,
@@ -1053,22 +1137,34 @@ impl Tree {
                 Some(node) if node.borrow().typeflag == DIR => node,
                 Some(_) => return Err(invalid(format!("parent {} is not a directory", show(p)))),
                 None => {
-                    self.replace_removed(&dir, true)?;
                     let node = new_dir();
                     let (setgid, gid) = {
                         let cur = cur.borrow();
                         (cur.mode & 0o2000 != 0, cur.gid)
                     };
-                    if setgid {
-                        node.borrow_mut().gid = gid;
+                    {
+                        let mut nb = node.borrow_mut();
+                        if setgid {
+                            nb.gid = gid;
+                        }
+                        // An implicit directory created by `mkparent` copies
+                        // up the lower directory's UID/GID when one exists
+                        // (even under a same-layer `setgid` parent), so a late
+                        // explicit header with UID/GID -1 keeps the copied-up
+                        // owner/group during merge.
+                        nb.inherit_uid = true;
+                        nb.inherit_gid = true;
                     }
                     if emit_all || setgid {
+                        let nb = node.borrow();
                         out.push(Member {
                             path: components(&dir),
                             kind: Kind::ImplicitDir,
                             mode: 0o755,
                             uid: 0,
-                            gid: node.borrow().gid,
+                            gid: nb.gid,
+                            inherit_uid: nb.inherit_uid,
+                            inherit_gid: nb.inherit_gid,
                             mtime: 0,
                             mtime_nsec: 0,
                             xattrs: Xattrs::new(),
@@ -1083,36 +1179,6 @@ impl Tree {
             cur = node;
         }
         Ok((cur, out))
-    }
-
-    /// Records that a member, or an implicit directory when `dir` is set,
-    /// lands on `p`. If a global header removed `p`, `nydus build` replaces
-    /// what `p` held as Apply does, unless both are directories: it would
-    /// merge them, keeping the entries Apply removed.
-    fn replace_removed(&mut self, p: &[u8], dir: bool) -> Result<()> {
-        if !dir {
-            // A non-directory replaces p's subtree, with whatever was
-            // removed in it.
-            self.forget_removed_under(p);
-        }
-        match self.removed.get(p) {
-            None => Ok(()),
-            Some(true) if dir => Err(invalid(format!(
-                "directory {} removed by a global header is created again",
-                show(p)
-            ))),
-            Some(_) => {
-                self.removed.remove(p);
-                Ok(())
-            }
-        }
-    }
-
-    /// Drops the pending removals below `p`.
-    fn forget_removed_under(&mut self, p: &[u8]) {
-        let prefix = [p, b"/"].concat();
-        self.removed
-            .retain(|removed, _| !removed.starts_with(&prefix));
     }
 
     /// Finds `p` like lstat(2): symlinks in leading components are followed
@@ -1169,62 +1235,13 @@ impl Tree {
     /// Resolves `p` within the root through the symlinks recorded so far,
     /// following continuity's `fs.RootPath` step for step.
     fn root_path(&self, p: &[u8]) -> Result<Vec<u8>> {
-        if p.is_empty() {
-            return Ok(b"/".to_vec());
-        }
-        let mut p = p.to_vec();
-        let mut walked = 0;
-        loop {
-            let before = walked;
-            p = self.walk_links(&p, &mut walked)?;
-            if before == walked {
-                let next = join(&[b"/", &p]);
-                if p == next {
-                    return Ok(p);
-                }
-                p = next;
-            }
-        }
-    }
-
-    fn walk_link(&self, p: &[u8], walked: &mut usize) -> Result<(Vec<u8>, bool)> {
-        if *walked > MAX_LINKS_WALKED {
-            return Err(invalid("too many symlinks"));
-        }
-        let p = join(&[b"/", p]);
-        if p == b"/" {
-            return Ok((p, false));
-        }
-        match self.lookup(&p)? {
+        resolve_root_path(p, |cleaned| match self.lookup(cleaned)? {
             Some(node) if node.borrow().typeflag == SYMLINK => {
-                *walked += 1;
-                let link = node.borrow().linkname.clone();
-                Ok((link, true))
+                Ok(RootPathLstat::Symlink(node.borrow().linkname.clone()))
             }
-            _ => Ok((p, false)),
-        }
-    }
-
-    /// continuity's `walkLinks`, which recurses on the parent, as a loop
-    /// over the components from the left making the same `walkLink` calls:
-    /// a member name may hold a megabyte of components.
-    fn walk_links(&self, p: &[u8], walked: &mut usize) -> Result<Vec<u8>> {
-        let mut comps = p.split(|&c| c == b'/').filter(|c| !c.is_empty());
-        let mut dir = if p.starts_with(b"/") {
-            b"/".to_vec()
-        } else {
-            // A relative first component resolves to its link target as is.
-            self.walk_link(comps.next().unwrap_or_default(), walked)?.0
-        };
-        for file in comps {
-            let (next, is_link) = self.walk_link(&join(&[&dir, file]), walked)?;
-            dir = if !is_link || next.starts_with(b"/") {
-                next
-            } else {
-                join(&[&dir, &next])
-            };
-        }
-        Ok(dir)
+            _ => Ok(RootPathLstat::Pass),
+        })?
+        .ok_or_else(|| invalid("too many symlinks"))
     }
 
     /// Mirrors the last pass of Apply, which sets each directory member's
@@ -1232,19 +1249,33 @@ impl Tree {
     /// of the finished tree: a name that no longer resolves fails the
     /// layer, and one that now resolves elsewhere restamps whatever is
     /// there. Returns a member for each inode whose mtime changes.
-    fn restamp_dirs(&self, dirs: Vec<(Vec<u8>, (u64, u32))>) -> Result<Vec<Member>> {
+    fn restamp_dirs(
+        &self,
+        dirs: Vec<DirRestamp>,
+        removed: &HashSet<Vec<Vec<u8>>>,
+    ) -> Result<Vec<Member>> {
         let mut stamps: Vec<(NodeRef, Vec<u8>, (u64, u32))> = Vec::new();
         let mut index = HashMap::new();
-        for (name, mtime) in dirs {
+        for DirRestamp {
+            name,
+            resolved,
+            mtime,
+        } in dirs
+        {
             let what = || format!("layer tar directory {}", show(&name));
             let p = self.root_path(&name).with_context(what)?;
             if p == b"/" {
                 continue;
             }
-            let node = self
-                .lookup(&p)
-                .with_context(what)?
-                .ok_or_else(|| invalid(format!("{} no longer resolves", what())))?;
+            let Some(node) = self.lookup(&p).with_context(what)? else {
+                let cur = components(&p[1..]);
+                if (1..=resolved.len()).any(|len| removed.contains(&resolved[..len]))
+                    || (1..=cur.len()).any(|len| removed.contains(&cur[..len]))
+                {
+                    continue;
+                }
+                return Err(invalid(format!("{} no longer resolves", what())));
+            };
             let stamp = (node.clone(), p[1..].to_vec(), mtime);
             match index.entry(Rc::as_ptr(&node)) {
                 Entry::Occupied(i) => stamps[*i.get()] = stamp,
@@ -1267,6 +1298,8 @@ impl Tree {
                 mode: node.mode as u16,
                 uid: node.uid,
                 gid: node.gid,
+                inherit_uid: false,
+                inherit_gid: false,
                 mtime: mtime.0,
                 mtime_nsec: mtime.1,
                 xattrs: Xattrs::new(),
@@ -1274,6 +1307,146 @@ impl Tree {
         }
         Ok(out)
     }
+}
+
+/// Outcome of one `lstat` step during [`resolve_root_path`].
+pub(super) enum RootPathLstat {
+    Symlink(Vec<u8>),
+    Pass,
+    Stop,
+}
+
+/// Resolves `p` within a root through symlinks returned by `lstat`, following
+/// continuity's `fs.RootPath` (iterative `walkLinks`, 255-link budget).
+/// Returns `Ok(None)` if `lstat` returns [`RootPathLstat::Stop`] or more than
+/// 255 symlinks are traversed.
+pub(super) fn resolve_root_path(
+    p: &[u8],
+    mut lstat: impl FnMut(&[u8]) -> Result<RootPathLstat>,
+) -> Result<Option<Vec<u8>>> {
+    if p.is_empty() {
+        return Ok(Some(b"/".to_vec()));
+    }
+    let mut walk_link = |path: &[u8], walked: &mut usize| -> Result<Option<(Vec<u8>, bool)>> {
+        if *walked > MAX_LINKS_WALKED {
+            return Ok(None);
+        }
+        let cleaned = join(&[b"/", path]);
+        if cleaned == b"/" {
+            return Ok(Some((cleaned, false)));
+        }
+        match lstat(&cleaned)? {
+            RootPathLstat::Symlink(target) => {
+                *walked += 1;
+                Ok(Some((target, true)))
+            }
+            RootPathLstat::Pass => Ok(Some((cleaned, false))),
+            RootPathLstat::Stop => Ok(None),
+        }
+    };
+    let mut cur = p.to_vec();
+    let mut walked = 0usize;
+    loop {
+        let before = walked;
+        let mut comps = cur.split(|&c| c == b'/').filter(|c| !c.is_empty());
+        let mut dir = if cur.starts_with(b"/") {
+            b"/".to_vec()
+        } else {
+            let Some((first, _)) = walk_link(comps.next().unwrap_or_default(), &mut walked)? else {
+                return Ok(None);
+            };
+            first
+        };
+        for file in comps {
+            let Some((next, is_link)) = walk_link(&join(&[&dir, file]), &mut walked)? else {
+                return Ok(None);
+            };
+            dir = if !is_link || next.starts_with(b"/") {
+                next
+            } else {
+                join(&[&dir, &next])
+            };
+        }
+        cur = dir;
+        if before == walked {
+            let next = join(&[b"/", &cur]);
+            if cur == next {
+                return Ok(Some(cur));
+            }
+            cur = next;
+        }
+    }
+}
+
+/// Returns the value of a POSIX ACL xattr (`EROFS_XATTR_INDEX_POSIX_ACL_*`)
+/// if present in `xattrs`.
+pub(super) fn find_acl(xattrs: &[XattrEntry], name_index: u8) -> Option<&[u8]> {
+    xattrs
+        .iter()
+        .find(|e| e.name_index == name_index && e.suffix.is_empty())
+        .map(|e| e.value.as_slice())
+}
+
+/// Applies Linux `posix_acl_chmod` and minimal-ACL folding to any
+/// `system.posix_acl_access` entry in `xattrs`. Returns `true` if a minimal
+/// access ACL was folded into mode bits and removed.
+pub(super) fn chmod_access_acl_xattrs(xattrs: &mut Vec<XattrEntry>, mode: u16) -> bool {
+    let Some(idx) = xattrs
+        .iter()
+        .position(|e| e.name_index == EROFS_XATTR_INDEX_POSIX_ACL_ACCESS && e.suffix.is_empty())
+    else {
+        return false;
+    };
+    match chmod_posix_access_acl(&xattrs[idx].value, mode) {
+        PosixAccessAcl::Extended(updated) => {
+            xattrs[idx].value = updated;
+            false
+        }
+        PosixAccessAcl::Minimal => {
+            xattrs.remove(idx);
+            true
+        }
+        PosixAccessAcl::Invalid => false,
+    }
+}
+
+/// Synthesizes inherited POSIX default/access ACLs from `parent_default_acl`
+/// into `xattrs` when absent and not cleared by `acl_clear`. Returns a bitmask
+/// of `NYDUS_ACL_INHERITED_*` bits for the ACLs newly inserted.
+pub(super) fn apply_inherited_acls(
+    xattrs: &mut Vec<XattrEntry>,
+    parent_default_acl: &[u8],
+    mode: u16,
+    is_dir: bool,
+    acl_clear: u8,
+) -> u8 {
+    let mut synthesized = 0u8;
+    if is_dir
+        && acl_clear & NYDUS_ACL_CLEAR_DEFAULT == 0
+        && find_acl(xattrs, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT).is_none()
+    {
+        xattrs.push(XattrEntry {
+            name_index: EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT,
+            suffix: Vec::new(),
+            value: parent_default_acl.to_vec(),
+        });
+        synthesized |= NYDUS_ACL_INHERITED_DEFAULT;
+    }
+    if acl_clear & NYDUS_ACL_CLEAR_ACCESS == 0
+        && find_acl(xattrs, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS).is_none()
+    {
+        if let PosixAccessAcl::Extended(access_acl) =
+            chmod_posix_access_acl(parent_default_acl, mode)
+        {
+            xattrs.push(XattrEntry {
+                name_index: EROFS_XATTR_INDEX_POSIX_ACL_ACCESS,
+                suffix: Vec::new(),
+                value: access_acl,
+            });
+            synthesized |= NYDUS_ACL_INHERITED_ACCESS;
+        }
+    }
+    synthesized
 }
 
 /// Rejects whiteout names that would remove something outside their own
@@ -1295,13 +1468,89 @@ fn validate_whiteout(p: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Result of applying Linux `posix_acl_chmod` / `posix_acl_equiv_mode` to a
+/// POSIX v2 ACL xattr payload.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum PosixAccessAcl {
+    /// Extended ACL (contains `ACL_USER`, `ACL_GROUP`, or `ACL_MASK`), updated
+    /// so `ACL_USER_OBJ`, `ACL_MASK`, and `ACL_OTHER` match `mode`.
+    Extended(Vec<u8>),
+    /// Empty (0-entry v2 header) or valid minimal 3-entry ACL (`ACL_USER_OBJ`,
+    /// `ACL_GROUP_OBJ`, `ACL_OTHER` with no named entries or mask), which Linux
+    /// folds into mode bits and removes from xattrs.
+    Minimal,
+    /// Unrecognized or malformed payload; leave untouched rather than silently
+    /// discarding it.
+    Invalid,
+}
+
+/// Applies Linux `posix_acl_chmod` and minimal-ACL folding to a POSIX v2 ACL
+/// xattr payload.
+pub(super) fn chmod_posix_access_acl(acl: &[u8], mode: u16) -> PosixAccessAcl {
+    const ACL_VERSION: u32 = 2;
+    const ACL_USER_OBJ: u16 = 0x01;
+    const ACL_USER: u16 = 0x02;
+    const ACL_GROUP_OBJ: u16 = 0x04;
+    const ACL_GROUP: u16 = 0x08;
+    const ACL_MASK: u16 = 0x10;
+    const ACL_OTHER: u16 = 0x20;
+
+    if acl.len() < 4 || !(acl.len() - 4).is_multiple_of(8) {
+        return PosixAccessAcl::Invalid;
+    }
+    let version = u32::from_le_bytes([acl[0], acl[1], acl[2], acl[3]]);
+    if version != ACL_VERSION {
+        return PosixAccessAcl::Invalid;
+    }
+    if acl.len() == 4 {
+        return PosixAccessAcl::Minimal;
+    }
+    let mut out = acl.to_vec();
+    let mut has_extended = false;
+    let mut user_obj = 0usize;
+    let mut group_obj = 0usize;
+    let mut other = 0usize;
+    for chunk in out[4..].chunks_exact_mut(8) {
+        let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
+        match tag {
+            ACL_USER_OBJ => {
+                user_obj += 1;
+                let perm = (mode >> 6) & 7;
+                chunk[2..4].copy_from_slice(&perm.to_le_bytes());
+            }
+            ACL_GROUP_OBJ => {
+                group_obj += 1;
+            }
+            ACL_USER | ACL_GROUP => has_extended = true,
+            ACL_MASK => {
+                has_extended = true;
+                let perm = (mode >> 3) & 7;
+                chunk[2..4].copy_from_slice(&perm.to_le_bytes());
+            }
+            ACL_OTHER => {
+                other += 1;
+                let perm = mode & 7;
+                chunk[2..4].copy_from_slice(&perm.to_le_bytes());
+            }
+            _ => return PosixAccessAcl::Invalid,
+        }
+    }
+    if has_extended {
+        PosixAccessAcl::Extended(out)
+    } else if user_obj == 1 && group_obj == 1 && other == 1 {
+        PosixAccessAcl::Minimal
+    } else {
+        PosixAccessAcl::Invalid
+    }
+}
+
 /// Keeps the xattrs Apply sets on an inode of type `typeflag`, checking
 /// each name in the order lsetxattr(2) does and dropping what Apply
 /// ignores: trusted.*, which containerd refuses to set, user.* on an inode
 /// other than a regular file or directory, names no handler serves, and
-/// POSIX ACLs on a symlink. Only an ACL's framing is checked; the kernel's
-/// validation of its entries, and its folding of a minimal ACL into the
-/// mode, are not reproduced.
+/// POSIX ACLs on a symlink. Explicit ACL clears (empty value or 0-entry v2
+/// header) are preserved as empty values so same-layer directory updates and
+/// `nydus merge` remove copied-up or inherited ACLs.
 fn apply_xattrs(typeflag: u8, records: &BTreeMap<Vec<u8>, Vec<u8>>) -> Result<Xattrs> {
     let mut xattrs = Xattrs::new();
     for (key, value) in records {
@@ -1327,8 +1576,18 @@ fn apply_xattrs(typeflag: u8, records: &BTreeMap<Vec<u8>, Vec<u8>>) -> Result<Xa
                 return Err(bad());
             }
         } else if name == b"system.posix_acl_access" || name == b"system.posix_acl_default" {
-            // An empty value removes the ACL, which a new inode lacks.
-            if typeflag == SYMLINK || value.is_empty() {
+            if typeflag == SYMLINK {
+                continue;
+            }
+            // Empty bytes or a 0-entry v2 header (`\x02\x00\x00\x00`) clears
+            // the ACL. Clearing `system.posix_acl_default` on a non-directory
+            // is a no-op; otherwise record an empty sentinel so later merges
+            // distinguish "explicitly cleared" from "not present".
+            if value.is_empty() || value.as_slice() == [2, 0, 0, 0] {
+                if name == b"system.posix_acl_default" && typeflag != DIR {
+                    continue;
+                }
+                xattrs.insert(name.to_vec(), Vec::new());
                 continue;
             }
             if name == b"system.posix_acl_default" && typeflag != DIR {
@@ -1497,6 +1756,7 @@ mod tests {
             Kind::Block(_) => ('4', String::new()),
             Kind::Fifo => ('6', String::new()),
             Kind::Restamp => ('R', m.mtime.to_string()),
+            Kind::Remove => ('-', String::new()),
         };
         format!("{} {kind} {extra}", path(&m.path))
             .trim_end()
@@ -1648,27 +1908,27 @@ mod tests {
             (
                 "global header removes member",
                 t().reg("f").global("f").finish(),
-                "err: no later member replaces",
+                "f 0|f -",
             ),
             (
                 "global header removal replaced",
                 t().reg("f").global("f").reg("f").finish(),
-                "f 0|f 0",
+                "f 0|f -|f 0",
             ),
             (
                 "global header removal replaced by directory",
                 t().reg("f").global("f").reg("f/x").finish(),
-                "f 0|f/x 0",
+                "f 0|f -|f/x 0",
             ),
             (
                 "global header removes directory",
                 t().reg("d/x").global("d").dir("d/").finish(),
-                "err: is created again",
+                "d/x 0|d -|d 5",
             ),
             (
                 "global header removal under replaced directory",
                 t().reg("d/x").global("d/x").reg("d").finish(),
-                "d/x 0|d 0",
+                "d/x 0|d/x -|d 0",
             ),
         ]);
     }
@@ -1850,6 +2110,24 @@ mod tests {
             ),
             (SYMLINK, vec![("system.posix_acl_access", acl)], ""),
             (REG, vec![("system.posix_acl_default", b"".as_slice())], ""),
+            (
+                REG,
+                vec![("system.posix_acl_default", b"\x02\x00\x00\x00".as_slice())],
+                "",
+            ),
+            (
+                REG,
+                vec![("system.posix_acl_access", b"".as_slice())],
+                "system.posix_acl_access",
+            ),
+            (
+                DIR,
+                vec![
+                    ("system.posix_acl_access", b"".as_slice()),
+                    ("system.posix_acl_default", b"\x02\x00\x00\x00".as_slice()),
+                ],
+                "system.posix_acl_access system.posix_acl_default",
+            ),
             (
                 REG,
                 vec![("system.posix_acl_default", acl)],
