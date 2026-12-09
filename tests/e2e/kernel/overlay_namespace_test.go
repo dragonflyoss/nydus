@@ -1,16 +1,19 @@
 package kernel
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
@@ -261,6 +264,46 @@ func runOverlayNamespace(t *testing.T, lower overlayLower) {
 		check()
 		fstest.DropCaches(t, "3")
 		check()
+	})
+
+	// Adapted from fstests overlay/010. The two physical lowers are baked
+	// independently so the kernel actually sees the nested whiteout; using
+	// a single flattened image would not exercise whiteout cleanup.
+	t.Run("RemoveDirectoryContainingLowerWhiteout", func(t *testing.T) {
+		t.Parallel()
+		_, bottom := lower.build(t, "ov_010_bottom", func(src string) {
+			dir := filepath.Join(src, "testdir")
+			require.NoError(t, os.Mkdir(dir, 0o755))
+			for _, name := range []string{"a", "b"} {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(name), 0o644))
+			}
+		})
+		_, top := lower.build(t, "ov_010_top", func(src string) {
+			dir := filepath.Join(src, "testdir")
+			require.NoError(t, os.Mkdir(dir, 0o755))
+			require.NoError(t, unix.Mknod(filepath.Join(dir, "a"), unix.S_IFCHR, int(unix.Mkdev(0, 0))))
+		})
+
+		ov := mountOverlayWith(t, []string{top, bottom}, "ext4", "index=off")
+		dir := filepath.Join(ov.merged, "testdir")
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		require.Equal(t, "b", entries[0].Name())
+		require.NoError(t, os.Remove(filepath.Join(dir, "b")))
+		require.NoError(t, os.Remove(dir))
+		for range 2 {
+			_, err := os.Lstat(dir)
+			require.ErrorIs(t, err, os.ErrNotExist)
+			entries, err := os.ReadDir(ov.merged)
+			require.NoError(t, err)
+			require.Empty(t, entries)
+			ov.remount(t)
+		}
+		var st unix.Stat_t
+		require.NoError(t, unix.Lstat(filepath.Join(ov.upper, "testdir"), &st))
+		require.Equal(t, uint32(unix.S_IFCHR), st.Mode&unix.S_IFMT)
+		require.Zero(t, st.Rdev)
 	})
 
 	t.Run("StaleUpperDentryAndWorkdirCleanup", func(t *testing.T) {
@@ -530,5 +573,68 @@ func runOverlayNamespace(t *testing.T, lower overlayLower) {
 		}
 
 		assert.Equal(t, "special-path-copied", string(got2))
+	})
+
+	t.Run("ConcurrentSharedBlobMountsAndDropCaches", func(t *testing.T) {
+		t.Parallel()
+
+		bigPayload := bytes.Repeat([]byte("shared-blob-pcluster-data-"), 4096) // ~106 KiB > 64 KiB
+		smallPayload := []byte("small-packed-fragment")
+		sharedImg, _ := lower.build(t, "ov_shared_blob", func(src string) {
+			if !assert.NoError(t, os.WriteFile(filepath.Join(src, "big.bin"), bigPayload, 0o644)) ||
+				!assert.NoError(t, os.WriteFile(filepath.Join(src, "small.txt"), smallPayload, 0o644)) {
+				t.FailNow()
+			}
+		})
+
+		const containers = 4
+		stopDrop := make(chan struct{})
+		var dropWG sync.WaitGroup
+		dropWG.Go(func() {
+			for {
+				select {
+				case <-stopDrop:
+					return
+				case <-time.After(25 * time.Millisecond):
+					fstest.DropCaches(t, "3")
+				}
+			}
+		})
+		t.Cleanup(func() {
+			close(stopDrop)
+			dropWG.Wait()
+		})
+
+		for c := range containers {
+			t.Run(fmt.Sprintf("Container%d", c), func(t *testing.T) {
+				t.Parallel()
+				for iter := range 3 {
+					// Each container gets its own independent lower mount (own loop
+					// devices on EROFS or own FUSE daemon) over the exact same shared
+					// bootstrap and blob files, plus its own OverlayFS upperdir.
+					subLower := lower.mount(t, sharedImg)
+					ov := mountOverlayWith(t, []string{subLower}, "ext4", "index=off")
+
+					gotBig, err := os.ReadFile(filepath.Join(ov.merged, "big.bin"))
+					if assert.NoError(t, err) {
+						assert.True(t, bytes.Equal(bigPayload, gotBig))
+					}
+
+					gotSmall, err := os.ReadFile(filepath.Join(ov.merged, "small.txt"))
+					if assert.NoError(t, err) {
+						assert.Equal(t, smallPayload, gotSmall)
+					}
+
+					marker := fmt.Sprintf("container-%d-iter-%d", c, iter)
+					assert.NoError(t, os.WriteFile(filepath.Join(ov.merged, "upper.txt"), []byte(marker), 0o644))
+					gotUp, err := os.ReadFile(filepath.Join(ov.merged, "upper.txt"))
+					if assert.NoError(t, err) {
+						assert.Equal(t, marker, string(gotUp))
+					}
+
+					mount.Unmount(ov.merged)
+				}
+			})
+		}
 	})
 }

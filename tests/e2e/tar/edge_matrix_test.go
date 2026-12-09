@@ -7,6 +7,8 @@ import (
 	"math"
 	"strings"
 	"time"
+
+	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
 )
 
 func tarEdgeMatrix() []tarVector {
@@ -98,6 +100,7 @@ func tarEdgeMatrix() []tarVector {
 		vec("mtime-zero", with(reg("f", 1), func(h *tar.Header) { h.ModTime = time.Unix(0, 0) })),
 		vec("mtime-2^33", with(reg("f", 1), func(h *tar.Header) { h.ModTime = time.Unix(1<<33, 0) })),
 		vec("mtime-negative", with(reg("f", 1), func(h *tar.Header) { h.ModTime = time.Unix(-1, 0) })),
+		vec("name-gzip-magic", with(reg("\x1f\x8b\x08file", 3), func(h *tar.Header) { h.Format = tar.FormatGNU })),
 		vec("device-max", with(reg("c", 0), func(h *tar.Header) {
 			h.Typeflag, h.Mode, h.Devmajor, h.Devminor = tar.TypeChar, 0o600, 4095, 1<<20-1
 		}), with(reg("b", 0), func(h *tar.Header) { h.Typeflag, h.Mode, h.Devmajor, h.Devminor = tar.TypeBlock, 0o600, 259, 7 })),
@@ -105,6 +108,41 @@ func tarEdgeMatrix() []tarVector {
 		vec("mode-0", with(reg("f", 1), func(h *tar.Header) { h.Mode = 0 }), dir("d/", 0), reg("d/f", 1)),
 		vec("xattr-security-capability", xattrs(reg("f", 1), "security.capability", capNetBind)),
 		vec("xattr-security-selinux", xattrs(reg("f", 1), "security.selinux", "unconfined_u:object_r:default_t:s0\x00")),
+		vec("xattr-posix-acl-access-chmod",
+			xattrs(dir("d/", 0o740), "system.posix_acl_access", string(fstest.EncodePOSIXACL([]fstest.ACLEntry{
+				{Tag: fstest.ACLUserObj, Perm: 7, ID: fstest.ACLUndefined},
+				{Tag: fstest.ACLUser, Perm: 7, ID: 1000},
+				{Tag: fstest.ACLGroupObj, Perm: 5, ID: fstest.ACLUndefined},
+				{Tag: fstest.ACLMask, Perm: 7, ID: fstest.ACLUndefined},
+				{Tag: fstest.ACLOther, Perm: 0, ID: fstest.ACLUndefined},
+			}))),
+			xattrs(with(reg("f", 1), func(h *tar.Header) { h.Mode = 0o640 }), "system.posix_acl_access", string(fstest.EncodePOSIXACL([]fstest.ACLEntry{
+				{Tag: fstest.ACLUserObj, Perm: 7, ID: fstest.ACLUndefined},
+				{Tag: fstest.ACLUser, Perm: 7, ID: 1000},
+				{Tag: fstest.ACLGroupObj, Perm: 5, ID: fstest.ACLUndefined},
+				{Tag: fstest.ACLMask, Perm: 7, ID: fstest.ACLUndefined},
+				{Tag: fstest.ACLOther, Perm: 0, ID: fstest.ACLUndefined},
+			}))),
+			xattrs(with(reg("min", 1), func(h *tar.Header) { h.Mode = 0o640 }), "system.posix_acl_access", string(fstest.EncodePOSIXACL([]fstest.ACLEntry{
+				{Tag: fstest.ACLUserObj, Perm: 7, ID: fstest.ACLUndefined},
+				{Tag: fstest.ACLGroupObj, Perm: 5, ID: fstest.ACLUndefined},
+				{Tag: fstest.ACLOther, Perm: 0, ID: fstest.ACLUndefined},
+			}))),
+		),
+		vec("xattr-posix-acl-default-inherit",
+			xattrs(dir("d/", 0o750), "system.posix_acl_default", string(fstest.EncodePOSIXACL([]fstest.ACLEntry{
+				{Tag: fstest.ACLUserObj, Perm: 7, ID: fstest.ACLUndefined},
+				{Tag: fstest.ACLUser, Perm: 7, ID: 1000},
+				{Tag: fstest.ACLGroupObj, Perm: 5, ID: fstest.ACLUndefined},
+				{Tag: fstest.ACLMask, Perm: 7, ID: fstest.ACLUndefined},
+				{Tag: fstest.ACLOther, Perm: 0, ID: fstest.ACLUndefined},
+			}))),
+			reg("d/new", 1),
+			with(link("d/link", "d/new"), func(h *tar.Header) { h.Mode = 0o620 }),
+			reg("d/sub/f", 1),
+			reg("d/late/before", 1),
+			dir("d/late/", 0o740),
+		),
 		vec("xattr-binary-value", xattrs(reg("f", 1), "user.bin", "\x00=\n\xff")),
 		vec("xattr-newline-name", xattrs(reg("f", 1), "user.a\nb", "v")),
 		vec("xattr-empty-value", xattrs(reg("f", 1), "user.empty", "")),
