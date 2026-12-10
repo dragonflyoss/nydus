@@ -85,7 +85,8 @@ impl VhostUserFsBackend {
                 .map(|w| w.into())
                 .map_err(Error::InvalidDescriptorChain)?;
 
-            self.server
+            let reply_len = self
+                .server
                 .handle_message(
                     reader,
                     writer,
@@ -95,9 +96,10 @@ impl VhostUserFsBackend {
                     None,
                 )
                 .map_err(Error::ProcessQueue)?;
+            let used_len = u32::try_from(reply_len).map_err(std::io::Error::other)?;
 
             if self.event_idx {
-                if vring_state.add_used(head_index, 0).is_err() {
+                if vring_state.add_used(head_index, used_len).is_err() {
                     warn!("Couldn't return used descriptors to the ring");
                 }
 
@@ -113,7 +115,7 @@ impl VhostUserFsBackend {
                     }
                 }
             } else {
-                if vring_state.add_used(head_index, 0).is_err() {
+                if vring_state.add_used(head_index, used_len).is_err() {
                     warn!("Couldn't return used descriptors to the ring");
                 }
                 vring_state.signal_used_queue().unwrap();
