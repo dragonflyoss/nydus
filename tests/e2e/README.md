@@ -6,10 +6,11 @@ live with their crates; `util/` holds helpers only and has no tests of its
 own: the suites that use a helper are what exercise it.
 
 ```sh
-make e2e PKG=./conformance/...         # one suite
-make e2e PKG='./build/... ./export/...' E2E_RUN=TestMerge
+make e2e E2E_PKG=./conformance/...         # one suite
+make e2e E2E_PKG='./build/... ./export/...' E2E_RUN=TestMerge
 CI=1 make e2e-ga                       # every GA suite but dragonfly and compatibility
 make e2e-experimental                  # nbd, fanotify, ublk, uffd
+NYDUS_E2E_CONTAINERD=/usr/bin/containerd make e2e-snapshotter   # systemd host
 ```
 
 The targets build `nydus` with `--profile ci` and point the tests at it
@@ -59,6 +60,7 @@ Only adapters with a daemon check its signal and exit behavior.
 | `soak/`                     | Long parallel reads and mount cycles leak no fd, thread, mount or process.                                                              |
 | `dragonfly/`                | Reads through Dragonfly P2P, and fallback to the origin when it fails.                                                                  |
 | `registry/`                 | Origin reads, Basic/Bearer auth, redirects, HTTP retries/proxies, TLS trust and prefetch retries. |
+| `snapshotter/`              | nydus-snapshotter behind a real containerd (1.6, 2.x) and runc: blobs never pulled, nydus and OCI containers side by side, shared daemons stopped after GC, daemon kill and snapshotter restart, many daemons started at once, daemon metrics served by the snapshotter, prefetch label, private registry, unlabelled pulls refused, a pod over CRI, the shipped service unit, one daemon across containerd namespaces, a credential rotated through a Kubernetes secret, the gRPC health check, a config reload reaching a running daemon, a registry host sent to another server by `hosts.toml` (including multi-CA TLS), an OCI layer stacked over a nydus bootstrap layer, blob cache GC eviction and active daemon protection, a container in a user namespace, the installer on a systemd node container (install, rerun, reboot, upgrade, token sync, the node label following what containerd has loaded). |
 | `experimental/<transport>/` | The nbd, fanotify and ublk adapters and their transport specifics; the uffd page-fault protocol.                                        |
 | `bench/`                    | Go benchmarks (`BenchmarkMount/<mode>`); they run only with `-bench`, as `make benchmark` does.                                                                    |
 
@@ -100,8 +102,8 @@ package is a GA E2E suite: a two-minute row of the `e2e.yml` matrix on PRs, and
 the one-hour run in `e2e-nightly.yml` next to the huge sparse tar corpus.
 `e2e-experimental.yml` runs only the experimental transports with its own build.
 
-Workflows are split by test type, as in dragonfly: `ci.yml` runs the Rust and
-nydusify unit/integration tests, `e2e.yml` the GA E2E matrix, `e2e-<variant>.yml`
+Workflows are split by test type, as in dragonfly: `ci.yml` runs the Rust,
+nydusify and nydus-snapshotter unit/integration tests, `e2e.yml` the GA E2E matrix, `e2e-<variant>.yml`
 one variant each, `fuzz.yml` the fuzz targets. Each triggers on push and pull
 requests by itself; nothing is called from `ci.yml`.
 
@@ -131,8 +133,9 @@ requests by itself; nothing is called from `ci.yml`.
   The baseline intentionally uses the current group-digest format; beta.1's
   old digest representation is not part of the supported compatibility window.
 - Release: static amd64 and arm64 binaries are built, checked for static
-  linking and a working `--help`, packaged with checksums, and published on
-  tags. Release runs only on tags and runs no test suites.
+  linking and a working `--help`, packaged with checksums and container images,
+  and published on tags (and as nightly releases on `main`/`v3` or manual
+  dispatch). Release runs no test suites.
 - Scheduled: the experimental transports and continuous ten-minute fuzz runs
   per target run on schedule. UFFD additionally repeats each real-fault
   copy/zeropage/zerocopy case 34 times. Dragonfly has its own daily schedule.
@@ -147,8 +150,8 @@ requests by itself; nothing is called from `ci.yml`.
 
 | Check | Coverage |
 | --- | --- |
-| `Lint / Lint` | Formatting/Clippy; golangci-lint over both Go modules, `manual`-tagged files included |
-| `CI / Test`, `CI / Test Nydusify` | Workspace unit/integration tests; nydusify unit/integration tests against the real builder |
+| `Lint / Lint` | Formatting/Clippy; golangci-lint over all three Go modules, `manual`-tagged files included |
+| `CI / Test`, `CI / Test Nydusify`, `CI / Test Snapshotter` | Workspace unit/integration tests; nydusify unit/integration tests against the real builder; nydus-snapshotter unit tests as root, generated files checked |
 | `E2E Test / Build` | Shared GA binaries and coverage tools |
 | `E2E Test / e2e (image-tools)` | Build, tar, export, kernel, nydusify, API, registry and FUSE hot upgrade |
 | `E2E Test / e2e (fuse)`, `e2e (fileio-*)` | One complete FUSE conformance run; Fileio semantics and two data-layout groups |
@@ -158,7 +161,9 @@ requests by itself; nothing is called from `ci.yml`.
 | `E2E Test With Experimental Transports / test (*)` | One shared experimental-feature build and four transports |
 | `Fuzz / Fuzz` | One two-target fuzz job |
 | `E2E Test With Compatibility / Test` | Historical and current images read by the current and the released reader |
+| `E2E Test With Snapshotter / Build`, `test (*)` | nydus-snapshotter behind containerd 1.6 and 2.x on the runner's systemd |
 | `codecov/project/rust`, `codecov/project/go` | Codecov's union of every flag for the commit; each fails below 90% |
+| `codecov/project/snapshotter` | The same union for `nydus-snapshotter/`; fails when its coverage drops |
 
 Checks follow the dragonfly workflows: single-word job names, and matrix jobs
 named `<job> (<matrix key>)`. Display labels do not
@@ -348,6 +353,12 @@ run by hand only).
 | `NYDUS_E2E_COMPATIBILITY_VERSIONS` | Space-separated versions that must be present. |
 | `NYDUS_E2E_FUSE_PREDECESSOR` | Older hot-upgrade-capable nydus for the continuity suite. |
 | `NYDUS_E2E_DRAGONFLY_SCHEDULER` | Dragonfly scheduler address for the dragonfly suite. |
+| `NYDUS_SNAPSHOTTER_BIN` | nydus-snapshotter under test (default the in-tree `nydus-snapshotter/bin/nydus-snapshotter`). |
+| `NYDUS_E2E_CONTAINERD` | containerd binary the snapshotter suite runs, 1.6 or 2.x; without it the suite skips locally and fails under CI. |
+| `NYDUS_E2E_RUNC` | runc binary of the snapshotter suite's containers (default `runc` on PATH). |
+| `NYDUS_E2E_DAEMONS` | Images the snapshotter suite starts at once, one daemon each (default 16). |
+| `NYDUS_E2E_KUBECONFIG` | Admin kubeconfig of a cluster the snapshotter suite's kube secret test creates its namespace, account and secret in, with `kubectl`; without it that test skips locally and fails under CI. |
+| `NYDUS_E2E_NODE_IMAGE` | Image the snapshotter suite's installer tests boot with `docker` as a systemd host, a Kind node image such as `kindest/node:v1.34.0`; without it those tests skip locally and fail under CI. |
 | `NYDUS_E2E_EROFS_BACKPORTED` | The kernel carries the EROFS extra devices and LZ4 fragments of 5.16 and 6.1 under an older version, as a vendor kernel may: run the kernel mounts instead of skipping them (default false). |
 | `NYDUS_E2E_SOAK_DURATION` | Soak duration per workload, and of each kernel `TestStress` layout (default 30s). |
 | `NYDUS_E2E_SOAK_CYCLES` | Mount cycles per soak workload (default 6). |
@@ -406,7 +417,7 @@ builds them with `NYDUS_BIN` into `NYDUS_E2E_COMPATIBILITY_DIR` (default
 `testdata`), named after `nydus --version`:
 
 ```sh
-NYDUS_BIN=/path/to/release/nydus make e2e-run PKG=./compatibility/... E2E_RUN='^TestRead$$' E2E_GO_TEST_ARGS=-update
+NYDUS_BIN=/path/to/release/nydus make e2e-run E2E_PKG=./compatibility/... E2E_RUN='^TestRead$$' E2E_GO_TEST_ARGS=-update
 ```
 
 `make e2e-compatibility` is the CI form: it downloads the checksum-verified

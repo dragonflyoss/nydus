@@ -84,6 +84,10 @@ func StartCmd(t testing.TB, dir, name string, cmd *exec.Cmd) *Daemon {
 		if t.Failed() {
 			t.Logf("%s log (%s):\n%s", name, d.LogPath, tail(d.Log(), logTail))
 		}
+
+		if os.Getenv("NYDUS_E2E_LOG_DIR") != "" {
+			_ = os.WriteFile(filepath.Join(d.LogDir, "console.log"), []byte(d.Log()), 0o644)
+		}
 	})
 
 	return d

@@ -109,7 +109,6 @@ func TestLockWait(t *testing.T) {
 			releases = append(releases, cache.holdFlock(t, key, mount.PrefetchLockSuffix))
 		}
 
-		start := time.Now()
 		m := cache.mount(t, w.lowerImage, prefetchAll)
 
 		m.Daemon.WaitFor(t, lockTimeout, "the prefetch lock wait to be logged", func() bool {
@@ -118,15 +117,15 @@ func TestLockWait(t *testing.T) {
 
 		m.mustRead(t, "shared.bin", want)
 
-		assert.Eventually(t, func() bool {
-			v, err := m.writes(prefetchFill)
-			return (err == nil && v > 0) || strings.Contains(m.log(), "without cross-process lock")
-		}, max(time.Until(start.Add(lockTimeout)), 2*time.Second), 200*time.Millisecond)
+		fills, err := m.writes(prefetchFill)
+		assert.NoError(t, err)
+		assert.Zero(t, fills)
 
 		for _, release := range releases {
 			release()
 		}
 
+		m.Daemon.WaitForLog(t, lockTimeout, "acquired prefetch lock for blob")
 		cache.waitAllReady(t, w.lowerBlob)
 		assert.NotZero(t, m.metric(t, prefetchFill))
 		fstest.VerifyMount(t, m.Root, w.lowerImage.Want, w.lowerImage.Compare())
