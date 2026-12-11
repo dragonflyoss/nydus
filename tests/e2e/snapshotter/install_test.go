@@ -1,42 +1,56 @@
 package snapshotter
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"math/rand/v2"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
+	"github.com/dragonflyoss/nydus/tests/e2e/util/registry"
 	"github.com/stretchr/testify/assert"
+	"golang.org/x/sys/unix"
 )
 
 const (
-	installerRoot               = "/opt/nydus-installer"
-	tokenDir                    = installerRoot + "/var/run/secrets/kubernetes.io/serviceaccount"
-	installerConfig             = "\ninstaller:\n  sync_interval: 1s\n"
-	nodeLabelConfig             = "  node_label:\n    enable: true\n"
-	nydusSnapshotterBinary      = "/usr/local/bin/nydus-snapshotter"
-	nydusBinary                 = "/usr/local/bin/nydus"
-	hostUnitDir                 = "/etc/systemd/system"
-	nydusLink                   = "/opt/nydus-snapshotter/bin/current/nydus"
-	nydusBinaryVersionsDir      = "/opt/nydus-snapshotter/versions"
-	hostConfig                  = "/etc/nydus-snapshotter/config.yaml"
-	kubernetesDir               = "/run/nydus-snapshotter/kubernetes"
-	restartRequiredFile         = "/run/nydus-snapshotter/restart-required"
-	nydusSnapshotterServiceUnit = "nydus-snapshotter-v3.service"
-	metricsURL                  = "http://127.0.0.1:4010/metrics"
-	nodeLabel                   = "d7y.io/nydus-snapshotter"
-	containerdConfig            = "/etc/containerd/config.toml"
-	proxyPlugin                 = "\n[proxy_plugins.nydus]\n  type = \"snapshot\"\n  address = \"/run/nydus-snapshotter/nydus-snapshotter.sock\"\n"
-	installed                   = "installed, keeping the config and the credentials in sync"
-	bootTimeout                 = time.Minute
-	installTimeout              = time.Minute
-	syncTimeout                 = 30 * time.Second
+	installerRoot                 = "/opt/nydus-installer"
+	tokenDir                      = installerRoot + "/var/run/secrets/kubernetes.io/serviceaccount"
+	installerConfig               = "\ninstaller:\n  sync_interval: 1s\n"
+	nodeLabelConfig               = "  node_label:\n    enable: true\n"
+	nydusSnapshotterBinary        = "/usr/local/bin/nydus-snapshotter"
+	nydusBinary                   = "/usr/local/bin/nydus"
+	hostUnitDir                   = "/etc/systemd/system"
+	nydusLink                     = "/opt/nydus-snapshotter/bin/current/nydus"
+	nydusBinaryVersionsDir        = "/opt/nydus-snapshotter/versions"
+	hostConfig                    = "/etc/nydus-snapshotter/config.yaml"
+	kubernetesDir                 = "/run/nydus-snapshotter/kubernetes"
+	restartRequiredFile           = "/run/nydus-snapshotter/restart-required"
+	nydusSnapshotterServiceUnit   = "nydus-snapshotter-v3.service"
+	nydusSnapshotterV2Binary      = "/usr/local/bin/containerd-nydus-grpc"
+	nydusSnapshotterV2Config      = "/etc/nydus/config.toml"
+	nydusSnapshotterV2ServiceUnit = "nydus-snapshotter.service"
+	nydusdBinary                  = "/usr/local/bin/nydusd"
+	metricsURL                    = "http://127.0.0.1:4010/metrics"
+	nodeLabel                     = "d7y.io/nydus-snapshotter"
+	containerdConfig              = "/etc/containerd/config.toml"
+	proxyPlugin                   = "\n[proxy_plugins.nydus]\n  type = \"snapshot\"\n  address = \"/run/nydus-snapshotter/nydus-snapshotter.sock\"\n"
+	installed                     = "installed, keeping the config and the credentials in sync"
+	bootTimeout                   = time.Minute
+	installTimeout                = time.Minute
+	syncTimeout                   = 30 * time.Second
 )
 
 type installNode struct {
@@ -393,4 +407,88 @@ func TestInstallNodeLabel(t *testing.T) {
 	n.exec(t, "env", "KUBERNETES_SERVICE_HOST="+address, "KUBERNETES_SERVICE_PORT=6443",
 		"chroot", installerRoot, nydusSnapshotterBinary, "uninstall")
 	assert.False(t, labeled())
+}
+
+func TestInstallNydusImage(t *testing.T) {
+	t.Parallel()
+	nydus := env.StaticNydus(t)
+	n := newInstallNode(t)
+	env.Run(t, n.docker, "cp", nydus, n.name+":"+installerRoot+nydusBinary)
+	n.install(t)
+	n.assertServing(t)
+
+	n.write(t, containerdConfig, n.exec(t, "cat", containerdConfig)+"\n"+proxyPlugin, 0o644)
+	n.exec(t, "systemctl", "restart", "containerd")
+
+	reg := registry.Start(t)
+	img := newImage(t, reg, "snapshotter/install-nydus")
+	pid := strings.TrimSpace(env.Run(t, n.docker, "inspect", "--format", "{{.State.Pid}}", n.name))
+
+	var (
+		l   net.Listener
+		err error
+		wg  sync.WaitGroup
+	)
+	wg.Go(func() {
+		runtime.LockOSThread()
+		var ns *os.File
+		if ns, err = os.Open("/proc/" + pid + "/ns/net"); err != nil {
+			return
+		}
+		defer func() { _ = ns.Close() }()
+
+		if err = unix.Setns(int(ns.Fd()), unix.CLONE_NEWNET); err != nil {
+			return
+		}
+
+		l, err = net.Listen("tcp", reg.Host)
+	})
+	wg.Wait()
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
+	reg.Serve(t, l)
+
+	client, err := containerd.New("/proc/"+pid+"/root/run/containerd/containerd.sock", containerd.WithDefaultNamespace("default"))
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	(&node{ctx: namespaces.WithNamespace(context.Background(), "default"), client: client}).pull(t, img.nydus)
+
+	paths := slices.Sorted(maps.Keys(img.files))
+	var sums strings.Builder
+	for _, path := range paths {
+		fmt.Fprintf(&sums, "%s  %s\n", img.files[path], path)
+	}
+
+	assert.Equal(t, strings.TrimSpace(sums.String()), n.exec(t, append([]string{"ctr", "run", "--rm", "--snapshotter", plugin,
+		img.nydus, "install-nydus", busybox, "sha256sum"}, paths...)...))
+}
+
+func TestInstallKeepsV2(t *testing.T) {
+	t.Parallel()
+	n := newInstallNode(t)
+	n.exec(t, "mkdir", "-p", filepath.Dir(nydusSnapshotterV2Config))
+	n.write(t, nydusSnapshotterV2Binary, "#!/bin/sh\nexec sleep infinity\n", 0o755)
+	n.write(t, nydusdBinary, "#!/bin/sh\necho 'nydusd 2.3.0'\n", 0o755)
+	n.write(t, nydusSnapshotterV2Config, "version = 1\nroot = \"/var/lib/containerd-nydus\"\n", 0o644)
+	n.write(t, hostUnitDir+"/"+nydusSnapshotterV2ServiceUnit, "[Service]\nExecStart="+nydusSnapshotterV2Binary+" --config "+nydusSnapshotterV2Config+
+		"\n\n[Install]\nWantedBy=multi-user.target\n", 0o644)
+	n.exec(t, "systemctl", "daemon-reload")
+	n.exec(t, "systemctl", "enable", "--now", nydusSnapshotterV2ServiceUnit)
+
+	files := []string{nydusSnapshotterV2Binary, nydusdBinary, nydusSnapshotterV2Config, hostUnitDir + "/" + nydusSnapshotterV2ServiceUnit, containerdConfig}
+	sums := n.exec(t, append([]string{"sha256sum"}, files...)...)
+	service := n.property(t, nydusSnapshotterV2ServiceUnit, "InvocationID")
+
+	n.install(t)
+	n.assertServing(t)
+
+	assert.Equal(t, sums, n.exec(t, append([]string{"sha256sum"}, files...)...))
+	assert.Equal(t, service, n.property(t, nydusSnapshotterV2ServiceUnit, "InvocationID"))
+	assert.Equal(t, "active", n.property(t, nydusSnapshotterV2ServiceUnit, "ActiveState"))
+	assert.Equal(t, "enabled", n.property(t, nydusSnapshotterV2ServiceUnit, "UnitFileState"))
 }

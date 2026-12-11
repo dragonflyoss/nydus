@@ -359,6 +359,7 @@ run by hand only).
 | `NYDUS_E2E_DAEMONS` | Images the snapshotter suite starts at once, one daemon each (default 16). |
 | `NYDUS_E2E_KUBECONFIG` | Admin kubeconfig of a cluster the snapshotter suite's kube secret test creates its namespace, account and secret in, with `kubectl`; without it that test skips locally and fails under CI. |
 | `NYDUS_E2E_NODE_IMAGE` | Image the snapshotter suite's installer tests boot with `docker` as a systemd host, a Kind node image such as `kindest/node:v1.34.0`; without it those tests skip locally and fail under CI. |
+| `NYDUS_STATIC_BIN` | Static musl `nydus` the installer tests install on the node image, whose glibc is older than the host's (default `target/<arch>-unknown-linux-musl/ci/nydus`, built by `make build-static`, which needs `musl-tools`); without it `TestInstallNydusImage` skips locally and fails under CI. |
 | `NYDUS_E2E_EROFS_BACKPORTED` | The kernel carries the EROFS extra devices and LZ4 fragments of 5.16 and 6.1 under an older version, as a vendor kernel may: run the kernel mounts instead of skipping them (default false). |
 | `NYDUS_E2E_SOAK_DURATION` | Soak duration per workload, and of each kernel `TestStress` layout (default 30s). |
 | `NYDUS_E2E_SOAK_CYCLES` | Mount cycles per soak workload (default 6). |

@@ -15,6 +15,16 @@ func Nydus(t testing.TB) string {
 	return bin(t, "nydus", "NYDUS_BIN")
 }
 
+func StaticNydus(t testing.TB) string {
+	t.Helper()
+	p := os.Getenv("NYDUS_STATIC_BIN")
+	if st, err := os.Stat(p); !isExecutable(st, err) {
+		Skipf(t, "NYDUS_STATIC_BIN=%q is not an executable file, build it with make build-static", p)
+	}
+
+	return p
+}
+
 // Nydusify returns the nydusify binary under test.
 func Nydusify(t testing.TB) string {
 	t.Helper()

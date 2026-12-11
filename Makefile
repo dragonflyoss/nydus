@@ -4,6 +4,7 @@ SUDO ?= sudo
 GOLANGCI_LINT ?= golangci-lint
 FEATURES ?= cli
 TARGET_DIR = $(abspath $(or $(CARGO_TARGET_DIR),target))
+STATIC_TARGET ?= $(shell uname -m)-unknown-linux-musl
 
 VERSION ?= $(shell git describe --match 'v[0-9]*' --dirty='.m' --always --tags)
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD)
@@ -38,10 +39,11 @@ E2E_TIMEOUT ?= 15m
 E2E_GO_TEST_ARGS ?=
 BENCH ?= .
 NYDUS_BIN ?= $(TARGET_DIR)/ci/nydus
+NYDUS_STATIC_BIN ?= $(TARGET_DIR)/$(STATIC_TARGET)/ci/nydus
 NYDUSIFY_BIN ?= $(CURDIR)/nydusify/nydusify
 NYDUS_WRITER_BIN ?= $(TARGET_DIR)/ci/examples/writer-fixture
 NYDUS_E2E_CACHE ?= $(CURDIR)/.test-tmp/e2e-cache
-E2E_ENV = NYDUS_BIN="$(NYDUS_BIN)" NYDUSIFY_BIN="$(NYDUSIFY_BIN)" NYDUS_WRITER_BIN="$(NYDUS_WRITER_BIN)" \
+E2E_ENV = NYDUS_BIN="$(NYDUS_BIN)" NYDUS_STATIC_BIN="$(NYDUS_STATIC_BIN)" NYDUSIFY_BIN="$(NYDUSIFY_BIN)" NYDUS_WRITER_BIN="$(NYDUS_WRITER_BIN)" \
 	NYDUS_E2E_CACHE="$(NYDUS_E2E_CACHE)" TMPDIR="$(CURDIR)/.test-tmp" $(COVERAGE_RUN_ENV)
 
 BASELINE_VERSION ?= v3.0.0-beta.3
@@ -63,6 +65,11 @@ build-ci:
 	$(COVERAGE_BUILD_ENV) $(CARGO) build -p nydus --profile ci --features "$(FEATURES)"
 	$(CARGO) build -p nydus-core --profile ci --example writer-fixture
 .PHONY: build-ci
+
+build-static:
+	RUSTFLAGS='-C target-feature=+crt-static' CC_$(subst -,_,$(STATIC_TARGET))=musl-gcc \
+		$(CARGO) build -p nydus --profile ci --target $(STATIC_TARGET) --features "$(FEATURES)"
+.PHONY: build-static
 
 build-coverage: COVERAGE = 1
 build-coverage: FEATURES = $(E2E_FEATURES)
