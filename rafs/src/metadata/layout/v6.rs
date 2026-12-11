@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::convert::{TryFrom, TryInto};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Debug;
-use std::io::{Read, Result};
+use std::io::{Read, Result, Seek, SeekFrom};
 use std::mem::size_of;
 use std::os::unix::ffi::OsStrExt;
 use std::str::FromStr;
@@ -147,7 +147,7 @@ impl RafsV6SuperBlock {
     }
 
     /// Load a `RafsV6SuperBlock` from a reader.
-    pub fn load(&mut self, r: &mut RafsIoReader) -> Result<()> {
+    pub fn load<R: Read + ?Sized>(&mut self, r: &mut R) -> Result<()> {
         let mut buf1 = [0u8; EROFS_SUPER_OFFSET as usize];
 
         r.read_exact(&mut buf1)?;
@@ -412,10 +412,12 @@ impl RafsV6SuperBlockExt {
     }
 
     /// Load an `RafsV6SuperBlockExt` from a reader.
-    pub fn load(&mut self, r: &mut RafsIoReader) -> Result<()> {
-        r.seek_to_offset((EROFS_SUPER_OFFSET + EROFS_SUPER_BLOCK_SIZE) as u64)?;
+    pub fn load<R: Read + Seek + ?Sized>(&mut self, r: &mut R) -> Result<()> {
+        r.seek(SeekFrom::Start(
+            (EROFS_SUPER_OFFSET + EROFS_SUPER_BLOCK_SIZE) as u64,
+        ))?;
         r.read_exact(self.as_mut())?;
-        r.seek_to_offset(EROFS_BLOCK_SIZE_4096)?;
+        r.seek(SeekFrom::Start(EROFS_BLOCK_SIZE_4096))?;
 
         Ok(())
     }
@@ -1356,15 +1358,15 @@ impl RafsStore for RafsV6Device {
 }
 
 /// Load blob information table from a reader.
-pub fn rafsv6_load_blob_extra_info(
+pub fn rafsv6_load_blob_extra_info<R: Read + Seek + ?Sized>(
     meta: &RafsSuperMeta,
-    r: &mut RafsIoReader,
+    r: &mut R,
 ) -> Result<HashMap<String, RafsBlobExtraInfo>> {
     let mut infos = HashMap::new();
     if meta.blob_device_table_count == 0 {
         return Ok(infos);
     }
-    r.seek_to_offset(meta.blob_device_table_offset)?;
+    r.seek(SeekFrom::Start(meta.blob_device_table_offset))?;
     for _idx in 0..meta.blob_device_table_count {
         let mut devslot = RafsV6Device::new();
         r.read_exact(devslot.as_mut())?;
@@ -1864,9 +1866,9 @@ impl RafsV6BlobTable {
     }
 
     /// Load blob information table from a reader.
-    pub fn load(
+    pub fn load<R: Read + ?Sized>(
         &mut self,
-        r: &mut RafsIoReader,
+        r: &mut R,
         blob_table_size: u32,
         chunk_size: u32,
         flags: RafsSuperFlags,
