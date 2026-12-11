@@ -19,6 +19,7 @@ import (
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/registry"
 	"github.com/stretchr/testify/assert"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/health/grpc_health_v1"
 )
 
@@ -87,6 +88,24 @@ func TestDaemonKill(t *testing.T) {
 	unit := n.unit(t, pulled)
 	first := n.start(t, pulled)
 	killed := n.assertRunning(t, unit)
+	assertFiles(t, first, img)
+	pid := strconv.FormatUint(uint64(first.task.Pid()), 10)
+	if !assert.Eventually(t, func() bool {
+		comm, err := os.ReadFile(filepath.Join("/proc", pid, "comm"))
+		if err != nil || strings.TrimSpace(string(comm)) != "busybox" {
+			return false
+		}
+
+		data, err := os.ReadFile(filepath.Join("/proc", pid, "syscall"))
+		if err != nil {
+			return false
+		}
+
+		nr, _, _ := strings.Cut(strings.TrimSpace(string(data)), " ")
+		return nr == strconv.Itoa(unix.SYS_CLOCK_NANOSLEEP) || nr == strconv.Itoa(unix.SYS_NANOSLEEP)
+	}, startTimeout, 20*time.Millisecond) {
+		t.FailNow()
+	}
 
 	env.Run(t, "systemctl", "kill", "--signal=SIGKILL", unit)
 	waitStopped(t, unit, startTimeout)
