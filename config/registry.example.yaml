@@ -29,14 +29,18 @@ backend:
     # Image repository (no tag/digest), e.g. "library/ubuntu".
     repository: library/nydus-demo
 
-    # Optional basic-auth credential: the base64-encoded `username:password`
-    # string. Omit `auth` entirely for anonymous / token-only registries.
+    # Optional credentials: the base64-encoded `username:password` string, as
+    # the `auth` of a docker config.json. They answer a registry challenge:
+    # sent as Basic to the registry, or to its token service to fetch a bearer
+    # token, which the daemon renews on its own. Omit `auth` entirely for
+    # anonymous / token-only registries.
     # e.g. `printf 'testuser:testpassword' | base64` -> dGVzdHVzZXI6dGVzdHBhc3N3b3Jk
     auth: dGVzdHVzZXI6dGVzdHBhc3N3b3Jk
 
-    # Optional bearer token, sent before any challenge until the registry
-    # answers 401. Keep `auth` above to fetch a replacement once the token
-    # expires.
+    # Optional bearer token issued for the registry, as the `registrytoken` of
+    # a docker config.json, sent as Bearer before any challenge. The daemon
+    # cannot renew it: once the registry answers 401 it is dropped, and the
+    # challenge is answered with `auth` above, when set.
     #
     # registry_token: <bearer-token>
 
@@ -81,11 +85,12 @@ backend:
         # certs). Ignored for an `http` address. Default: false.
         skip_verify: false
 
-        # Optional CA certificate path with PEM format to trust in addition
-        # to the system roots; the file may bundle multiple certificates.
+        # Optional CA certificate paths with PEM format to trust in addition
+        # to the system roots; each file may bundle multiple certificates.
         # Useful for registries fronted by a private CA.
         #
-        # ca_cert: /etc/nydus/certs/registry-ca.pem
+        # ca_certs:
+        #   - /etc/nydus/certs/registry-ca.pem
 
     # Optional Dragonfly block (requires the `dragonfly` feature). When set,
     # blob GETs are routed through the Dragonfly client SDK for P2P
@@ -164,8 +169,11 @@ storage:
   # fetch_size: 2097152
 
 prefetch:
-  # Number of concurrently prefetched blobs.
-  concurrent_blob_count: 10
+  # Number of concurrently prefetched blobs. Default: 4.
+  concurrent_blob_count: 4
+  # Number of concurrent backend read requests per blob during prefetch.
+  # Default: 4.
+  concurrent_request_count: 4
   # Timeout of prefetching one whole blob, e.g. `1h`, greater than zero,
   # while `http.request_timeout` bounds each backend request within it.
   # Default: 1h.

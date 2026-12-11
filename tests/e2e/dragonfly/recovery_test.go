@@ -65,7 +65,7 @@ func TestOutageRecovery(t *testing.T) {
 			prefetch: &mount.PrefetchConfig{Scope: "all", RetryInterval: "1s"},
 		})
 
-		failed.Daemon.WaitForLog(t, policyTimeout, "failed to prefetch priority blob")
+		failed.Daemon.WaitForLog(t, policyTimeout, "failed to prefetch blob")
 
 		failed.expectNoDirectOrigin(t)
 

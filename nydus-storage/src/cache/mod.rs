@@ -8,7 +8,8 @@ use std::io::{self, BufRead, Read};
 use std::ops::Range;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use nydus_config::StorageConfig;
 use nydus_format::blob::{BlobMetadata, BlobMetadataChunkGroupExtent, BlobMetadataCompressor};
@@ -57,17 +58,27 @@ impl From<&StorageConfig> for CacheOptions {
     }
 }
 
-/// Fail with [`io::ErrorKind::TimedOut`] once a blob-level prefetch deadline
-/// has passed. Checked between batches, so the overshoot is bounded by one
-/// backend request (itself bounded by the HTTP timeout).
-pub(crate) fn check_prefetch_deadline(deadline: Option<Instant>) -> io::Result<()> {
-    match deadline {
-        Some(deadline) if Instant::now() >= deadline => Err(io::Error::new(
+/// Fail once a blob-level prefetch is interrupted, or with
+/// [`io::ErrorKind::TimedOut`] once `elapsed` reaches a non-zero `timeout`.
+/// Checked between batches, so the overshoot is bounded by one backend
+/// request (itself bounded by the HTTP timeout).
+pub(crate) fn check_prefetch(
+    elapsed: Duration,
+    timeout: Duration,
+    interrupt: &AtomicBool,
+) -> io::Result<()> {
+    if interrupt.load(Ordering::Acquire) {
+        return Err(io::Error::other("blob prefetch interrupted"));
+    }
+
+    if !timeout.is_zero() && elapsed >= timeout {
+        return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "blob prefetch timed out",
-        )),
-        _ => Ok(()),
+        ));
     }
+
+    Ok(())
 }
 
 pub use caches::BlobCaches;
@@ -97,9 +108,15 @@ pub trait BlobCache: Send + Sync {
 
     /// Fetch, decode, validate, cache, and mark ready every chunk group of
     /// this blob. Used by blob-level prefetch after a filesystem is mounted.
-    /// Up to `workers` batches are fetched concurrently. Aborts with
-    /// [`io::ErrorKind::TimedOut`] when `deadline` passes between batches.
-    fn prefetch_all(&self, workers: usize, deadline: Option<Instant>) -> io::Result<()>;
+    /// Up to `workers` batches are fetched concurrently. Aborts between
+    /// batches once `interrupt` is raised, or with
+    /// [`io::ErrorKind::TimedOut`] once a non-zero `timeout` elapses.
+    fn prefetch_all(
+        &self,
+        workers: usize,
+        timeout: Duration,
+        interrupt: &AtomicBool,
+    ) -> io::Result<()>;
 
     /// Create (or open) this blob's cache data file sized to the padded
     /// uncompressed address space and return its path. The file mirrors the
@@ -171,7 +188,8 @@ pub trait BlobCache: Send + Sync {
     fn for_each_ondemand_blob_chunk_group(
         &self,
         _workers: usize,
-        _deadline: Option<Instant>,
+        _timeout: Duration,
+        _interrupt: &AtomicBool,
         _skip: &(dyn Fn(&BlobMetadataChunkGroupExtent) -> bool + Sync),
         _cb: &(dyn Fn(&BlobMetadataChunkGroupExtent, &[u8]) -> io::Result<()> + Sync),
     ) -> io::Result<(u64, u64)> {
@@ -198,12 +216,14 @@ pub trait BlobCache: Send + Sync {
     }
 
     /// Acquire the cross-process prefetch lock for this blob, blocking until
-    /// the lock is held. Returns the lock guard (released on drop / process
-    /// exit), or `None` when locking is unavailable or unnecessary — in both
-    /// cases the caller proceeds with the prefetch, merely without the
-    /// cross-process dedup guarantee. Only the blob-level prefetch path takes
-    /// this lock; on-demand reads never wait on it.
-    fn prefetch_lock(&self) -> Option<std::fs::File> {
+    /// the lock is held, a bounded wait no longer than a non-zero `timeout`
+    /// elapses or `interrupt` is raised. Returns the lock guard (released on
+    /// drop / process exit), or `None` when locking is unavailable,
+    /// unnecessary, timed out or interrupted — in which case the caller
+    /// proceeds with the prefetch without the lock (and stops immediately when
+    /// `timeout` expired or `interrupt` is raised). Only the blob-level
+    /// prefetch path takes this lock; on-demand reads never wait on it.
+    fn prefetch_lock(&self, _timeout: Duration, _interrupt: &AtomicBool) -> Option<std::fs::File> {
         None
     }
 

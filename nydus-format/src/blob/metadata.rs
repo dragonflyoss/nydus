@@ -3,6 +3,7 @@
 
 use crate::blob::compressor::BlobMetadataCompressor;
 use crate::blob::digester::BlobMetadataDigester;
+use crate::blob::footer::BlobFooter;
 use crate::erofs::EROFS_BLOCK_SIZE;
 use crate::error::{Context, Error, Result};
 use crate::utils::bytes::{
@@ -17,6 +18,7 @@ use std::fs;
 use std::io::Write;
 use std::marker::PhantomData;
 use std::ops::{Deref, Range};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 /// The `type` field of a table header. Not an enum, since a reader keeps
@@ -792,7 +794,7 @@ impl BlobMetadataChunkGroupExtent {
 }
 
 /// One ChunkLengthTable entry, the byte length of one chunk, never zero.
-/// Every chunk of the blob has one, lone chunks included, in group order.
+/// Every chunk of the blob has one, large chunks included, in group order.
 ///
 /// ```text
 /// offset  size  field
@@ -1069,7 +1071,7 @@ impl BlobMetadataChunkGroupDigest {
 
     /// The digest of a chunk group, BLAKE3 over its `chunks` back to back.
     /// The chunks back to back are the group's uncompressed bytes, so the
-    /// whole payload in one piece gives the same digest, and a lone chunk's
+    /// whole payload in one piece gives the same digest, and a large chunk's
     /// group digest is that chunk's own content digest.
     pub fn from_chunks<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> Self {
         let mut hasher = blake3::Hasher::new();
@@ -1896,6 +1898,20 @@ impl BlobMetadata {
         Self::from_bytes(bytes)
     }
 
+    /// Reads the blob meta of the full blob at `path`, with the same checks
+    /// as [`Self::from_bytes`]; `None` for a raw device blob, which carries
+    /// none.
+    pub fn from_blob_path(path: &Path) -> Result<Option<Self>> {
+        let footer = BlobFooter::from_blob_path(path)?;
+        if footer.is_raw_device() {
+            return Ok(None);
+        }
+
+        let mut bytes = vec![0u8; footer.blob_metadata_size() as usize];
+        fs::File::open(path)?.read_exact_at(&mut bytes, footer.blob_metadata_offset())?;
+        Self::from_bytes(bytes).map(Some)
+    }
+
     /// Writes the serialized metadata verbatim, including tables this reader
     /// does not know.
     pub fn write_to(&self, writer: &mut dyn Write) -> Result<()> {
@@ -1963,7 +1979,7 @@ impl BlobMetadata {
         self.chunk_group_count as usize
     }
 
-    /// Number of chunks, lone chunks included.
+    /// Number of chunks, large chunks included.
     pub fn chunk_count(&self) -> usize {
         self.chunk_count as usize
     }
@@ -2032,7 +2048,7 @@ impl BlobMetadata {
         })
     }
 
-    /// Byte length of chunk `index`, lone chunks included, `None` past
+    /// Byte length of chunk `index`, large chunks included, `None` past
     /// ChunkLengthTable.
     pub fn chunk_length(&self, index: usize) -> Option<u32> {
         if index >= self.chunk_count() {

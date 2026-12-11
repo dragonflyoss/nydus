@@ -9,8 +9,9 @@ use std::io::{self, Read};
 use std::ops::Range;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::Duration;
 
 use nydus_backend::{Backend, RawDeviceFile};
 use nydus_format::utils::SHA256_DIGEST_SIZE;
@@ -55,7 +56,12 @@ impl BlobCache for RawDeviceBlobCache {
     }
 
     /// A raw device holds no chunk groups to warm.
-    fn prefetch_all(&self, _workers: usize, _deadline: Option<Instant>) -> io::Result<()> {
+    fn prefetch_all(
+        &self,
+        _workers: usize,
+        _timeout: Duration,
+        _interrupt: &AtomicBool,
+    ) -> io::Result<()> {
         Ok(())
     }
 
@@ -133,7 +139,9 @@ mod tests {
         assert_eq!(out, &payload[4000..4100]);
         cache.read_at(0, &mut []).unwrap();
         assert!(cache.read_at(8192 - 50, &mut out).is_err());
-        cache.prefetch_all(1, None).unwrap();
+        cache
+            .prefetch_all(1, Duration::ZERO, &AtomicBool::new(false))
+            .unwrap();
         assert!(!cache.is_ondemand());
 
         assert!(cache.is_all_ready());

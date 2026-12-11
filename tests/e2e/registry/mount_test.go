@@ -143,7 +143,7 @@ func (m *registryMount) read(t *testing.T, image *registryImage, rel string) err
 func (m *registryMount) expectFailure(t *testing.T, scope string) {
 	t.Helper()
 	if scope == "all" {
-		m.Daemon.WaitForLog(t, 10*time.Second, "failed to prefetch priority blob")
+		m.Daemon.WaitForLog(t, 10*time.Second, "failed to prefetch blob")
 		assert.Zero(t, m.backendReads(t, "ondemand", "http"))
 		return
 	}

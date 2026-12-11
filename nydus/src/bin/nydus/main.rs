@@ -22,6 +22,7 @@ pub mod merge;
 #[cfg(feature = "nbd")]
 pub mod nbd;
 pub mod optimize;
+pub mod preheat;
 pub mod repack;
 #[cfg(feature = "ublk")]
 pub mod ublk;
@@ -110,6 +111,15 @@ pub enum Command {
     Optimize(optimize::OptimizeCommand),
 
     #[command(
+        name = "preheat",
+        author,
+        version,
+        about = "Download every blob of a nydus image into the local cache",
+        long_about = "Download every blob of a nydus image into the local cache directory without mounting the image, so a later mount reads nothing from the backend. The first blob that fails ends the preheat, and the state file reports the progress and the outcome."
+    )]
+    Preheat(preheat::PreheatCommand),
+
+    #[command(
         name = "fuse",
         author,
         version,
@@ -171,7 +181,8 @@ pub enum Command {
 
 /// Implement the execute for Command.
 impl Command {
-    /// True for the long-running mount services, as opposed to one-shot tools.
+    /// True for mount services and preheat, which run inside the daemon cgroup
+    /// slice and stream blobs over HTTP, as opposed to offline CLI tools.
     fn is_daemon(&self) -> bool {
         !matches!(
             self,
@@ -186,23 +197,24 @@ impl Command {
 
     pub fn execute(self) -> Result<()> {
         match self {
-            Self::Build(cmd) => cmd.execute(),
-            Self::Repack(cmd) => cmd.execute(),
-            Self::Export(cmd) => cmd.execute(),
-            Self::Check(cmd) => cmd.execute(),
-            Self::Merge(cmd) => cmd.execute(),
-            Self::Optimize(cmd) => cmd.execute(),
-            Self::Fuse(cmd) => cmd.execute(),
+            Self::Build(command) => command.execute(),
+            Self::Repack(command) => command.execute(),
+            Self::Export(command) => command.execute(),
+            Self::Check(command) => command.execute(),
+            Self::Merge(command) => command.execute(),
+            Self::Optimize(command) => command.execute(),
+            Self::Preheat(command) => command.execute(),
+            Self::Fuse(command) => command.execute(),
             #[cfg(feature = "ublk")]
-            Self::Ublk(cmd) => cmd.execute(),
+            Self::Ublk(command) => command.execute(),
             #[cfg(feature = "uffd")]
-            Self::Uffd(cmd) => cmd.execute(),
+            Self::Uffd(command) => command.execute(),
             #[cfg(feature = "fanotify")]
-            Self::Fanotify(cmd) => cmd.execute(),
+            Self::Fanotify(command) => command.execute(),
             #[cfg(feature = "nbd")]
-            Self::Nbd(cmd) => cmd.execute(),
+            Self::Nbd(command) => command.execute(),
             #[cfg(feature = "fileio")]
-            Self::Fileio(cmd) => cmd.execute(),
+            Self::Fileio(command) => command.execute(),
         }
     }
 }

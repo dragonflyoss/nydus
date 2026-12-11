@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::marker::PhantomData;
 use std::ops::Range;
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -27,119 +28,86 @@ use super::{
     ChunkGroupReader,
 };
 
-#[derive(Clone)]
-enum FlightResult {
-    Success,
-    Failure {
-        kind: io::ErrorKind,
-        message: Arc<str>,
-        /// Whether the cache file refused the write.
-        cache_write: bool,
-    },
-}
+/// The interval between two attempts to take the prefetch lock.
+const PREFETCH_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
-/// One in-process fill in progress: the leader publishes its result, every
-/// other reader of the same groups waits for it.
-struct Flight {
-    result: Mutex<Option<FlightResult>>,
-    done: Condvar,
-}
+/// The longest wait for the prefetch lock another process holds, after which
+/// the prefetch runs without it.
+const PREFETCH_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
-impl Flight {
-    fn new() -> Self {
-        Self {
-            result: Mutex::new(None),
-            done: Condvar::new(),
-        }
-    }
+/// The most times the prefetch lock file is opened again after cache GC
+/// removed it.
+const MAX_PREFETCH_LOCK_REOPENS: usize = 8;
 
-    /// Notify every waiter of the final result. Idempotent: if a previous call
-    /// (or the Drop guard) already set the result, this is a no-op.
-    fn complete(&self, result: &io::Result<()>) {
-        let mut guard = self.result.lock().unwrap();
-        if guard.is_some() {
-            return;
-        }
-        let result = match result {
-            Ok(()) => FlightResult::Success,
-            Err(err) => FlightResult::Failure {
-                kind: err.kind(),
-                message: Arc::from(err.to_string()),
-                cache_write: CacheWriteFailure::is(err),
-            },
-        };
-        *guard = Some(result);
-        self.done.notify_all();
-    }
+/// The zeros written into the gaps between the chunks of a run.
+static ZERO_BLOCK: [u8; EROFS_BLOCK_SIZE as usize] = [0u8; EROFS_BLOCK_SIZE as usize];
 
-    fn wait(&self) -> io::Result<()> {
-        let mut result = self.result.lock().unwrap();
-        while result.is_none() {
-            result = self.done.wait(result).unwrap();
-        }
-        match result.as_ref().unwrap() {
-            FlightResult::Success => Ok(()),
-            FlightResult::Failure {
-                kind,
-                message,
-                cache_write: true,
-            } => Err(io::Error::new(
-                *kind,
-                CacheWriteFailure(message.to_string()),
-            )),
-            FlightResult::Failure { kind, message, .. } => {
-                Err(io::Error::new(*kind, message.to_string()))
-            }
-        }
-    }
-}
-
-/// The plaintext blob cache: a sparse file mirroring the blob's padded
-/// address space, filled chunk group by chunk group from the backend, with
-/// one ready bit per group shared across the processes using the cache
+/// The blob cache on local disk: a sparse data file mirroring the blob's
+/// padded address space, filled chunk group by chunk group from the backend,
+/// with a ready bit per chunk group shared by the processes using the cache
 /// directory.
+///
+/// ```text
+/// <cache_dir>/<blob>.blob.meta      chunk groups, chunks and digests
+/// <cache_dir>/<blob>.blob.data      chunk group i at its logical range
+/// <cache_dir>/<blob>.group.map      ready bit of chunk group i, its fetch claim at byte i
+/// <cache_dir>/<blob>.prefetch.lock  held by the process prefetching the blob
+/// ```
 pub struct LocalBlobCache {
+    /// The id the backend reads the blob by.
     blob_id: [u8; SHA256_DIGEST_SIZE],
-    /// Device/blob index in the merged image, used to attribute on-demand
-    /// chunk group accesses in the ondemand record.
+
+    /// The index of the blob in the image, which the ondemand record names.
     blob_index: u32,
-    /// One ready bit per chunk group (`.group.map`).
-    chunk_group_map: ChunkGroupMap,
+
+    /// The blob meta.
     blob_metadata: BlobMetadata,
-    /// One flag per chunk group: set once the group has been recorded in the
-    /// ondemand record, so the hot path takes the record lock once per group.
-    recorded_chunk_groups: Box<[AtomicBool]>,
-    cache_data_path: PathBuf,
-    prefetch_lock_path: PathBuf,
-    /// The cache data file, opened with the cache and held for its lifetime.
-    /// Holding it is what keeps the ready bits honest: were the file removed
-    /// and reopened by path, a new empty file would take its place under the
-    /// bits of the old one. A removed file stays readable through this
-    /// descriptor, and [`Self::ensure_data_file_linked`] stops publishing
-    /// readiness into it.
-    cache_file: Arc<File>,
-    backend: Arc<dyn Backend>,
-    ondemand_recorder: Option<Arc<OndemandRecorder>>,
-    /// In-process single flight keyed by group index; one flight covers
-    /// every group of its fetch window.
-    inflight: Mutex<HashMap<usize, Arc<Flight>>>,
-    /// Read-only mapping of the cache data file, created once every group
-    /// is ready. It serves reads by memcpy from the page cache, without
-    /// the pread round-trip per request. Bytes never change after ALL_READY
-    /// latches (rewrites by racing processes are byte-identical).
-    cache_mmap: OnceLock<memmap2::Mmap>,
-    /// Keeps the processes sharing this cache from each fetching the same
-    /// cold group.
+
+    /// The ready bit of each chunk group.
+    chunk_group_map: ChunkGroupMap,
+
+    /// The claims that keep processes from fetching the same chunk group.
     chunk_group_locks: ChunkGroupLocks,
-    /// The options of the image's caches: fetch size, checksum verification.
+
+    /// Whether each chunk group is in the ondemand record, so a read takes the
+    /// record lock once per chunk group.
+    recorded_chunk_groups: Box<[AtomicBool]>,
+
+    /// The path of the data file.
+    data_path: PathBuf,
+
+    /// The data file, held open for the cache's lifetime: a file removed and
+    /// created again at the path would otherwise inherit the ready bits of the
+    /// old one, and [`Self::ensure_data_file_linked`] stops publishing into a
+    /// removed one.
+    data_file: File,
+
+    /// The read-only mapping of the data file, created once every chunk group
+    /// is ready.
+    data_mmap: OnceLock<memmap2::Mmap>,
+
+    /// The path of the prefetch lock file.
+    prefetch_lock_path: PathBuf,
+
+    /// The backend the chunk groups are fetched from.
+    backend: Arc<dyn Backend>,
+
+    /// The ondemand record of the image, if any.
+    ondemand_recorder: Option<Arc<OndemandRecorder>>,
+
+    /// The fill in flight of each chunk group; one fill covers its window.
+    inflight: Mutex<HashMap<usize, Arc<Flight>>>,
+
+    /// The fetch size and checksum options.
     options: CacheOptions,
-    /// Whether reads are served uncached, the cache file refusing writes.
+
+    /// Whether reads are served from the backend, the data file refusing writes.
     uncached: AtomicBool,
 }
 
 impl LocalBlobCache {
-    /// Open the blob's cache under `cache_dir` with `options`, fetching the
-    /// blob metadata as an on-demand read when the directory lacks it.
+    /// Opens the blob's cache under `cache_dir`, fetching the blob meta as an
+    /// on-demand read when the directory lacks it.
     pub fn open(
         blob_id: [u8; SHA256_DIGEST_SIZE],
         blob_index: u32,
@@ -158,8 +126,8 @@ impl LocalBlobCache {
         )
     }
 
-    /// Open the blob's cache, recording reads to `ondemand_recorder` when set
-    /// and attributing the blob metadata fetch a cold open may need to `kind`.
+    /// Opens the blob's cache, recording reads to `ondemand_recorder` and
+    /// fetching a missing blob meta as a `kind` read.
     pub fn open_with_ondemand_recorder(
         blob_id: [u8; SHA256_DIGEST_SIZE],
         blob_index: u32,
@@ -170,29 +138,27 @@ impl LocalBlobCache {
         options: CacheOptions,
     ) -> io::Result<Self> {
         fs::create_dir_all(cache_dir)?;
-
         let hex = hex::encode(backend.full_blob_id(&blob_id)?);
-        let blob_metadata_path = cache_dir.join(format!("{hex}{}", BlobMetadata::SUFFIX));
-        let blob_metadata =
-            load_or_fetch_blob_metadata(blob_id, cache_dir, &blob_metadata_path, &backend, kind)?;
-        let cache_data_path = cache_dir.join(format!("{hex}.blob.data"));
+        let path = |suffix: &str| cache_dir.join(format!("{hex}{suffix}"));
 
-        let group_map_path = cache_dir.join(format!("{hex}.group.map"));
-        let group_map_existed = group_map_path.exists();
+        let blob_metadata = Self::load_or_fetch_blob_metadata(
+            blob_id,
+            cache_dir,
+            &path(BlobMetadata::SUFFIX),
+            &backend,
+            kind,
+        )?;
+        let chunk_group_map_path = path(".group.map");
+        let chunk_group_map_existed = chunk_group_map_path.exists();
         let chunk_group_map =
-            ChunkGroupMap::open(&group_map_path, blob_metadata.chunk_group_count())?;
-        let cache_file = Arc::new(open_cache_data_file(
+            ChunkGroupMap::open(&chunk_group_map_path, blob_metadata.chunk_group_count())?;
+        let data_path = path(".blob.data");
+        let data_file = Self::open_data_file(
             &chunk_group_map,
-            &cache_data_path,
+            &data_path,
             blob_metadata.logical_size(),
-            group_map_existed,
-        )?);
-
-        let prefetch_lock_path = cache_dir.join(format!("{hex}.prefetch.lock"));
-        // Byte `i` of the group map file stands for group `i` in the
-        // cross-process fetch locks; the bytes locked and the bytes the map
-        // stores are unrelated, so no second sidecar is needed.
-        let chunk_group_locks = ChunkGroupLocks::new(group_map_path);
+            chunk_group_map_existed,
+        )?;
         let recorded_chunk_groups = (0..blob_metadata.chunk_group_count())
             .map(|_| AtomicBool::new(false))
             .collect();
@@ -200,104 +166,198 @@ impl LocalBlobCache {
         Ok(Self {
             blob_id,
             blob_index,
-            chunk_group_map,
             blob_metadata,
+            chunk_group_map,
+            // Claim chunk group i by locking byte i of the group map file: the
+            // locked bytes and the stored bits are unrelated.
+            chunk_group_locks: ChunkGroupLocks::new(chunk_group_map_path),
             recorded_chunk_groups,
-            cache_data_path,
-            prefetch_lock_path,
-            cache_file,
+            data_path,
+            data_file,
+            data_mmap: OnceLock::new(),
+            prefetch_lock_path: path(".prefetch.lock"),
             backend,
             ondemand_recorder,
             inflight: Mutex::new(HashMap::new()),
-            cache_mmap: OnceLock::new(),
-            chunk_group_locks,
             options,
             uncached: AtomicBool::new(false),
         })
     }
 
-    /// The blob meta backing this cache (chunk groups, chunks, digests,
-    /// compressor).
+    /// Loads the blob meta kept at `blob_metadata_path`, fetching it from the
+    /// backend as a `kind` read when there is none or it is invalid.
+    fn load_or_fetch_blob_metadata(
+        blob_id: [u8; SHA256_DIGEST_SIZE],
+        cache_dir: &Path,
+        blob_metadata_path: &Path,
+        backend: &Arc<dyn Backend>,
+        kind: ReadKind,
+    ) -> io::Result<BlobMetadata> {
+        // Map the file rather than read it, to keep it in the page cache rather
+        // than private memory.
+        let map_blob_metadata = || {
+            let file = File::open(blob_metadata_path)?;
+
+            // SAFETY: the file is only ever replaced by a rename, never rewritten.
+            let mmap = unsafe { memmap2::Mmap::map(&file)? };
+            BlobMetadata::from_bytes(mmap).map_err(io::Error::other)
+        };
+
+        if blob_metadata_path.is_file() {
+            match map_blob_metadata() {
+                Ok(blob_metadata) => return Ok(blob_metadata),
+                Err(err) => warn!(
+                    "cached blob meta {} is invalid, fetching it again: {err}",
+                    blob_metadata_path.display()
+                ),
+            }
+        }
+
+        // Create the temporary file with O_EXCL, unique among the processes
+        // sharing the directory and removed on an early return.
+        let tmp = tempfile::Builder::new()
+            .prefix(".blob-meta-")
+            .suffix(".tmp")
+            .tempfile_in(cache_dir)?;
+        let blob_metadata = match kind {
+            ReadKind::Ondemand => backend.get_blob_metadata(&blob_id)?,
+            ReadKind::Prefetch => backend.prefetch_blob_metadata(&blob_id)?,
+        };
+        blob_metadata.save(tmp.path()).map_err(io::Error::other)?;
+        BlobMetadata::from_path(tmp.path()).map_err(io::Error::other)?;
+        tmp.persist(blob_metadata_path).map_err(|err| err.error)?;
+
+        map_blob_metadata()
+    }
+
+    /// Opens the data file, first clearing the ready bits of `chunk_group_map`
+    /// when they cannot vouch for its bytes:
+    ///
+    /// - the file is missing: the cache is new, or the bytes the bits name are gone;
+    /// - the file is not the size of the blob's address space;
+    /// - the bits were published in an earlier boot: writeback reaches the disk on
+    ///   no schedule, so a crash may have kept a bit and lost its bytes.
+    ///
+    /// Clearing keeps the bytes: an intact chunk group is checked and published
+    /// again on its next read without a fetch. The checks run again under the
+    /// map's reset lock, so after a restart only the first opener clears the bits,
+    /// and the file is only created under that lock.
+    fn open_data_file(
+        chunk_group_map: &ChunkGroupMap,
+        path: &Path,
+        logical_size: u64,
+        chunk_group_map_existed: bool,
+    ) -> io::Result<File> {
+        let boot_tag = current_boot_tag();
+        let earlier_boot = || boot_tag.is_some_and(|tag| chunk_group_map.boot_tag() != tag);
+        if let DataFile::Sized(file) = DataFile::open(path, logical_size)? {
+            if !earlier_boot() {
+                return Ok(file);
+            }
+        }
+
+        let guard = chunk_group_map.lock_for_reset()?;
+
+        // Check again: another process may have rebuilt the file or cleared the
+        // bits while this one waited.
+        let (file, reason) = match DataFile::open(path, logical_size)? {
+            DataFile::Sized(file) if !earlier_boot() => return Ok(file),
+            DataFile::Sized(file) => (file, "the machine restarted since they were published"),
+            DataFile::Resized(file) => (file, "the cache data file was resized"),
+            DataFile::Missing => (
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(path)?,
+                "the cache data file is missing",
+            ),
+        };
+        guard.reset();
+        file.set_len(logical_size)?;
+        if let Some(tag) = boot_tag {
+            chunk_group_map.set_boot_tag(tag);
+        }
+
+        if chunk_group_map_existed {
+            info!(
+                "cleared the chunk group ready bits of {}: {reason}",
+                path.display()
+            );
+        }
+
+        Ok(file)
+    }
+
+    /// Returns the blob meta: chunk groups, chunks, digests and compressor.
     pub fn blob_metadata(&self) -> &BlobMetadata {
         &self.blob_metadata
     }
 
-    /// Whether chunk group `index` is ready.
-    fn chunk_group_ready(&self, index: usize) -> io::Result<bool> {
-        self.chunk_group_map.is_ready(index)
-    }
-
+    /// Returns chunk group `index` of the blob meta.
     fn chunk_group(&self, index: usize) -> BlobMetadataChunkGroupExtent {
         self.blob_metadata
             .chunk_group(index)
             .expect("chunk group index within the blob meta")
     }
 
-    /// Count the chunk groups of `span` an on-demand read found in the
-    /// cache, with their uncompressed bytes.
-    fn count_chunk_groups(&self, span: Range<usize>) {
+    /// Returns the chunk groups overlapping the bytes `[offset, end)`.
+    fn chunk_groups(&self, offset: u64, end: u64) -> io::Result<Range<usize>> {
+        let index = |offset| {
+            self.blob_metadata.chunk_group_index(offset).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "blob chunk group not found")
+            })
+        };
+
+        Ok(index(offset)?..index(end - 1)? + 1)
+    }
+
+    /// Counts the chunk groups a read found in the cache, with their bytes.
+    fn collect_read_metrics(&self, groups: Range<usize>) {
         let metrics = &self.backend.metrics().cache;
-        for index in span {
+        for index in groups {
             metrics.collect_read_metrics(u64::from(self.chunk_group(index).uncompressed_size()));
         }
     }
 
-    /// The groups overlapping `[offset, end)`, one blob meta lookup per end.
-    fn chunk_group_span(&self, offset: u64, end: u64) -> io::Result<Range<usize>> {
-        let not_found = || io::Error::new(io::ErrorKind::NotFound, "blob chunk group not found");
-        let first = self
-            .blob_metadata
-            .chunk_group_index(offset)
-            .ok_or_else(not_found)?;
-        let last = self
-            .blob_metadata
-            .chunk_group_index(end - 1)
-            .ok_or_else(not_found)?;
-        Ok(first..last + 1)
-    }
-
-    fn cache_file(&self) -> io::Result<Arc<File>> {
-        Ok(self.cache_file.clone())
-    }
-
-    /// Reject work against a cache data file that has been unlinked.
-    ///
-    /// The descriptor keeps an unlinked inode alive, so writes through it
-    /// still succeed — but they land somewhere nobody else can reach, while
-    /// the shared group map goes on advertising those groups as ready. Better
-    /// to stop than to publish readiness for bytes other processes cannot see.
-    fn ensure_data_file_linked(&self, cache_file: &File) -> io::Result<()> {
-        if cache_file.metadata()?.nlink() == 0 {
+    /// Fails when the data file was removed: writes through the descriptor
+    /// still succeed but reach no other process, while the shared ready bits
+    /// would advertise them.
+    fn ensure_data_file_linked(&self) -> io::Result<()> {
+        if self.data_file.metadata()?.nlink() == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
                     "cache data file was removed while in use: {}",
-                    self.cache_data_path.display()
+                    self.data_path.display()
                 ),
             ));
         }
+
         Ok(())
     }
 
-    /// The `[offset, offset+len)` slice of the cache-file mapping when every
-    /// group is ready, `None` when the blob is still filling (callers then
-    /// take the ensure + pread path).
-    fn all_ready_slice(&self, offset: u64, len: usize) -> io::Result<Option<&[u8]>> {
+    /// Returns the bytes `[offset, offset + len)` of the mapped data file once
+    /// every chunk group is ready, `None` before.
+    fn mapped_bytes(&self, offset: u64, len: usize) -> io::Result<Option<&[u8]>> {
         if !self.chunk_group_map.is_all_ready() {
             return Ok(None);
         }
-        let mmap = if let Some(mmap) = self.cache_mmap.get() {
-            mmap
-        } else {
-            let file = self.cache_file()?;
-            // Every group is ready in the shared map, but not necessarily in
-            // this file: a removed one was replaced, and the bits now speak
-            // for its successor.
-            self.ensure_data_file_linked(&file)?;
-            // SAFETY: the mapping is read-only and its bytes are final once
-            // ALL_READY latches; concurrent identical rewrites are benign.
-            let mmap = unsafe { memmap2::MmapOptions::new().map(file.as_ref())? };
-            self.cache_mmap.get_or_init(|| mmap)
+
+        let mmap = match self.data_mmap.get() {
+            Some(mmap) => mmap,
+            None => {
+                // Check the file first: the shared bits may speak for a data
+                // file that replaced this one.
+                self.ensure_data_file_linked()?;
+
+                // SAFETY: the mapping is read-only and its bytes are final once
+                // every chunk group is ready; a racing rewrite writes the same
+                // bytes.
+                let mmap = unsafe { memmap2::MmapOptions::new().map(&self.data_file)? };
+                self.data_mmap.get_or_init(|| mmap)
+            }
         };
         let end = offset
             .checked_add(len as u64)
@@ -308,217 +368,224 @@ impl LocalBlobCache {
                 "blob read beyond cache data file",
             ));
         }
-        self.count_chunk_groups(self.chunk_group_span(offset, end)?);
+
+        self.collect_read_metrics(self.chunk_groups(offset, end)?);
         Ok(Some(&mmap[offset as usize..end as usize]))
     }
 
-    /// Record an on-demand access to chunk group `index` in the recorder the
-    /// cache was opened with, the image's own; a cache opened without one
-    /// records nothing.
-    fn record_chunk_group_access(&self, index: usize) {
-        if let Some(recorder) = self.ondemand_recorder.as_ref() {
-            recorder.record_chunk_group_access(self.blob_index, index as u32);
-        }
-    }
-
-    /// Record every chunk group overlapping `[offset, offset + len)` in the
-    /// ondemand record, once each, hit or miss: the record names what the
-    /// workload read, not what a fetch pulled or what was already cached.
-    /// Runs ahead of the all-ready fast paths; ranges an invalid read would
-    /// reject are left to the read itself.
+    /// Records each chunk group overlapping `[offset, offset + len)` in the
+    /// ondemand record once, hit or miss, as the record names what the
+    /// workload read. A range the read rejects is left to the read.
     fn record_ondemand_range(&self, offset: u64, len: usize) {
-        if self.recorded_chunk_groups.is_empty() || len == 0 {
-            return;
-        }
-        let Some(end) = offset.checked_add(len as u64) else {
+        let Some(recorder) = self.ondemand_recorder.as_ref() else {
             return;
         };
-        let Ok(span) = self.chunk_group_span(offset, end) else {
+        let Some(end) = offset.checked_add(len as u64).filter(|_| len > 0) else {
             return;
         };
-        for index in span {
+        let Ok(groups) = self.chunk_groups(offset, end) else {
+            return;
+        };
+
+        for index in groups {
             if !self.recorded_chunk_groups[index].swap(true, Ordering::Relaxed) {
-                self.record_chunk_group_access(index);
+                recorder.record_chunk_group_access(self.blob_index, index as u32);
             }
         }
     }
 
-    /// Ensure every group overlapping `[offset, end)` is decoded into the
-    /// cache file. A missed group is fetched together with the groups of its
-    /// fetch-size cell.
-    fn ensure_chunk_groups(&self, offset: u64, end: u64, cache_file: &File) -> io::Result<()> {
-        for index in self.chunk_group_span(offset, end)? {
-            if self.chunk_group_ready(index)? {
-                self.count_chunk_groups(index..index + 1);
+    /// Fills every chunk group overlapping `[offset, offset + len)` into the
+    /// data file, a missed one with its window.
+    fn ensure_bytes(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.ensure_data_file_linked()?;
+        let end = offset.checked_add(len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "blob read range overflow")
+        })?;
+        if end > self.blob_metadata.logical_size() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "blob read range beyond the blob",
+            ));
+        }
+
+        let groups = self.chunk_groups(offset, end)?;
+        if self.chunk_group_map.is_all_ready() {
+            self.collect_read_metrics(groups);
+            return Ok(());
+        }
+
+        for index in groups {
+            if self.chunk_group_map.is_ready(index)? {
+                self.collect_read_metrics(index..index + 1);
             } else {
-                self.ensure_chunk_group_window(index, cache_file)?;
+                self.fill_window(index)?;
             }
         }
+
         Ok(())
     }
 
-    /// The window a miss on group `first` fetches: the groups whose encoded
-    /// payloads overlap the fetch-size cell of the data region that holds
-    /// `first`'s payload start, trimmed at groups that are ready or already
-    /// in flight (so a cell is fetched whole, but never re-fetched). Cells
-    /// are aligned, so concurrent misses in one cell plan the same window
-    /// and the later ones join the first flight instead of starting an
-    /// overlapping read. A zero fetch size is the missed group alone. Called
-    /// with the inflight map locked so the plan and its registration are one
-    /// step.
-    fn plan_chunk_group_window(
+    /// Returns the window a miss on chunk group `first` fetches: the chunk
+    /// groups whose payloads overlap the aligned fetch-size cell holding the
+    /// start of `first`'s payload, cut at a chunk group that is ready or in
+    /// flight. Misses in one cell plan the same window and join one fill; a
+    /// zero fetch size fetches `first` alone. Called with `inflight` locked.
+    ///
+    /// ```text
+    /// payloads   |-------- cell 0 --------|-------- cell 1 --------|
+    ///            [ 0 ][   1   ][  2  ][    3    ][ 4 ][   5   ]
+    /// miss on 1  window 0..4: 0, 1 and 2 start in cell 0, 3 ends in it
+    /// ```
+    fn plan_window(
         &self,
         first: usize,
         inflight: &HashMap<usize, Arc<Flight>>,
     ) -> io::Result<Range<usize>> {
-        let budget = self.options.fetch_size;
-        if budget == 0 {
+        let fetch_size = self.options.fetch_size;
+        if fetch_size == 0 {
             return Ok(first..first + 1);
         }
-        let cell_start = self.chunk_group(first).compressed_offset() / budget * budget;
-        let cell_end = cell_start + budget;
-        let blocked = |index: usize| -> io::Result<bool> {
-            Ok(inflight.contains_key(&index) || self.chunk_group_ready(index)?)
+
+        let cell_start = self.chunk_group(first).compressed_offset() / fetch_size * fetch_size;
+        let cell_end = cell_start + fetch_size;
+        let taken = |index: usize| -> io::Result<bool> {
+            Ok(inflight.contains_key(&index) || self.chunk_group_map.is_ready(index)?)
         };
+
         let mut start = first;
         while start > 0
             && self.chunk_group(start - 1).compressed_range().end > cell_start
-            && !blocked(start - 1)?
+            && !taken(start - 1)?
         {
             start -= 1;
         }
+
         let mut end = first + 1;
-        while end < self.blob_metadata.chunk_group_count() {
-            if self.chunk_group(end).compressed_offset() >= cell_end || blocked(end)? {
-                break;
-            }
+        while end < self.blob_metadata.chunk_group_count()
+            && self.chunk_group(end).compressed_offset() < cell_end
+            && !taken(end)?
+        {
             end += 1;
         }
+
         Ok(start..end)
     }
 
-    /// Fill group `first` (and its window) into the cache file, joining an
-    /// in-flight fill that already covers it.
-    fn ensure_chunk_group_window(&self, first: usize, cache_file: &File) -> io::Result<()> {
+    /// Fills chunk group `first` and its window into the data file, or waits
+    /// for the fill in flight that covers it.
+    fn fill_window(&self, first: usize) -> io::Result<()> {
         let (flight, window) = {
             let mut inflight = self.inflight.lock().unwrap();
-            if let Some(flight) = inflight.get(&first) {
-                let flight = flight.clone();
+            if let Some(flight) = inflight.get(&first).cloned() {
                 drop(inflight);
                 return flight.wait();
             }
-            let window = self.plan_chunk_group_window(first, &inflight)?;
+
+            let window = self.plan_window(first, &inflight)?;
             let flight = Arc::new(Flight::new());
-            for key in window.clone() {
-                inflight.insert(key, flight.clone());
+            for index in window.clone() {
+                inflight.insert(index, flight.clone());
             }
+
             (flight, window)
         };
-        // The guard unblocks every follower with an error and frees the
-        // inflight slots even when the fill panics; without it a panic in the
-        // fetch would leave followers stuck in `flight.wait()` forever.
         let _guard = LeaderGuard {
             flight: flight.clone(),
-            keys: window.clone(),
+            groups: window.clone(),
             inflight: &self.inflight,
         };
 
-        let result = (|| {
-            // Followers of this flight wait for every group of the window,
-            // not only `first`: prefetch or a peer process may have
-            // published `first` alone since the miss, so the fill is only
-            // skipped once the whole window is ready.
-            if self.chunk_group_map.is_range_ready(window.clone())? {
-                self.count_chunk_groups(first..first + 1);
-                return Ok(());
-            }
-            // Claim the window across the processes sharing this cache. The
-            // in-process flight above already left a single leader per
-            // group, which is what makes the descriptor-owned lock
-            // meaningful here. The claim spans the whole window rather than
-            // `first` alone: a peer missing a neighbouring group of the same
-            // cell plans the same window, and would otherwise fetch it too.
-            // Whoever waited usually finds the groups published on the way
-            // out, so the trim below is what removes the duplicate backend
-            // traffic.
-            let _claim = self.chunk_group_locks.acquire(window.clone());
-            let window = self.trim_ready(window)?;
-            if window.is_empty() {
-                self.count_chunk_groups(first..first + 1);
-                return Ok(());
-            }
-            // Groups whose bytes survived in the cache file (their bits were
-            // cleared after a restart) are verified and published as they
-            // are; only the rest is fetched.
-            self.adopt_intact_groups(window.clone(), cache_file)?;
-            let mut buffers = ChunkGroupBuffers::default();
-            if !self.fill_unready_groups(window, ReadKind::Ondemand, &mut buffers, cache_file)? {
-                self.count_chunk_groups(first..first + 1);
-            }
-            Ok(())
-        })();
-
-        // complete() is idempotent: the guard's Drop then no-ops.
+        let result = self.lead_window(first, window);
         flight.complete(&result);
         result
     }
 
-    /// `groups` without the published groups at either end, so a window
-    /// another reader or process has partly covered costs only the bytes
-    /// still missing, and one fully covered costs no backend read at all.
-    fn trim_ready(&self, groups: Range<usize>) -> io::Result<Range<usize>> {
-        let mut start = groups.start;
-        let mut end = groups.end;
-        while start < end && self.chunk_group_ready(start)? {
-            start += 1;
+    /// Fills `window` as the leader of its fill: claims it across processes,
+    /// skips what others published, adopts the intact chunk groups and fetches
+    /// the rest.
+    fn lead_window(&self, first: usize, window: Range<usize>) -> io::Result<()> {
+        // Skip only a whole ready window: a prefetch or another process may
+        // have published `first` alone since the miss, and the waiters need
+        // every chunk group of the window.
+        if self.chunk_group_map.is_range_ready(window.clone())? {
+            self.collect_read_metrics(first..first + 1);
+            return Ok(());
         }
-        while end > start && self.chunk_group_ready(end - 1)? {
-            end -= 1;
+
+        // Claim the window across processes. Another process missing a chunk
+        // group of the same cell plans the same window, waits here and finds
+        // it published.
+        let _claim = self.chunk_group_locks.acquire(window.clone());
+        let window = self.trim_ready(window)?;
+        if window.is_empty() {
+            self.collect_read_metrics(first..first + 1);
+            return Ok(());
         }
-        Ok(start..end)
+
+        self.adopt_intact(window.clone())?;
+        let mut buffers = ChunkGroupBuffers::default();
+        if !self.fill_unready(window, ReadKind::Ondemand, &mut buffers)? {
+            self.collect_read_metrics(first..first + 1);
+        }
+
+        Ok(())
     }
 
-    /// Fetch and decode one prefetch batch, trimmed to the groups no other
-    /// reader or process has published yet; groups whose bytes are intact in
-    /// the cache file are published without a fetch.
-    fn prefetch_batch(&self, batch: Range<usize>, cache_file: &File) -> io::Result<()> {
+    /// Returns `groups` without the ready chunk groups at either end.
+    fn trim_ready(&self, mut groups: Range<usize>) -> io::Result<Range<usize>> {
+        while groups.start < groups.end && self.chunk_group_map.is_ready(groups.start)? {
+            groups.start += 1;
+        }
+
+        while groups.end > groups.start && self.chunk_group_map.is_ready(groups.end - 1)? {
+            groups.end -= 1;
+        }
+
+        Ok(groups)
+    }
+
+    /// Prefetches the chunk groups of `batch` that are not ready, adopting the
+    /// intact ones and fetching the rest.
+    fn prefetch_batch(&self, batch: Range<usize>) -> io::Result<()> {
         let batch = self.trim_ready(batch)?;
         if batch.is_empty() {
             return Ok(());
         }
-        self.adopt_intact_groups(batch.clone(), cache_file)?;
 
-        // Fresh buffers per batch, so a worker never holds the largest group it has seen.
+        self.adopt_intact(batch.clone())?;
+
+        // Take fresh buffers per batch, so a worker never keeps the largest
+        // chunk group it saw.
         let mut buffers = ChunkGroupBuffers::default();
-        self.fill_unready_groups(batch, ReadKind::Prefetch, &mut buffers, cache_file)?;
+        self.fill_unready(batch, ReadKind::Prefetch, &mut buffers)?;
         Ok(())
     }
 
-    /// One backend read for the groups of `window`: the reader of its groups
-    /// and a decode scratch the size of the group span.
-    fn fetch_window<'b>(
+    /// Sends one backend read for the payloads of `groups`, returning their
+    /// reader and a decode scratch.
+    fn fetch<'b>(
         &self,
-        window: &Range<usize>,
+        groups: &Range<usize>,
         kind: ReadKind,
         buffers: &'b mut ChunkGroupBuffers,
     ) -> io::Result<(ChunkGroupReader<'b>, &'b mut [u8])> {
-        let head = self.chunk_group(window.start);
-        let tail = self.chunk_group(window.end - 1);
-        let range = head.compressed_offset()..tail.compressed_range().end;
+        let range = self.chunk_group(groups.start).compressed_offset()
+            ..self.chunk_group(groups.end - 1).compressed_range().end;
         let len = usize::try_from(range.end - range.start)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "fetch size exceeds usize"))?;
-        let decoded_len = self.blob_metadata.max_bytes_per_chunk_group() as usize;
-        let (encoded, decoded) = buffers.split(decoded_len)?;
+        let (encoded, decoded) =
+            buffers.split(self.blob_metadata.max_bytes_per_chunk_group() as usize)?;
         let stream = match kind {
             ReadKind::Ondemand => self.backend.get(&self.blob_id, range.start, len)?,
             ReadKind::Prefetch => self.backend.prefetch(&self.blob_id, range.start, len)?,
         };
+
         Ok((ChunkGroupReader::new(stream, range, encoded), decoded))
     }
 
-    /// Decode and validate `group` off the stream; a stored-plain group
+    /// Decodes and validates `group` off `reader`: an uncompressed chunk group
     /// borrows its bytes, a compressed one decodes into `decoded`.
-    fn decode_group<'p>(
+    fn decode_chunk_group<'p>(
         &self,
         group: &BlobMetadataChunkGroupExtent,
         reader: &'p mut ChunkGroupReader<'_>,
@@ -531,39 +598,38 @@ impl LocalBlobCache {
             reader.decode_into(&self.blob_metadata, group, decoded)?;
             decoded
         };
+
         validate_decoded_chunk_group(group, payload, self.options.skip_verify_checksums)?;
         Ok(payload)
     }
 
-    /// One backend read for the groups of `window`; each missing group is
-    /// decoded, validated, written and published as its bytes arrive.
-    fn fill_chunk_group_window(
+    /// Fetches `groups` in one backend read and writes each chunk group that is
+    /// still not ready as its bytes arrive.
+    fn fill_groups(
         &self,
-        window: Range<usize>,
+        groups: Range<usize>,
         kind: ReadKind,
         buffers: &mut ChunkGroupBuffers,
-        cache_file: &File,
     ) -> io::Result<()> {
-        let (mut reader, decoded) = self.fetch_window(&window, kind, buffers)?;
+        let (mut reader, decoded) = self.fetch(&groups, kind, buffers)?;
         let metrics = &self.backend.metrics().cache;
-        for index in window {
-            // Another process may have filled a group of the window since
-            // it was planned; the leader's own group was re-checked under
-            // the claim, so this only costs a bit test.
-            if self.chunk_group_ready(index)? {
+        for index in groups {
+            // Skip a chunk group another process published since the plan.
+            if self.chunk_group_map.is_ready(index)? {
                 continue;
             }
+
             let group = self.chunk_group(index);
             let payload = self
-                .decode_group(&group, &mut reader, decoded)
+                .decode_chunk_group(&group, &mut reader, decoded)
                 .inspect_err(|err| {
-                    // Only a malformed group is a failed write.
+                    // Count only a malformed chunk group as a failed write.
                     if err.kind() == io::ErrorKind::InvalidData {
                         metrics
                             .collect_write_failure_metrics(kind.into(), write_failure_reason(err))
                     }
                 })?;
-            self.write_chunk_group(&group, payload, cache_file)
+            self.write_chunk_group(&group, payload)
                 .inspect(|()| {
                     metrics.collect_write_finished_metrics(
                         kind.into(),
@@ -574,45 +640,121 @@ impl LocalBlobCache {
                     metrics.collect_write_failure_metrics(kind.into(), write_failure_reason(err))
                 })?;
         }
+
         Ok(())
     }
 
-    /// Fetch one ondemand-blob batch, trimmed at the groups `skip` accepts,
-    /// and hand every decoded group to `cb`. A group that fails to decode
-    /// or validate is logged and skipped; `cb` errors abort the stream.
-    fn stream_ondemand_blob_batch(
+    /// Fetches the chunk groups of `groups` that are not ready, one backend
+    /// read per run of them. Returns whether anything was fetched.
+    fn fill_unready(
         &self,
-        batch: Range<usize>,
+        groups: Range<usize>,
+        kind: ReadKind,
+        buffers: &mut ChunkGroupBuffers,
+    ) -> io::Result<bool> {
+        let mut fetched = false;
+        let mut index = groups.start;
+        while index < groups.end {
+            if self.chunk_group_map.is_ready(index)? {
+                index += 1;
+                continue;
+            }
+
+            // Look for the end of the run from the next chunk group: the first
+            // may have been published since, which would leave the run empty.
+            let start = index;
+            index += 1;
+            while index < groups.end && !self.chunk_group_map.is_ready(index)? {
+                index += 1;
+            }
+
+            self.fill_groups(start..index, kind, buffers)?;
+            fetched = true;
+        }
+
+        Ok(fetched)
+    }
+
+    /// Publishes the chunk groups of `groups` that are not ready but intact in
+    /// the data file, as after a restart cleared the ready bits; one that fails
+    /// the check is left to be fetched.
+    fn adopt_intact(&self, groups: Range<usize>) -> io::Result<()> {
+        for index in groups {
+            if self.chunk_group_map.is_ready(index)? {
+                continue;
+            }
+
+            let group = self.chunk_group(index);
+            let range = group.logical_range();
+            if !self.may_hold_data(&range) {
+                continue;
+            }
+
+            let mut bytes = vec![0u8; group.logical_size() as usize];
+            self.data_file.read_exact_at(&mut bytes, range.start)?;
+            if cached_chunk_group_is_intact(&self.blob_metadata, &group, &bytes) {
+                self.ensure_data_file_linked()?;
+                self.chunk_group_map.set_ready(index)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns whether the data file may hold data in `range`, so a chunk group
+    /// never written, all hole, needs no read back. A wrong answer costs one
+    /// check or one fetch, never wrong bytes; without `SEEK_DATA` every range
+    /// may hold data.
+    fn may_hold_data(&self, range: &Range<u64>) -> bool {
+        let Ok(start) = libc::off_t::try_from(range.start) else {
+            return true;
+        };
+
+        // SAFETY: lseek takes no pointers. The file offset it moves is unused,
+        // as the data file is only read and written at explicit offsets.
+        let data = unsafe { libc::lseek(self.data_file.as_raw_fd(), start, libc::SEEK_DATA) };
+        if data < 0 {
+            return io::Error::last_os_error().raw_os_error() != Some(libc::ENXIO);
+        }
+
+        (data as u64) < range.end
+    }
+
+    /// Streams `batch` of an ondemand blob without the chunk groups at either
+    /// end that `skip` accepts, handing each decoded chunk group to `cb`. A
+    /// malformed chunk group is logged and skipped; an error of `cb` stops the
+    /// stream. Returns the bytes read and the chunk groups skipped as malformed.
+    fn stream_batch(
+        &self,
+        mut batch: Range<usize>,
         skip: &(dyn Fn(&BlobMetadataChunkGroupExtent) -> bool + Sync),
         cb: &(dyn Fn(&BlobMetadataChunkGroupExtent, &[u8]) -> io::Result<()> + Sync),
     ) -> io::Result<(u64, u64)> {
-        let mut start = batch.start;
-        let mut end = batch.end;
-        while start < end && skip(&self.chunk_group(start)) {
-            start += 1;
+        while batch.start < batch.end && skip(&self.chunk_group(batch.start)) {
+            batch.start += 1;
         }
-        while end > start && skip(&self.chunk_group(end - 1)) {
-            end -= 1;
+
+        while batch.end > batch.start && skip(&self.chunk_group(batch.end - 1)) {
+            batch.end -= 1;
         }
-        if start == end {
+
+        if batch.is_empty() {
             return Ok((0, 0));
         }
-        let range = self.chunk_group(start).compressed_offset()
-            ..self.chunk_group(end - 1).compressed_range().end;
 
-        // Fresh buffers per batch, so a worker never holds the largest group it has seen.
+        // Take fresh buffers per batch, so a worker never keeps the largest
+        // chunk group it saw.
         let mut buffers = ChunkGroupBuffers::default();
-        let (mut reader, decoded) =
-            self.fetch_window(&(start..end), ReadKind::Prefetch, &mut buffers)?;
+        let (mut reader, decoded) = self.fetch(&batch, ReadKind::Prefetch, &mut buffers)?;
         let mut failed = 0;
-        for index in start..end {
+        for index in batch.clone() {
             let group = self.chunk_group(index);
             if skip(&group) {
                 continue;
             }
-            match self.decode_group(&group, &mut reader, decoded) {
+
+            match self.decode_chunk_group(&group, &mut reader, decoded) {
                 Ok(payload) => cb(&group, payload)?,
-                // Skip a malformed group.
                 Err(err) if err.kind() == io::ErrorKind::InvalidData => {
                     failed += 1;
                     self.backend.metrics().cache.collect_write_failure_metrics(
@@ -627,228 +769,161 @@ impl LocalBlobCache {
                 Err(err) => return Err(err),
             }
         }
-        Ok((range.end - range.start, failed))
+
+        let bytes = self.chunk_group(batch.end - 1).compressed_range().end
+            - self.chunk_group(batch.start).compressed_offset();
+        Ok((bytes, failed))
     }
 
-    /// Run `job` over `batches` in blob order, sequentially or through a
-    /// pool of `workers` threads; the deadline is checked before every batch
-    /// and the first error stops every worker after its current batch.
+    /// Runs `job` over `batches` in blob order on up to `workers` threads,
+    /// checking `timeout` and `interrupt` before each batch. The first error
+    /// stops every worker after its current batch.
     fn run_batches(
         &self,
         batches: &[Range<usize>],
         workers: usize,
-        deadline: Option<Instant>,
+        timeout: Duration,
+        interrupt: &AtomicBool,
         job: &(dyn Fn(&Range<usize>) -> io::Result<()> + Sync),
     ) -> io::Result<()> {
+        let start = Instant::now();
         if workers <= 1 || batches.len() == 1 {
             for batch in batches {
-                super::check_prefetch_deadline(deadline)?;
+                super::check_prefetch(start.elapsed(), timeout, interrupt)?;
                 job(batch)?;
             }
+
             return Ok(());
         }
+
         let next = AtomicUsize::new(0);
         let failure: Mutex<Option<io::Error>> = Mutex::new(None);
         thread::scope(|scope| {
             for _ in 0..workers.min(batches.len()) {
-                scope.spawn(|| loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    if index >= batches.len() {
-                        break;
-                    }
-                    let result = super::check_prefetch_deadline(deadline)
-                        .and_then(|()| job(&batches[index]));
-                    if let Err(err) = result {
-                        let mut slot = failure.lock().unwrap_or_else(|e| e.into_inner());
-                        if slot.is_none() {
-                            *slot = Some(err);
+                scope.spawn(|| {
+                    while let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let result = super::check_prefetch(start.elapsed(), timeout, interrupt)
+                            .and_then(|()| job(batch));
+                        if let Err(err) = result {
+                            failure.lock().unwrap().get_or_insert(err);
+                            next.store(batches.len(), Ordering::Relaxed);
+                            break;
                         }
-                        next.store(batches.len(), Ordering::Relaxed);
-                        break;
                     }
                 });
             }
         });
-        match failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+
+        failure.into_inner().unwrap().map_or(Ok(()), Err)
     }
 
-    /// Scatter a validated decoded group into the cache file and publish it.
+    /// Writes the validated `payload` of `group` at its chunks' offsets in the
+    /// data file and publishes the chunk group.
     fn write_chunk_group(
         &self,
         group: &BlobMetadataChunkGroupExtent,
         payload: &[u8],
-        cache_file: &File,
     ) -> io::Result<()> {
-        self.ensure_data_file_linked(cache_file)?;
+        self.ensure_data_file_linked()?;
         let chunks = group
             .chunks(&self.blob_metadata, payload)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        let mut batch = ScatterBatch::new(cache_file);
+        let mut writer = ChunkWriter::new(&self.data_file);
         chunks
             .into_iter()
-            .try_for_each(|(offset, bytes)| batch.push(offset, bytes))
-            .and_then(|()| batch.flush())
+            .try_for_each(|(offset, bytes)| writer.push(offset, bytes))
+            .and_then(|()| writer.flush())
             .map_err(|err| {
                 io::Error::new(
                     err.kind(),
                     CacheWriteFailure(format!("failed to write the cache file: {err}")),
                 )
             })?;
-        self.ensure_data_file_linked(cache_file)?;
+
+        // Check again: the file may have been removed during the write.
+        self.ensure_data_file_linked()?;
         self.chunk_group_map.set_ready(group.index() as usize)
     }
 
-    /// Reads `[offset, offset + dst.len())` without writing the cache file:
-    /// the groups in it from the file, the others from the backend.
-    fn read_past_cache(&self, offset: u64, dst: &mut [u8], cache_file: &File) -> io::Result<()> {
+    /// Reads `[offset, offset + dst.len())` without writing the data file: the
+    /// ready chunk groups from the file, the others from the backend.
+    fn read_uncached(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
         let end = offset + dst.len() as u64;
-        // The padding between the chunks of a fetched group reads as zeros.
+
+        // Zero the padding between the chunks of a fetched chunk group.
         dst.fill(0);
         let mut buffers = ChunkGroupBuffers::default();
-        for index in self.chunk_group_span(offset, end)? {
+        for index in self.chunk_groups(offset, end)? {
             let group = self.chunk_group(index);
-            if self.chunk_group_ready(index)? {
-                let span = group.logical_range();
-                let start = span.start.max(offset);
-                let stop = span.end.min(end);
-                cache_file.read_exact_at(
+            if self.chunk_group_map.is_ready(index)? {
+                let range = group.logical_range();
+                let start = range.start.max(offset);
+                let stop = range.end.min(end);
+                self.data_file.read_exact_at(
                     &mut dst[(start - offset) as usize..(stop - offset) as usize],
                     start,
                 )?;
                 continue;
             }
+
             let (mut reader, decoded) =
-                self.fetch_window(&(index..index + 1), ReadKind::Ondemand, &mut buffers)?;
-            let payload = self.decode_group(&group, &mut reader, decoded)?;
+                self.fetch(&(index..index + 1), ReadKind::Ondemand, &mut buffers)?;
+            let payload = self.decode_chunk_group(&group, &mut reader, decoded)?;
             copy_group_chunks(&self.blob_metadata, &group, payload, offset, dst)?;
         }
+
         Ok(())
     }
 
-    /// Ensure every group overlapping `[offset, offset + len)` is decoded and
-    /// written to the cache file. Shared by `read_at` and `ensure_range`.
-    fn ensure_byte_range(&self, offset: u64, len: u64, cache_file: &File) -> io::Result<()> {
-        self.ensure_data_file_linked(cache_file)?;
-        let end = offset.checked_add(len).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "blob read range overflow")
-        })?;
-        if end > self.blob_metadata.logical_size() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "blob read range beyond the blob",
-            ));
-        }
-
-        // Fast path: the sticky all-ready flag says every group is already
-        // decoded into the cache file, so skip the per-group walk entirely.
-        if self.chunk_group_map.is_all_ready() {
-            self.count_chunk_groups(self.chunk_group_span(offset, end)?);
-            return Ok(());
-        }
-
-        self.ensure_chunk_groups(offset, end, cache_file)
-    }
-
-    /// Publish the groups of `groups` that are not ready but whose bytes are
-    /// intact in the cache file, which is how a cache whose ready bits were
-    /// cleared after a restart is reused without a fetch. A group is read
-    /// back only when the file may hold data in its span; one that fails the
-    /// check is left for the caller to fetch. Publishing is idempotent and
-    /// only follows a successful check, so callers need no lock for
-    /// correctness: the window claim merely keeps peers from repeating it.
-    fn adopt_intact_groups(&self, groups: Range<usize>, cache_file: &File) -> io::Result<()> {
-        for index in groups {
-            if self.chunk_group_ready(index)? {
-                continue;
-            }
-            let group = self.chunk_group(index);
-            let span = group.logical_range();
-            if !may_hold_data(cache_file, &span) {
-                continue;
-            }
-            let mut bytes = vec![0u8; group.logical_size() as usize];
-            cache_file.read_exact_at(&mut bytes, span.start)?;
-            if cached_chunk_group_is_intact(&self.blob_metadata, &group, &bytes) {
-                self.ensure_data_file_linked(cache_file)?;
-                self.chunk_group_map.set_ready(index)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Fetch the groups of `groups` that are still not ready, one backend
-    /// read per run of consecutive unready groups. Returns whether anything
-    /// was fetched.
-    fn fill_unready_groups(
-        &self,
-        groups: Range<usize>,
-        kind: ReadKind,
-        buffers: &mut ChunkGroupBuffers,
-        cache_file: &File,
-    ) -> io::Result<bool> {
-        let mut fetched = false;
-        let mut index = groups.start;
-        while index < groups.end {
-            if self.chunk_group_ready(index)? {
-                index += 1;
-                continue;
-            }
-            // Look for the end of the run from the next group: reading the bit
-            // of `start` again may find it published since, and the run empty.
-            let start = index;
-            index += 1;
-            while index < groups.end && !self.chunk_group_ready(index)? {
-                index += 1;
-            }
-            self.fill_chunk_group_window(start..index, kind, buffers, cache_file)?;
-            fetched = true;
-        }
-        Ok(fetched)
+    /// Opens the prefetch lock file, creating it, `None` when it cannot be
+    /// opened.
+    fn open_prefetch_lock(&self) -> Option<File> {
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&self.prefetch_lock_path)
+            .inspect_err(|err| {
+                warn!(
+                    "failed to open prefetch lock {}: {err} (prefetching without cross-process lock)",
+                    self.prefetch_lock_path.display()
+                )
+            })
+            .ok()
     }
 }
 
 impl BlobCache for LocalBlobCache {
-    fn prefetch_all(&self, workers: usize, deadline: Option<Instant>) -> io::Result<()> {
-        if self.blob_metadata.chunk_group_count() == 0 {
-            return Ok(());
-        }
-        // Fast path: another process (or an earlier run) already decoded
-        // every group; skip the batch planning and per-group readiness scan.
-        if self.chunk_group_map.is_all_ready() {
+    fn prefetch_all(
+        &self,
+        workers: usize,
+        timeout: Duration,
+        interrupt: &AtomicBool,
+    ) -> io::Result<()> {
+        // Skip a blob another process or an earlier run filled.
+        if self.blob_metadata.chunk_group_count() == 0 || self.chunk_group_map.is_all_ready() {
             return Ok(());
         }
 
-        let cache_file = self.cache_file()?;
-        // Prefetch writes the bulk of the cache, so it is worth one stat to
-        // make sure the file it fills is still the one other processes read.
-        self.ensure_data_file_linked(&cache_file)?;
+        // Check the data file once, as the prefetch writes most of it.
+        self.ensure_data_file_linked()?;
 
-        // Prefetch owns its decode buffers and takes no group locks, so it
-        // never blocks on-demand reads. The chunk group map is atomic and
-        // `set_ready` is idempotent, so racing with a read at worst decodes
-        // the same group twice into identical bytes at the same cache offset.
-        // Batches follow the on-demand fetch size so both paths issue
-        // backend reads of the same size; a zero fetch size reads group by
-        // group. With several workers the first batches are single groups,
-        // so the head of a blob lands in the first round trip instead of
-        // behind a full batch.
+        // Fetch batches of the on-demand fetch size, the first ones single
+        // chunk groups when several workers run, so the head of the blob lands
+        // in the first round trip. Prefetch takes no fetch claims and never
+        // blocks an on-demand read; racing one at worst fetches a chunk group
+        // twice and writes the same bytes.
         let workers = workers.max(1);
         let ramp = if workers > 1 { workers } else { 0 };
         let batches = plan_prefetch_batches(&self.blob_metadata, self.options.fetch_size, ramp);
-        self.run_batches(&batches, workers, deadline, &|batch| {
-            self.prefetch_batch(batch.clone(), cache_file.as_ref())
+        self.run_batches(&batches, workers, timeout, interrupt, &|batch| {
+            self.prefetch_batch(batch.clone())
         })?;
 
-        // A successful full prefetch means every group is now ready (decoded
-        // here or observed ready from another process), so guarantee the
-        // sticky ALL_READY flag is latched before returning. set_ready
-        // normally latches it through the shared ready counter, but a
-        // historical writer crash between its bit and counter updates leaves
-        // the counter short forever; the authoritative bitmap scan inside
-        // latch_all_ready() latches the flag regardless.
+        // Latch every chunk group ready from the bitmap: a writer that crashed
+        // between its bit and the ready count leaves the count short.
         self.chunk_group_map.latch_all_ready();
         Ok(())
     }
@@ -857,20 +932,19 @@ impl BlobCache for LocalBlobCache {
         if dst.is_empty() {
             return Ok(());
         }
-        self.record_ondemand_range(offset, dst.len());
 
-        if let Some(mapped) = self.all_ready_slice(offset, dst.len())? {
-            dst.copy_from_slice(mapped);
+        self.record_ondemand_range(offset, dst.len());
+        if let Some(bytes) = self.mapped_bytes(offset, dst.len())? {
+            dst.copy_from_slice(bytes);
             return Ok(());
         }
 
-        let cache_file = self.cache_file()?;
-        match self.ensure_byte_range(offset, dst.len() as u64, cache_file.as_ref()) {
-            // The cache file mirrors the padded address space, so once the
-            // covering groups are decoded the absolute offset indexes straight
-            // into it for a single contiguous read.
-            Ok(()) => cache_file.as_ref().read_exact_at(dst, offset),
-            // Serve the read from the backend when the cache file refuses the write.
+        match self.ensure_bytes(offset, dst.len() as u64) {
+            // Read the data file at the offset, as it mirrors the padded
+            // address space.
+            Ok(()) => self.data_file.read_exact_at(dst, offset),
+            // Serve the read from the backend when the data file refuses the
+            // write.
             Err(err) if CacheWriteFailure::is(&err) => {
                 if !self.uncached.swap(true, Ordering::Relaxed) {
                     warn!(
@@ -878,7 +952,8 @@ impl BlobCache for LocalBlobCache {
                         self.blob_index
                     );
                 }
-                self.read_past_cache(offset, dst, cache_file.as_ref())
+
+                self.read_uncached(offset, dst)
             }
             Err(err) => Err(err),
         }
@@ -888,30 +963,31 @@ impl BlobCache for LocalBlobCache {
         if len == 0 {
             return Ok(());
         }
-        if let Some(mapped) = self.all_ready_slice(offset, len)? {
+
+        if let Some(bytes) = self.mapped_bytes(offset, len)? {
             self.record_ondemand_range(offset, len);
-            return writer.write_all(mapped);
+            return writer.write_all(bytes);
         }
+
         super::write_data_via_scratch(self, offset, len, writer)
     }
 
     fn prepare(&self) -> io::Result<PathBuf> {
-        // Opening the cache created the file (sparse) and sized it to the
-        // padded address space.
-        Ok(self.cache_data_path.clone())
+        // The open created the data file and sized it to the address space.
+        Ok(self.data_path.clone())
     }
 
     fn cache_fd(&self) -> io::Result<RawFd> {
-        Ok(self.cache_file()?.as_raw_fd())
+        Ok(self.data_file.as_raw_fd())
     }
 
     fn ensure_range(&self, offset: u64, len: u64) -> io::Result<()> {
         if len == 0 {
             return Ok(());
         }
+
         self.record_ondemand_range(offset, usize::try_from(len).unwrap_or(usize::MAX));
-        let cache_file = self.cache_file()?;
-        self.ensure_byte_range(offset, len, cache_file.as_ref())
+        self.ensure_bytes(offset, len)
     }
 
     fn ensure_chunk_group_range(&self, offset: u64, len: u64) -> io::Result<Range<u64>> {
@@ -919,36 +995,40 @@ impl BlobCache for LocalBlobCache {
         if len == 0 {
             return Ok(offset..offset);
         }
-        // ensure_range has validated offset + len and recorded the request.
-        let span = self.chunk_group_span(offset, offset + len)?;
-        Ok(self.chunk_group(span.start).logical_range().start
-            ..self.chunk_group(span.end - 1).logical_range().end)
+
+        let groups = self.chunk_groups(offset, offset + len)?;
+        Ok(self.chunk_group(groups.start).logical_range().start
+            ..self.chunk_group(groups.end - 1).logical_range().end)
     }
 
     fn ready_ranges(&self, offset: u64, len: u64) -> io::Result<Vec<Range<u64>>> {
         if len == 0 {
             return Ok(Vec::new());
         }
+
         let end = offset.checked_add(len).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "blob probe range overflow")
         })?;
-        let span = self.chunk_group_span(offset, end)?;
+        let groups = self.chunk_groups(offset, end)?;
         let mut ready: Vec<Range<u64>> = Vec::new();
         if self.chunk_group_map.is_all_ready() {
             ready.push(offset..end);
             return Ok(ready);
         }
-        for index in span {
-            if !self.chunk_group_ready(index)? {
+
+        for index in groups {
+            if !self.chunk_group_map.is_ready(index)? {
                 continue;
             }
-            let slot = self.chunk_group(index).logical_range();
-            let range = slot.start.max(offset)..slot.end.min(end);
+
+            let range = self.chunk_group(index).logical_range();
+            let range = range.start.max(offset)..range.end.min(end);
             match ready.last_mut() {
-                Some(run) if run.end == range.start => run.end = range.end,
+                Some(last) if last.end == range.start => last.end = range.end,
                 _ => ready.push(range),
             }
         }
+
         Ok(ready)
     }
 
@@ -965,7 +1045,8 @@ impl BlobCache for LocalBlobCache {
     fn for_each_ondemand_blob_chunk_group(
         &self,
         workers: usize,
-        deadline: Option<Instant>,
+        timeout: Duration,
+        interrupt: &AtomicBool,
         skip: &(dyn Fn(&BlobMetadataChunkGroupExtent) -> bool + Sync),
         cb: &(dyn Fn(&BlobMetadataChunkGroupExtent, &[u8]) -> io::Result<()> + Sync),
     ) -> io::Result<(u64, u64)> {
@@ -975,25 +1056,25 @@ impl BlobCache for LocalBlobCache {
                 "blob is not an ondemand blob",
             ));
         }
+
         if self.blob_metadata.chunk_group_count() == 0 {
             return Ok((0, 0));
         }
-        // Same batching as a blob's own prefetch: fetch-size batches with a
-        // single-group ramp at the head, so the workload's first reads land
-        // in the first round trip. Batches made entirely of groups the
-        // sources already hold are trimmed away before any backend read.
+
+        // Batch as a blob's own prefetch does; a batch the sources already
+        // hold is trimmed away before any backend read.
         let workers = workers.max(1);
         let ramp = if workers > 1 { workers } else { 0 };
         let batches = plan_prefetch_batches(&self.blob_metadata, self.options.fetch_size, ramp);
         let bytes = AtomicU64::new(0);
         let failed = AtomicU64::new(0);
-        self.run_batches(&batches, workers, deadline, &|batch| {
-            let (batch_bytes, batch_failed) =
-                self.stream_ondemand_blob_batch(batch.clone(), skip, cb)?;
+        self.run_batches(&batches, workers, timeout, interrupt, &|batch| {
+            let (batch_bytes, batch_failed) = self.stream_batch(batch.clone(), skip, cb)?;
             bytes.fetch_add(batch_bytes, Ordering::Relaxed);
             failed.fetch_add(batch_failed, Ordering::Relaxed);
             Ok(())
         })?;
+
         Ok((bytes.into_inner(), failed.into_inner()))
     }
 
@@ -1011,16 +1092,15 @@ impl BlobCache for LocalBlobCache {
                     "redirect fill chunk group index out of range",
                 )
             })?;
-        if self.chunk_group_ready(chunk_group_index)? {
+        if self.chunk_group_map.is_ready(chunk_group_index)? {
             return Ok(());
         }
-        // Cross-check against this blob's own metadata: the redirect group's
-        // crc32 and chunk lengths were copied from this group at optimize
-        // time, so any divergence (stale optimize artifact, corrupted
-        // transfer) is caught here before it can poison the cache.
+
+        // Check the payload against this blob's own meta, which the redirect
+        // copied at optimize time, so a stale or corrupt one never reaches the
+        // cache.
         validate_decoded_chunk_group(&group, payload, self.options.skip_verify_checksums)?;
-        let cache_file = self.cache_file()?;
-        self.write_chunk_group(&group, payload, cache_file.as_ref())?;
+        self.write_chunk_group(&group, payload)?;
         self.backend.metrics().cache.collect_write_finished_metrics(
             WriteKind::Redirect,
             u64::from(group.uncompressed_size()),
@@ -1028,40 +1108,55 @@ impl BlobCache for LocalBlobCache {
         Ok(())
     }
 
-    /// Acquire the per-blob cross-process prefetch lock, blocking (in 1s
-    /// polls) while another process holds it. Modeled after the nydus blob
-    /// prefetcher: locking failures degrade to prefetching without the lock
-    /// rather than failing the prefetch, and the guard is released when the
-    /// returned file is dropped — including on process death, so a crashed
-    /// owner's lock is taken over and the group-map-driven skip logic resumes
-    /// where it left off.
-    fn prefetch_lock(&self) -> Option<File> {
-        let file = match OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.prefetch_lock_path)
-        {
-            Ok(file) => file,
-            Err(err) => {
-                warn!(
-                    "failed to open prefetch lock {}: {err} (prefetching without cross-process lock)",
-                    self.prefetch_lock_path.display()
-                );
-                return None;
-            }
+    /// Takes the blob's cross-process prefetch lock, polling while another
+    /// process holds it until every chunk group is ready, `interrupt` is
+    /// raised or [`PREFETCH_LOCK_TIMEOUT`], or a shorter non-zero `timeout`,
+    /// passes. Every failure returns `None` and the prefetch runs without the
+    /// lock. The lock goes with the returned file, also when the process dies.
+    fn prefetch_lock(&self, timeout: Duration, interrupt: &AtomicBool) -> Option<File> {
+        let wait = if timeout.is_zero() {
+            PREFETCH_LOCK_TIMEOUT
+        } else {
+            timeout.min(PREFETCH_LOCK_TIMEOUT)
         };
-
-        let mut contention_logged = false;
         let start = Instant::now();
+        let mut file = self.open_prefetch_lock()?;
+        let mut reopens = 0;
+        let mut waiting = false;
         loop {
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                if contention_logged {
-                    info!("acquired prefetch lock for blob {}", self.blob_index);
+            // SAFETY: flock takes no pointers and `file` keeps the descriptor
+            // open.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                // Hold the lock only on the file at the path: cache GC may have
+                // removed the one opened.
+                let linked = file
+                    .metadata()
+                    .and_then(|locked| {
+                        let current = fs::symlink_metadata(&self.prefetch_lock_path)?;
+                        Ok(locked.dev() == current.dev() && locked.ino() == current.ino())
+                    })
+                    .unwrap_or(false);
+                if linked {
+                    if waiting {
+                        info!("acquired prefetch lock for blob {}", self.blob_index);
+                    }
+
+                    return Some(file);
                 }
-                return Some(file);
+
+                reopens += 1;
+                if reopens > MAX_PREFETCH_LOCK_REOPENS {
+                    warn!(
+                        "prefetch lock {} was unlinked repeatedly (prefetching without cross-process lock)",
+                        self.prefetch_lock_path.display()
+                    );
+                    return None;
+                }
+
+                file = self.open_prefetch_lock()?;
+                continue;
             }
+
             let err = io::Error::last_os_error();
             if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
                 warn!(
@@ -1070,25 +1165,31 @@ impl BlobCache for LocalBlobCache {
                 );
                 return None;
             }
-            // Another process is prefetching this blob. The shared group map
-            // tells us when the owner has finished everything, so we can
-            // stop waiting; the caller's prefetch then reduces to a cheap
-            // all-ready scan.
-            if self.chunk_group_map.latch_all_ready() {
+
+            // Stop waiting once the holder filled every chunk group or the
+            // prefetch is interrupted.
+            if self.chunk_group_map.latch_all_ready() || interrupt.load(Ordering::Acquire) {
                 return None;
             }
-            if start.elapsed() >= Duration::from_secs(2) {
-                warn!("prefetch lock timeout; prefetching without cross-process lock");
+
+            let remaining = wait.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                warn!(
+                    "prefetch lock wait for blob {} timed out after {:?} (prefetching without cross-process lock)",
+                    self.blob_index, wait
+                );
                 return None;
             }
-            if !contention_logged {
+
+            if !waiting {
                 info!(
                     "prefetch lock for blob {} is held by another process (waiting)",
                     self.blob_index
                 );
-                contention_logged = true;
+                waiting = true;
             }
-            std::thread::sleep(Duration::from_secs(1));
+
+            thread::sleep(PREFETCH_LOCK_POLL_INTERVAL.min(remaining));
         }
     }
 
@@ -1100,213 +1201,165 @@ impl BlobCache for LocalBlobCache {
         if self.blob_metadata.is_ondemand() {
             return None;
         }
+
         let cached = (0..self.blob_metadata.chunk_group_count())
-            .filter(|&index| self.chunk_group_map.is_ready(index).unwrap_or(false))
+            .filter(|&index| self.is_chunk_group_ready(index))
             .map(|index| u64::from(self.chunk_group(index).uncompressed_size()))
             .sum();
         Some((cached, self.blob_metadata.uncompressed_size()))
     }
 }
 
-/// A cache data file as found when the cache opens.
-enum CacheDataFile {
-    Missing,
-    /// Not the size of the blob's address space: truncated or grown by
-    /// someone else.
-    Resized(File),
-    Sized(File),
+/// The failure of a fill, kept so that every waiter gets the error, as
+/// `io::Error` is not `Clone`.
+#[derive(Clone)]
+struct FlightError {
+    /// The kind of the error.
+    kind: io::ErrorKind,
+
+    /// The message of the error.
+    message: Arc<str>,
+
+    /// Whether the data file refused the write.
+    cache_write: bool,
 }
 
-fn find_cache_data_file(path: &Path, logical_size: u64) -> io::Result<CacheDataFile> {
-    match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(file) if file.metadata()?.len() == logical_size => Ok(CacheDataFile::Sized(file)),
-        Ok(file) => Ok(CacheDataFile::Resized(file)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(CacheDataFile::Missing),
-        Err(err) => Err(err),
-    }
-}
-
-/// Open the blob's cache data file, first clearing the ready bits of `map`
-/// when they cannot vouch for its bytes:
-///
-/// - the file is missing: the cache is new, or the file was removed and the
-///   bits name bytes that are gone;
-/// - the file is not the size of the blob's address space: someone truncated
-///   or grew it;
-/// - the bits were published in an earlier boot: they reach the disk through
-///   writeback on no schedule relative to the data, so a power loss or a
-///   kernel crash may have kept a bit and lost its group's bytes.
-///
-/// Clearing keeps the data: a cleared group whose bytes are still intact is
-/// verified on its next read and published again without a fetch. The
-/// decision is taken again under the map's reset lock, so after a restart the
-/// first opener clears the bits once and every later opener finds them
-/// current; the file is only ever created under that lock.
-fn open_cache_data_file(
-    map: &ChunkGroupMap,
-    path: &Path,
-    logical_size: u64,
-    map_existed: bool,
-) -> io::Result<File> {
-    let boot_tag = current_boot_tag();
-    let earlier_boot = |map: &ChunkGroupMap| boot_tag.is_some_and(|tag| map.boot_tag() != tag);
-    if let CacheDataFile::Sized(file) = find_cache_data_file(path, logical_size)? {
-        if !earlier_boot(map) {
-            return Ok(file);
+impl FlightError {
+    /// Creates the failure from `err`.
+    fn new(err: &io::Error) -> Self {
+        Self {
+            kind: err.kind(),
+            message: Arc::from(err.to_string()),
+            cache_write: CacheWriteFailure::is(err),
         }
     }
 
-    let guard = map.lock_for_reset()?;
-    // A peer may have rebuilt the file or cleared the bits while we waited.
-    let (file, reason) = match find_cache_data_file(path, logical_size)? {
-        CacheDataFile::Sized(file) if !earlier_boot(map) => return Ok(file),
-        CacheDataFile::Sized(file) => (file, "the machine restarted since they were published"),
-        CacheDataFile::Resized(file) => (file, "the cache data file was resized"),
-        CacheDataFile::Missing => (
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path)?,
-            "the cache data file is missing",
-        ),
-    };
-    guard.reset();
-    file.set_len(logical_size)?;
-    if let Some(tag) = boot_tag {
-        map.set_boot_tag(tag);
+    /// Returns the error a waiter gets.
+    fn to_io_error(&self) -> io::Error {
+        let message = self.message.to_string();
+        if self.cache_write {
+            return io::Error::new(self.kind, CacheWriteFailure(message));
+        }
+
+        io::Error::new(self.kind, message)
     }
-    if map_existed {
-        info!(
-            "cleared the chunk group ready bits of {}: {reason}",
-            path.display()
-        );
-    }
-    Ok(file)
 }
 
-/// Whether `file` may hold data in `span`. A span that is all hole, a group
-/// never written, needs no read back. A file system may report data in a
-/// hole, or a hole where zeros were written: the first costs one check of a
-/// group that then fails it, the second one fetch of bytes that were zeros;
-/// neither is a wrong answer. Without `SEEK_DATA` every span may hold data.
-fn may_hold_data(file: &File, span: &Range<u64>) -> bool {
-    let Ok(start) = libc::off_t::try_from(span.start) else {
-        return true;
-    };
-    // SAFETY: lseek takes no pointers. It moves the descriptor's file offset,
-    // which nothing uses: the cache file is only accessed positionally.
-    let data = unsafe { libc::lseek(file.as_raw_fd(), start, libc::SEEK_DATA) };
-    if data < 0 {
-        return io::Error::last_os_error().raw_os_error() != Some(libc::ENXIO);
-    }
-    (data as u64) < span.end
+/// A fill in flight: its leader sets the result, every reader of the same
+/// chunk groups waits for it.
+struct Flight {
+    /// The result, `None` while the fill runs.
+    result: Mutex<Option<Result<(), FlightError>>>,
+
+    /// Wakes the waiters once the result is set.
+    done: Condvar,
 }
 
-/// Loads the blob meta kept in the cache directory, fetching it from the
-/// backend when there is none or the kept one is invalid.
-fn load_or_fetch_blob_metadata(
-    blob_id: [u8; SHA256_DIGEST_SIZE],
-    cache_dir: &Path,
-    blob_metadata_path: &Path,
-    backend: &Arc<dyn Backend>,
-    kind: ReadKind,
-) -> io::Result<BlobMetadata> {
-    // Map the sidecar rather than read it, page cache rather than private memory.
-    let map_blob_metadata = || {
-        let file = File::open(blob_metadata_path)?;
-        // SAFETY: the sidecar is only ever replaced by rename, never rewritten.
-        let mmap = unsafe { memmap2::Mmap::map(&file)? };
-        BlobMetadata::from_bytes(mmap).map_err(io::Error::other)
-    };
-
-    if blob_metadata_path.is_file() {
-        match map_blob_metadata() {
-            Ok(blob_metadata) => return Ok(blob_metadata),
-            Err(err) => warn!(
-                "cached blob meta {} is invalid, fetching it again: {err}",
-                blob_metadata_path.display()
-            ),
+impl Flight {
+    /// Creates a fill in flight.
+    fn new() -> Self {
+        Self {
+            result: Mutex::new(None),
+            done: Condvar::new(),
         }
     }
 
-    // `O_EXCL` creation keeps the name unique against other processes
-    // sharing this cache dir, and drops the file if we bail out early.
-    let tmp = tempfile::Builder::new()
-        .prefix(".blob-meta-")
-        .suffix(".tmp")
-        .tempfile_in(cache_dir)?;
-    let blob_metadata = match kind {
-        ReadKind::Ondemand => backend.get_blob_metadata(&blob_id)?,
-        ReadKind::Prefetch => backend.prefetch_blob_metadata(&blob_id)?,
-    };
-    blob_metadata.save(tmp.path()).map_err(io::Error::other)?;
-    if let Err(err) = BlobMetadata::from_path(tmp.path()) {
-        return Err(io::Error::other(err));
+    /// Sets the result and wakes every waiter; only the first call counts.
+    fn complete(&self, result: &io::Result<()>) {
+        let mut slot = self.result.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(result.as_ref().copied().map_err(FlightError::new));
+            self.done.notify_all();
+        }
     }
-    tmp.persist(blob_metadata_path).map_err(|err| err.error)?;
 
-    map_blob_metadata()
+    /// Waits for the result.
+    fn wait(&self) -> io::Result<()> {
+        let result = self
+            .done
+            .wait_while(self.result.lock().unwrap(), |result| result.is_none())
+            .unwrap();
+        result
+            .as_ref()
+            .expect("a completed fill has a result")
+            .as_ref()
+            .copied()
+            .map_err(FlightError::to_io_error)
+    }
 }
 
-/// Drop guard that ensures a leader always signals its flight and cleans up
-/// the inflight map, even when the fill body panics.
+/// Completes the fill of a leader and frees its chunk groups in the in-flight
+/// map when dropped, so a leader that panics never leaves its waiters stuck.
 struct LeaderGuard<'a> {
+    /// The fill the leader runs.
     flight: Arc<Flight>,
-    /// The inflight keys this leader registered: every group of its window.
-    keys: Range<usize>,
+
+    /// The chunk groups the leader registered.
+    groups: Range<usize>,
+
+    /// The in-flight map the chunk groups are registered in.
     inflight: &'a Mutex<HashMap<usize, Arc<Flight>>>,
 }
 
-impl<'a> Drop for LeaderGuard<'a> {
+impl Drop for LeaderGuard<'_> {
+    /// Fails the fill unless the leader completed it, and frees its chunk
+    /// groups.
     fn drop(&mut self) {
-        // complete is idempotent: if the leader called `flight.complete(...)`
-        // normally before Drop runs, this is a no-op.
         self.flight.complete(&Err(io::Error::other(
             "chunk group leader panicked or was abandoned",
         )));
         let mut inflight = self.inflight.lock().unwrap();
-        for key in self.keys.clone() {
-            inflight.remove(&key);
+        for index in self.groups.clone() {
+            inflight.remove(&index);
         }
     }
 }
 
-static ZERO_BLOCK: [u8; EROFS_BLOCK_SIZE as usize] = [0u8; EROFS_BLOCK_SIZE as usize];
-
-/// Gathers scattered chunks into contiguous `pwritev` runs.
-struct ScatterBatch<'a> {
+/// Writes chunks at their offsets in a file, gathering the chunks of a run and
+/// the zero gaps between them into one `pwritev`.
+struct ChunkWriter<'a> {
+    /// The file written.
     file: &'a File,
+
+    /// The buffers of the run, the chunks and the gaps.
     iov: Vec<libc::iovec>,
-    payload: std::marker::PhantomData<&'a [u8]>,
+
+    /// Ties the chunks the buffers point at to `'a`.
+    chunks: PhantomData<&'a [u8]>,
+
+    /// The file offset of the run.
     run_start: u64,
+
+    /// The file offset just past the run.
     run_end: u64,
+
+    /// The most buffers one `pwritev` takes.
     max_iov: usize,
 }
 
-impl<'a> ScatterBatch<'a> {
+impl<'a> ChunkWriter<'a> {
+    /// Creates a writer of `file`.
     fn new(file: &'a File) -> Self {
-        // SAFETY: sysconf has no preconditions; a failure returns -1.
+        // SAFETY: sysconf takes no pointers; a failure returns -1.
         let iov_max = unsafe { libc::sysconf(libc::_SC_IOV_MAX) };
         Self {
             file,
             iov: Vec::new(),
-            payload: std::marker::PhantomData,
+            chunks: PhantomData,
             run_start: 0,
             run_end: 0,
             max_iov: usize::try_from(iov_max).unwrap_or(1024).clamp(2, 1024),
         }
     }
 
+    /// Adds `bytes` at `offset` to the run, starting a new run when it does
+    /// not follow the run within a block or the run is full.
     fn push(&mut self, offset: u64, bytes: &'a [u8]) -> io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
-        // Start a new run when this is the first chunk, the chunk is not
-        // past the run's end (never happens for a valid layout), the gap
-        // spans a whole block or the batch is full (leaving room for the
-        // gap and the chunk).
+
+        // Leave room for a gap and the chunk in the run.
         let gap = offset.saturating_sub(self.run_end);
         if self.iov.is_empty()
             || offset < self.run_end
@@ -1322,6 +1375,7 @@ impl<'a> ScatterBatch<'a> {
                 iov_len: gap as usize,
             });
         }
+
         self.iov.push(libc::iovec {
             iov_base: bytes.as_ptr() as *mut libc::c_void,
             iov_len: bytes.len(),
@@ -1330,12 +1384,14 @@ impl<'a> ScatterBatch<'a> {
         Ok(())
     }
 
+    /// Writes the run, retrying short writes.
     fn flush(&mut self) -> io::Result<()> {
         let mut offset = self.run_start;
         let mut iov = std::mem::take(&mut self.iov);
         let mut first = 0usize;
         while first < iov.len() {
-            // SAFETY: push borrows all payloads for 'a; every pointer remains valid until flush completes.
+            // SAFETY: every buffer borrows a chunk for 'a or the static zero
+            // block, valid for the whole call.
             let written = unsafe {
                 libc::pwritev(
                     self.file.as_raw_fd(),
@@ -1349,14 +1405,18 @@ impl<'a> ScatterBatch<'a> {
                 if err.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
+
                 return Err(err);
             }
+
             if written == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "cache file write returned zero",
                 ));
             }
+
+            // Skip the buffers written, and the written part of the last one.
             offset += written as u64;
             let mut remaining = written as usize;
             while remaining > 0 {
@@ -1365,22 +1425,51 @@ impl<'a> ScatterBatch<'a> {
                     remaining -= entry.iov_len;
                     first += 1;
                 } else {
-                    // SAFETY: remaining is smaller than this iovec's borrowed slice length.
+                    // SAFETY: `remaining` is shorter than the buffer.
                     entry.iov_base = unsafe { (entry.iov_base as *mut u8).add(remaining) }.cast();
                     entry.iov_len -= remaining;
                     remaining = 0;
                 }
             }
         }
+
         iov.clear();
         self.iov = iov;
         Ok(())
     }
 }
 
+/// The data file as an open finds it.
+enum DataFile {
+    /// No data file exists.
+    Missing,
+
+    /// The data file is not the size of the blob's address space: someone
+    /// truncated or grew it.
+    Resized(File),
+
+    /// The data file is the size of the blob's address space.
+    Sized(File),
+}
+
+impl DataFile {
+    /// Opens the data file at `path` of a blob whose address space is
+    /// `logical_size` bytes.
+    fn open(path: &Path, logical_size: u64) -> io::Result<Self> {
+        match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) if file.metadata()?.len() == logical_size => Ok(Self::Sized(file)),
+            Ok(file) => Ok(Self::Resized(file)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::Missing),
+            Err(err) => Err(err),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::BlobCaches;
+    #![allow(clippy::type_complexity)]
+
+    use super::super::{is_chunk_group_crc_mismatch, BlobCaches};
     use super::*;
     use nydus_backend::Local;
     use nydus_format::blob::{BlobMetadataCompressor, BlobMetadataDigester};
@@ -1388,39 +1477,60 @@ mod tests {
     use nydus_test_utils::blob::{uncompressed_data, FullBlob};
     use nydus_test_utils::fault::{Fault, FaultBackend, FaultRule};
     use nydus_test_utils::metadata::{
-        from_chunk_groups, single_chunk_group, with_wrong_chunk_group_digest,
+        from_chunk_groups, single_chunk_group, with_wrong_chunk_group_checksum,
+        with_wrong_chunk_group_digest,
     };
     use sha2::{Digest, Sha256};
-    use std::io::BufRead;
-    use std::path::Path;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
     use tempfile::tempdir;
 
-    fn fetch(fetch_size: u64) -> CacheOptions {
-        CacheOptions {
-            fetch_size,
-            ..CacheOptions::default()
+    const BLOB_ID: [u8; SHA256_DIGEST_SIZE] = [7; SHA256_DIGEST_SIZE];
+
+    #[test]
+    fn read_at_reads_data_region_relative_compressed_offsets() {
+        let payload = vec![0x3du8; 4096];
+        let backend_dir = tempdir().unwrap();
+        let blob_id = FullBlob::new(&payload)
+            .with_blob_metadata(&single_chunk_group(&payload))
+            .save_in(backend_dir.path());
+        let backend = Arc::new(Local::new(
+            backend_dir.path().to_path_buf(),
+            Arc::new(Metrics::new()),
+        ));
+        let cache_dir = tempdir().unwrap();
+        let cache = LocalBlobCache::open(
+            blob_id,
+            1,
+            cache_dir.path(),
+            backend,
+            CacheOptions::default(),
+        )
+        .unwrap();
+
+        let mut buf = vec![0u8; 512];
+        cache.read_at(256, &mut buf).unwrap();
+        assert_eq!(buf, payload[256..768]);
+        assert!(cache.is_chunk_group_ready(0));
+        assert!(!cache.is_ondemand());
+        assert!(cache.read_at(4096, &mut buf).is_err());
+        for suffix in [".blob.data", ".blob.meta", ".group.map"] {
+            let path = cache_dir
+                .path()
+                .join(format!("{}{suffix}", hex::encode(blob_id)));
+            assert!(path.is_file(), "path: {}", path.display());
         }
+
+        let data_blob_id: [u8; SHA256_DIGEST_SIZE] = Sha256::digest(&payload).into();
+        assert!(!cache_dir
+            .path()
+            .join(format!("{}.blob.data", hex::encode(data_blob_id)))
+            .exists());
     }
 
-    /// Chunk groups as lists of chunks.
-    type Groups = Vec<Vec<Vec<u8>>>;
-
-    /// Four zstd groups of 16 KiB chunks, each a pack of three 4 KiB chunks
-    /// and one 100 bytes short of a block (so every group ends in a zero
-    /// tail), with BLAKE3 digests. Returns the data region, the meta, the
-    /// groups and the padded image (the fully filled cache file), in which
-    /// group `i` spans `i * 16384..(i + 1) * 16384`.
-    fn groups_blob() -> (Vec<u8>, BlobMetadata, Groups, Vec<u8>) {
-        let groups: Groups = (0..4u8)
-            .map(|group| {
-                vec![
-                    vec![0x10 * (group + 1); 4096],
-                    vec![0x10 * (group + 1) + 1; 4096],
-                    vec![0x10 * (group + 1) + 2; 4096],
-                    vec![0x10 * (group + 1) + 3; 4096 - 100],
-                ]
-            })
+    #[test]
+    fn read_at_fetches_the_window_of_a_miss() {
+        let groups: Vec<Vec<Vec<u8>>> = (1..=4u8)
+            .map(|fill| vec![vec![fill; 12288], vec![!fill; 3996]])
             .collect();
         let (data, meta) = from_chunk_groups(
             BlobMetadataCompressor::Zstd,
@@ -1429,143 +1539,125 @@ mod tests {
             Some(BlobMetadataDigester::Blake3),
         );
         let image = uncompressed_data(&groups);
-        (data, meta, groups, image)
-    }
+        let cell = meta.chunk_group(1).unwrap().compressed_range().end;
+        let test_cases = vec![
+            (
+                0,
+                vec![
+                    (16394, 1, vec![1]),
+                    (32668, 1, vec![1]),
+                    (4096, 2, vec![0, 1]),
+                ],
+            ),
+            (
+                cell,
+                vec![
+                    (0, 1, vec![0, 1]),
+                    (16384, 1, vec![0, 1]),
+                    (49152, 2, vec![0, 1, 2, 3]),
+                ],
+            ),
+            (
+                CacheOptions::default().fetch_size,
+                vec![(0, 1, vec![0, 1, 2, 3])],
+            ),
+        ];
 
-    fn open(
-        full_blob_id: [u8; SHA256_DIGEST_SIZE],
-        cache_dir: &Path,
-        backend: Arc<CountingBackend>,
-        options: CacheOptions,
-    ) -> LocalBlobCache {
-        LocalBlobCache::open(
-            full_blob_id,
-            1,
-            cache_dir,
-            backend as Arc<dyn Backend>,
-            options,
-        )
-        .unwrap()
-    }
+        for (fetch_size, reads) in test_cases {
+            let backend =
+                Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data.clone(), &meta));
+            let cache_dir = tempdir().unwrap();
+            let options = CacheOptions {
+                fetch_size,
+                ..CacheOptions::default()
+            };
+            let cache =
+                LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options)
+                    .unwrap();
 
-    /// With a zero window a miss fetches its own group only; a window
-    /// covering the blob fills every group in one read, and reads within a
-    /// ready group cost no backend traffic.
-    #[test]
-    fn reads_fill_group_windows() {
-        let backend_dir = tempdir().unwrap();
-        let (data, meta, _, image) = groups_blob();
-        let full_blob_id = FullBlob::new(&data)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-
-        let cache_dir = tempdir().unwrap();
-        let backend = CountingBackend::new(backend_dir.path());
-        let cached = open(full_blob_id, cache_dir.path(), backend.clone(), fetch(0));
-        assert_eq!(cached.blob_metadata().chunk_group_count(), 4);
-
-        let mut buf = vec![0u8; 100];
-        cached.read_at(16384 + 10, &mut buf).unwrap();
-        assert_eq!(buf, image[16394..16494]);
-        assert_eq!(backend.reads(), 1);
-        assert!(cached.is_chunk_group_ready(1));
-        assert!(!cached.is_chunk_group_ready(0));
-        assert!(!cached.is_chunk_group_ready(2));
-
-        // The last chunk's zero tail reads back without a fetch.
-        cached.read_at(16384 + 16383 - 99, &mut buf).unwrap();
-        assert!(buf.iter().all(|b| *b == 0));
-        assert_eq!(backend.reads(), 1);
-
-        cached.read_at(4096, &mut buf).unwrap();
-        assert_eq!(buf, image[4096..4196]);
-        assert_eq!(backend.reads(), 2);
-        assert!(cached.is_chunk_group_ready(0));
-        assert!(!cached.chunk_group_map.is_all_ready());
-
-        let cache_dir = tempdir().unwrap();
-        let backend = CountingBackend::new(backend_dir.path());
-        let cached = open(
-            full_blob_id,
-            cache_dir.path(),
-            backend.clone(),
-            fetch(1 << 20),
-        );
-        let mut all = vec![0u8; image.len()];
-        cached.read_at(0, &mut all).unwrap();
-        assert_eq!(all, image);
-        assert_eq!(backend.reads(), 1);
-        assert!(cached.chunk_group_map.is_all_ready());
-        assert_eq!(fs::read(&cached.cache_data_path).unwrap(), image);
+            for (offset, read_calls, ready) in reads {
+                let mut buf = vec![0u8; 100];
+                cache.read_at(offset, &mut buf).unwrap();
+                assert_eq!(buf, image[offset as usize..offset as usize + 100]);
+                assert_eq!(backend.read_calls(), read_calls, "offset: {offset}");
+                let ready_groups: Vec<usize> = (0..4)
+                    .filter(|&index| cache.is_chunk_group_ready(index))
+                    .collect();
+                assert_eq!(ready_groups, ready);
+            }
+        }
     }
 
     #[test]
-    fn window_keeps_the_groups_read_before_its_stream_breaks() {
-        let backend_dir = tempdir().unwrap();
-        let (data, meta, _, image) = groups_blob();
-        let full_blob_id = FullBlob::new(&data)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-        let cache_dir = tempdir().unwrap();
-        let backend = Arc::new(FaultBackend::wrap(Arc::new(Local::new(
-            backend_dir.path().to_path_buf(),
-            Arc::new(Metrics::new()),
-        ))));
-        backend.inject(
-            FaultRule::read(Fault::Truncate {
-                len: meta.chunk_group(1).unwrap().compressed_range().end as usize,
-            })
-            .times(1),
+    fn read_at_keeps_the_chunk_groups_read_before_the_stream_breaks() {
+        let groups: Vec<Vec<Vec<u8>>> = (1..=4u8)
+            .map(|fill| vec![vec![fill; 12288], vec![!fill; 3996]])
+            .collect();
+        let (data, meta) = from_chunk_groups(
+            BlobMetadataCompressor::Zstd,
+            16384,
+            &groups,
+            Some(BlobMetadataDigester::Blake3),
         );
-        let cached = LocalBlobCache::open(
-            full_blob_id,
+        let image = uncompressed_data(&groups);
+        let len = meta.chunk_group(1).unwrap().compressed_range().end as usize;
+        let backend = Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data, &meta));
+        backend.inject(FaultRule::read(Fault::Truncate { len }).times(1));
+        let cache_dir = tempdir().unwrap();
+        let cache = LocalBlobCache::open(
+            BLOB_ID,
             1,
             cache_dir.path(),
             backend.clone(),
-            fetch(1 << 20),
+            CacheOptions::default(),
         )
         .unwrap();
 
         let mut buf = vec![0u8; 16];
-        let err = cached.read_at(0, &mut buf).unwrap_err();
-
+        let err = cache.read_at(0, &mut buf).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
-        assert!(cached.is_chunk_group_ready(0));
-        assert!(cached.is_chunk_group_ready(1));
-        assert!(!cached.is_chunk_group_ready(2));
-        assert!(!cached.is_chunk_group_ready(3));
+        let ready: Vec<usize> = (0..4)
+            .filter(|&index| cache.is_chunk_group_ready(index))
+            .collect();
+        assert_eq!(ready, [0, 1]);
 
-        cached.read_at(0, &mut buf).unwrap();
-
+        cache.read_at(0, &mut buf).unwrap();
         assert_eq!(buf, image[..16]);
         assert_eq!(backend.read_calls(), 1);
     }
 
     #[test]
-    fn window_with_a_malformed_group_finishes_its_backend_read() {
-        let backend_dir = tempdir().unwrap();
-        let chunk_groups: Groups = (0..4u8).map(|group| vec![vec![group + 1; 16384]]).collect();
+    fn read_at_fails_a_malformed_chunk_group_but_not_the_backend_read() {
+        let groups: Vec<Vec<Vec<u8>>> = (1..=4u8).map(|fill| vec![vec![fill; 16384]]).collect();
         let (mut data, meta) =
-            from_chunk_groups(BlobMetadataCompressor::None, 16384, &chunk_groups, None);
+            from_chunk_groups(BlobMetadataCompressor::None, 16384, &groups, None);
         data[meta.chunk_group(1).unwrap().compressed_offset() as usize] ^= 0xff;
-        let full_blob_id = FullBlob::new(&data)
+        let backend_dir = tempdir().unwrap();
+        let blob_id = FullBlob::new(&data)
             .with_blob_metadata(&meta)
             .with_blob_metadata_file()
             .save_in(backend_dir.path());
-        let cache_dir = tempdir().unwrap();
         let metrics = Arc::new(Metrics::new());
         let backend = Arc::new(Local::new(
             backend_dir.path().to_path_buf(),
             metrics.clone(),
         ));
-        let cached =
-            LocalBlobCache::open(full_blob_id, 1, cache_dir.path(), backend, fetch(1 << 20))
-                .unwrap();
+        let cache_dir = tempdir().unwrap();
+        let cache = LocalBlobCache::open(
+            blob_id,
+            1,
+            cache_dir.path(),
+            backend,
+            CacheOptions::default(),
+        )
+        .unwrap();
 
-        let mut buf = vec![0u8; 16];
-        let err = cached.read_at(0, &mut buf).unwrap_err();
+        let err = cache.read_at(0, &mut [0u8; 16]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let ready: Vec<usize> = (0..4)
+            .filter(|&index| cache.is_chunk_group_ready(index))
+            .collect();
+        assert_eq!(ready, [0]);
         let failures: f64 = metrics
             .registry()
             .gather()
@@ -1574,260 +1666,132 @@ mod tests {
             .flat_map(|family| family.get_metric())
             .map(|metric| metric.get_counter().get_value())
             .sum();
-
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(cached.is_chunk_group_ready(0));
-        assert!(!cached.is_chunk_group_ready(1));
         assert_eq!(failures, 0.0);
     }
 
-    /// The fetch size is measured in compressed bytes and aligned on the
-    /// data region: a miss pulls the groups overlapping its cell and no
-    /// more, and a later miss in the same cell finds them ready.
     #[test]
-    fn fetch_size_cells_bound_a_miss() {
-        let backend_dir = tempdir().unwrap();
-        let (data, meta, _, image) = groups_blob();
-        let full_blob_id = FullBlob::new(&data)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-        let cache_dir = tempdir().unwrap();
-        let backend = CountingBackend::new(backend_dir.path());
-        // Two groups' worth of compressed bytes: a window from the start of
-        // the data region covers groups 0 and 1 (and whatever of group 2
-        // overlaps the cell), never the whole blob.
-        let two = meta.chunk_group(1).unwrap().compressed_range().end;
-        let cached = open(full_blob_id, cache_dir.path(), backend.clone(), fetch(two));
-
-        let mut buf = vec![0u8; 16];
-        cached.read_at(0, &mut buf).unwrap();
-        assert_eq!(buf, image[..16]);
-        assert_eq!(backend.reads(), 1);
-        assert!(cached.is_chunk_group_ready(0));
-        assert!(cached.is_chunk_group_ready(1));
-        assert!(!cached.is_chunk_group_ready(3));
-        cached.read_at(16384, &mut buf).unwrap();
-        assert_eq!(backend.reads(), 1, "group 1 came with group 0's window");
-        cached.read_at(3 * 16384, &mut buf).unwrap();
-        assert_eq!(buf, image[3 * 16384..3 * 16384 + 16]);
-        assert_eq!(backend.reads(), 2);
-        assert!(cached.chunk_group_map.is_all_ready());
-    }
-
-    /// A group whose crc does not match is rejected before it is published,
-    /// unless checksum verification is skipped.
-    #[test]
-    fn reads_reject_bad_checksums_unless_skipped() {
-        let backend_dir = tempdir().unwrap();
-        let (data, meta, groups, _) = groups_blob();
-        let digests: Vec<_> = meta.chunk_group_digests().collect();
-        let members: Vec<_> = (0..meta.chunk_count())
-            .map(|index| {
-                nydus_format::blob::BlobMetadataChunkLength::new(meta.chunk_length(index).unwrap())
-            })
+    fn read_at_rejects_a_bad_crc32_unless_checksums_are_skipped() {
+        let groups: Vec<Vec<Vec<u8>>> = (1..=4u8)
+            .map(|fill| vec![vec![fill; 12288], vec![!fill; 3996]])
             .collect();
-        // The source's ChunkGroupTable with group 2's crc flipped.
-        let mut specs: Vec<_> = meta
-            .chunk_groups()
-            .map(|group| {
-                nydus_format::blob::BlobMetadataChunkGroup::new(
-                    group.compressed_offset(),
-                    group.logical_block_offset() as u32,
-                    group.first_chunk_index(),
-                    group.uncompressed_size(),
-                    if group.index() == 2 {
-                        group.uncompressed_crc32() ^ 1
-                    } else {
-                        group.uncompressed_crc32()
-                    },
-                )
-            })
-            .collect();
-        specs.push(nydus_format::blob::BlobMetadataChunkGroup::new(
-            meta.compressed_size(),
-            meta.logical_block_count() as u32,
-            meta.chunk_count() as u32,
-            0,
-            0,
-        ));
-        let meta = BlobMetadata::new(
-            4,
-            1,
+        let (data, meta) = from_chunk_groups(
             BlobMetadataCompressor::Zstd,
-            (!digests.is_empty()).then_some(BlobMetadataDigester::Blake3),
-            specs,
-            members,
-            digests,
-            Vec::new(),
-        )
-        .unwrap();
-        let full_blob_id = FullBlob::new(&data)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-
-        let cache_dir = tempdir().unwrap();
-        let backend = CountingBackend::new(backend_dir.path());
-        let cached = open(full_blob_id, cache_dir.path(), backend.clone(), fetch(0));
-        let mut buf = vec![0u8; 100];
-        cached.read_at(16384, &mut buf).unwrap();
-        assert_eq!(buf, groups[1][0][..100]);
-        let err = cached.read_at(2 * 16384, &mut buf).unwrap_err();
-        assert!(super::super::is_chunk_group_crc_mismatch(&err));
-        assert!(!cached.is_chunk_group_ready(2));
-        cached.read_at(0, &mut buf).unwrap();
-        assert_eq!(buf, groups[0][0][..100]);
-
-        let unchecked = open(
-            full_blob_id,
-            cache_dir.path(),
-            backend,
-            CacheOptions {
-                skip_verify_checksums: true,
-                fetch_size: 0,
-            },
+            16384,
+            &groups,
+            Some(BlobMetadataDigester::Blake3),
         );
-        unchecked.read_at(2 * 16384, &mut buf).unwrap();
-        assert_eq!(buf, groups[2][0][..100]);
-        assert!(unchecked.is_chunk_group_ready(2));
-        assert!(cached.is_chunk_group_ready(2));
-    }
-
-    /// Prefetch fills the whole blob in window-sized batches and skips the
-    /// groups other readers already published.
-    #[test]
-    fn prefetch_fills_in_batches_and_skips_ready_groups() {
-        let backend_dir = tempdir().unwrap();
-        let (data, meta, _, image) = groups_blob();
-        let full_blob_id = FullBlob::new(&data)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-        let cache_dir = tempdir().unwrap();
-        let backend = CountingBackend::new(backend_dir.path());
-        let cached = open(full_blob_id, cache_dir.path(), backend.clone(), fetch(0));
-
-        let mut buf = vec![0u8; 16];
-        cached.read_at(2 * 16384, &mut buf).unwrap();
-        assert_eq!(backend.reads(), 1);
-
-        // One group per batch: three more reads for the three cold groups.
-        cached.prefetch_all(1, None).unwrap();
-        assert_eq!(backend.reads(), 4);
-        assert!(cached.chunk_group_map.is_all_ready());
-        assert_eq!(fs::read(&cached.cache_data_path).unwrap(), image);
-        cached.prefetch_all(1, None).unwrap();
-        assert_eq!(backend.reads(), 4);
-
-        // A generous window prefetches a cold blob in one read.
-        let cache_dir = tempdir().unwrap();
-        let backend = CountingBackend::new(backend_dir.path());
-        let cached = open(
-            full_blob_id,
-            cache_dir.path(),
-            backend.clone(),
-            fetch(1 << 20),
-        );
-        cached.prefetch_all(1, None).unwrap();
-        assert_eq!(backend.reads(), 1);
-        assert!(cached.is_all_ready());
-
-        // A worker pool ramps with single-group batches (one read each for
-        // the first `workers` groups), then streams the rest in windows, and
-        // still leaves the blob fully and correctly cached.
-        let cache_dir = tempdir().unwrap();
-        let backend = CountingBackend::new(backend_dir.path());
-        let cached = open(full_blob_id, cache_dir.path(), backend.clone(), fetch(8192));
-        cached.prefetch_all(2, None).unwrap();
-        assert_eq!(backend.reads(), 3, "2 ramp reads + 1 window of 2 groups");
-        assert!(cached.is_all_ready());
-        assert_eq!(fs::read(&cached.cache_data_path).unwrap(), image);
-    }
-
-    /// Readers that join an in-flight window fill must only see `Ok` once
-    /// their own group is in the cache file. A prefetch, by the same
-    /// instance or by a second handle on the cache dir standing in for a
-    /// peer process, publishes groups underneath 16 on-demand readers. The
-    /// interleaving is not scripted, so the round is repeated to hit it.
-    fn reads_racing_a_prefetch(peer: bool) -> usize {
-        let n = 64usize;
-        let groups: Groups = (0..n).map(|i| vec![vec![i as u8 + 1; 4096]]).collect();
-        let (data, meta) = from_chunk_groups(BlobMetadataCompressor::None, 4096, &groups, None);
+        let meta = with_wrong_chunk_group_checksum(&meta, 2);
         let image = uncompressed_data(&groups);
-        let backend_dir = tempdir().unwrap();
-        let full_blob_id = FullBlob::new(&data)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-
-        let wrong = AtomicUsize::new(0);
-        for round in 0..500usize {
-            let cache_dir = tempdir().unwrap();
-            // Eight one-block groups per fetch window.
-            let options = fetch(8 * 4096);
-            let backend = CountingBackend::new(backend_dir.path());
-            let reader = open(full_blob_id, cache_dir.path(), backend.clone(), options);
-            let other = open(full_blob_id, cache_dir.path(), backend, options);
-            thread::scope(|scope| {
-                let prefetcher = if peer { &other } else { &reader };
-                scope.spawn(move || prefetcher.prefetch_all(1, None).unwrap());
-                for t in 0..16usize {
-                    let (reader, image, wrong) = (&reader, &image, &wrong);
-                    scope.spawn(move || {
-                        for k in 0..n {
-                            let group = (k * 7 + t * 13 + round) % n;
-                            let offset = group * 4096 + 17;
-                            let mut byte = [0u8; 1];
-                            reader.read_at(offset as u64, &mut byte).unwrap();
-                            if byte[0] != image[offset] {
-                                wrong.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    });
-                }
-            });
-        }
-        wrong.load(Ordering::Relaxed)
-    }
-
-    #[test]
-    fn reads_joining_a_window_fill_never_see_unfilled_groups() {
-        assert_eq!(reads_racing_a_prefetch(false), 0, "same-instance prefetch");
-        assert_eq!(reads_racing_a_prefetch(true), 0, "peer prefetch");
-    }
-
-    /// Every chunk group a read touches lands in the ondemand record once, hit or miss.
-    #[test]
-    fn reads_record_the_chunk_groups_they_touch() {
-        let backend_dir = tempdir().unwrap();
-        let (data, meta, _, image) = groups_blob();
-        let full_blob_id = FullBlob::new(&data)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
+        let backend = Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data, &meta));
         let cache_dir = tempdir().unwrap();
-        let backend = CountingBackend::new(backend_dir.path());
+        let options = CacheOptions {
+            fetch_size: 0,
+            ..CacheOptions::default()
+        };
+        let cache =
+            LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options).unwrap();
+
+        let mut buf = vec![0u8; 100];
+        cache.read_at(16384, &mut buf).unwrap();
+        assert_eq!(buf, image[16384..16484]);
+        let err = cache.read_at(32768, &mut buf).unwrap_err();
+        assert!(is_chunk_group_crc_mismatch(&err));
+        assert!(!cache.is_chunk_group_ready(2));
+        cache.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, image[..100]);
+
+        let options = CacheOptions {
+            skip_verify_checksums: true,
+            fetch_size: 0,
+        };
+        let unchecked =
+            LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend, options).unwrap();
+        unchecked.read_at(32768, &mut buf).unwrap();
+        assert_eq!(buf, image[32768..32868]);
+        assert!(unchecked.is_chunk_group_ready(2));
+        assert!(cache.is_chunk_group_ready(2));
+    }
+
+    #[test]
+    fn read_at_serves_the_backend_when_the_data_file_refuses_writes() {
+        let groups: Vec<Vec<Vec<u8>>> = (1..=4u8)
+            .map(|fill| vec![vec![fill; 12288], vec![!fill; 3996]])
+            .collect();
+        let (data, meta) = from_chunk_groups(
+            BlobMetadataCompressor::Zstd,
+            16384,
+            &groups,
+            Some(BlobMetadataDigester::Blake3),
+        );
+        let image = uncompressed_data(&groups);
+        let backend = Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data, &meta));
+        let cache_dir = tempdir().unwrap();
+        let options = CacheOptions {
+            fetch_size: 0,
+            ..CacheOptions::default()
+        };
+        let mut cache =
+            LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options).unwrap();
+        cache.read_at(10, &mut [0u8; 100]).unwrap();
+        assert_eq!(backend.read_calls(), 1);
+
+        cache.data_file = File::open(&cache.data_path).unwrap();
+        let mut all = vec![0u8; image.len()];
+        cache.read_at(0, &mut all).unwrap();
+        assert_eq!(all, image);
+        let mut streamed = Vec::new();
+        cache.write_data_to(16394, 100, &mut streamed).unwrap();
+        assert_eq!(streamed, image[16394..16494]);
+        let ready: Vec<usize> = (0..4)
+            .filter(|&index| cache.is_chunk_group_ready(index))
+            .collect();
+        assert_eq!(ready, [0]);
+        assert!(cache.ensure_range(16384, 4096).is_err());
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut buf = vec![0u8; 100];
+                    cache.read_at(32778, &mut buf).unwrap();
+                    assert_eq!(buf, image[32778..32878]);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn read_at_records_the_chunk_groups_it_touches_once() {
+        let groups: Vec<Vec<Vec<u8>>> = (1..=4u8)
+            .map(|fill| vec![vec![fill; 12288], vec![!fill; 3996]])
+            .collect();
+        let (data, meta) = from_chunk_groups(
+            BlobMetadataCompressor::Zstd,
+            16384,
+            &groups,
+            Some(BlobMetadataDigester::Blake3),
+        );
+        let image = uncompressed_data(&groups);
+        let backend = Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data, &meta));
         let recorder = Arc::new(OndemandRecorder::default());
-        let cached = LocalBlobCache::open_with_ondemand_recorder(
-            full_blob_id,
+        let cache_dir = tempdir().unwrap();
+        let cache = LocalBlobCache::open_with_ondemand_recorder(
+            BLOB_ID,
             7,
             cache_dir.path(),
-            backend as Arc<dyn Backend>,
+            backend,
             Some(recorder.clone()),
             ReadKind::Ondemand,
-            fetch(1 << 20),
+            CacheOptions::default(),
         )
         .unwrap();
+
         let mut buf = vec![0u8; 8192];
-        // Chunks 5 and 6 of group 1 (group offsets 4 KiB and 8 KiB).
-        cached.read_at(16384 + 4096, &mut buf).unwrap();
-        assert_eq!(buf, image[16384 + 4096..16384 + 12288]);
-        // A second read of the same bytes, now all ready, adds nothing.
-        cached.read_at(16384 + 4096, &mut buf).unwrap();
-        // A read into another group names that group, once.
-        cached.read_at(3 * 16384, &mut buf[..16]).unwrap();
-        cached.read_at(3 * 16384 + 16, &mut buf[..16]).unwrap();
+        for _ in 0..2 {
+            cache.read_at(20480, &mut buf).unwrap();
+            assert_eq!(buf, image[20480..28672]);
+        }
+        cache.read_at(49152, &mut buf[..16]).unwrap();
+        cache.read_at(49168, &mut buf[..16]).unwrap();
+
         let entries: Vec<(u32, u32)> = recorder
             .snapshot()
             .entries
@@ -1838,9 +1802,52 @@ mod tests {
     }
 
     #[test]
-    fn fetched_chunk_groups_exclude_read_ahead_and_preserve_ondemand_record() {
-        let backend_dir = tempdir().unwrap();
-        // Unequal chunk groups with sub-64-KiB boundaries and zero padding.
+    fn read_at_never_sees_chunk_groups_a_racing_prefetch_has_not_filled() {
+        let groups: Vec<Vec<Vec<u8>>> = (0..64)
+            .map(|index| vec![vec![index as u8 + 1; 4096]])
+            .collect();
+        let (data, meta) = from_chunk_groups(BlobMetadataCompressor::None, 4096, &groups, None);
+        let image = uncompressed_data(&groups);
+        let backend = Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data, &meta));
+        let options = CacheOptions {
+            fetch_size: 8 * 4096,
+            ..CacheOptions::default()
+        };
+
+        for peer in [false, true] {
+            for round in 0..500usize {
+                let cache_dir = tempdir().unwrap();
+                let reader =
+                    LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options)
+                        .unwrap();
+                let other =
+                    LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options)
+                        .unwrap();
+                let prefetcher = if peer { &other } else { &reader };
+                thread::scope(|scope| {
+                    scope.spawn(|| {
+                        prefetcher
+                            .prefetch_all(1, Duration::ZERO, &AtomicBool::new(false))
+                            .unwrap()
+                    });
+                    for thread in 0..16usize {
+                        let (reader, image) = (&reader, &image);
+                        scope.spawn(move || {
+                            for step in 0..64usize {
+                                let offset = ((step * 7 + thread * 13 + round) % 64) * 4096 + 17;
+                                let mut byte = [0u8; 1];
+                                reader.read_at(offset as u64, &mut byte).unwrap();
+                                assert_eq!(byte[0], image[offset], "peer: {peer}");
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn ensure_chunk_group_range_records_only_the_chunk_groups_read() {
         let groups = vec![
             vec![vec![0x11; 4096], vec![0x12; 100]],
             vec![vec![0x21; 4096]],
@@ -1852,87 +1859,301 @@ mod tests {
             &groups,
             Some(BlobMetadataDigester::Blake3),
         );
-        let full_blob_id = FullBlob::new(&data)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-        let cache_dir = tempdir().unwrap();
-        let backend = CountingBackend::new(backend_dir.path());
+        let image = uncompressed_data(&groups);
+        let backend = Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data, &meta));
         let recorder = Arc::new(OndemandRecorder::default());
-        let cached = LocalBlobCache::open_with_ondemand_recorder(
-            full_blob_id,
+        let cache_dir = tempdir().unwrap();
+        let cache = LocalBlobCache::open_with_ondemand_recorder(
+            BLOB_ID,
             7,
             cache_dir.path(),
             backend.clone(),
             Some(recorder.clone()),
             ReadKind::Ondemand,
-            fetch(1 << 20),
+            CacheOptions::default(),
         )
         .unwrap();
+
         assert_eq!(
-            cached.ensure_chunk_group_range(u64::MAX, 0).unwrap(),
+            cache.ensure_chunk_group_range(u64::MAX, 0).unwrap(),
             u64::MAX..u64::MAX
         );
-        assert_eq!(backend.reads(), 0);
-        assert_eq!(cached.ensure_chunk_group_range(4096, 1).unwrap(), 0..8192);
-        // One compressed read warms all chunk groups; only the first was accessed.
-        assert_eq!(backend.reads(), 1);
-        assert!(cached.is_all_ready());
+        assert_eq!(backend.read_calls(), 0);
+        assert_eq!(cache.ensure_chunk_group_range(4096, 1).unwrap(), 0..8192);
+        assert_eq!(backend.read_calls(), 1);
+        assert!(cache.is_all_ready());
+        assert_eq!(fs::read(&cache.data_path).unwrap(), image);
+        let recorded: Vec<u32> = recorder
+            .snapshot()
+            .entries
+            .iter()
+            .map(|entry| entry.chunk_group_index)
+            .collect();
+        assert_eq!(recorded, vec![0]);
+
+        assert_eq!(cache.ensure_chunk_group_range(8191, 2).unwrap(), 0..12288);
         assert_eq!(
-            fs::read(&cached.cache_data_path).unwrap(),
-            uncompressed_data(&groups)
-        );
-        assert_eq!(recorder.snapshot().entries.len(), 1);
-        assert_eq!(recorder.snapshot().entries[0].chunk_group_index, 0);
-        assert_eq!(cached.ensure_chunk_group_range(8191, 2).unwrap(), 0..12288);
-        assert_eq!(
-            cached.ensure_chunk_group_range(8192, 4096).unwrap(),
+            cache.ensure_chunk_group_range(8192, 4096).unwrap(),
             8192..12288
         );
-        assert_eq!(recorder.snapshot().entries.len(), 2);
-        assert_eq!(recorder.snapshot().entries[1].chunk_group_index, 1);
-        assert_eq!(backend.reads(), 1);
         assert_eq!(
-            cached.ensure_chunk_group_range(24575, 1).unwrap(),
+            cache.ensure_chunk_group_range(24575, 1).unwrap(),
             12288..24576
         );
+        assert_eq!(backend.read_calls(), 1);
+        let recorded: Vec<u32> = recorder
+            .snapshot()
+            .entries
+            .iter()
+            .map(|entry| entry.chunk_group_index)
+            .collect();
+        assert_eq!(recorded, vec![0, 1, 2]);
         for offset in [24576, u64::MAX] {
-            assert_eq!(
-                cached
-                    .ensure_chunk_group_range(offset, 1)
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::InvalidInput,
-                "offset={offset}"
-            );
+            let err = cache.ensure_chunk_group_range(offset, 1).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "offset: {offset}");
         }
     }
 
     #[test]
-    fn fetched_chunk_groups_propagate_payload_failure() {
-        let backend_dir = tempdir().unwrap();
-        let (data, meta, _, _) = groups_blob();
-        let id = FullBlob::new(&data)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
+    fn ensure_chunk_group_range_fails_on_a_missing_payload() {
+        let payload = vec![0x44u8; 4096];
+        let meta = single_chunk_group(&payload);
+        let backend = Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, payload, &meta));
+        backend.inject(FaultRule::read(Fault::Truncate { len: 0 }));
         let cache_dir = tempdir().unwrap();
-        let cache = open(
-            id,
+        let cache = LocalBlobCache::open(
+            BLOB_ID,
+            1,
             cache_dir.path(),
-            CountingBackend::new(backend_dir.path()),
+            backend,
             CacheOptions::default(),
-        );
-        // Truncate the payload because the backend may retain an open fd.
-        File::create(backend_dir.path().join(hex::encode(id))).unwrap();
-        assert!(cache.ensure_chunk_group_range(4096, 4096).is_err());
-        assert!(cache.ready_ranges(4096, 4096).unwrap().is_empty());
+        )
+        .unwrap();
+
+        let err = cache.ensure_chunk_group_range(1024, 1024).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(cache.ready_ranges(0, 4096).unwrap().is_empty());
     }
 
-    /// Scattered chunks reach their padded offsets with zero tail gaps,
-    /// whole-block gaps stay unwritten, and runs split at the iovec limit.
     #[test]
-    fn scatter_batch_gathers_chunks_into_contiguous_runs() {
+    fn prefetch_all_fills_the_blob_in_batches_and_skips_ready_chunk_groups() {
+        let groups: Vec<Vec<Vec<u8>>> = (1..=4u8)
+            .map(|fill| vec![vec![fill; 12288], vec![!fill; 3996]])
+            .collect();
+        let (data, meta) = from_chunk_groups(
+            BlobMetadataCompressor::Zstd,
+            16384,
+            &groups,
+            Some(BlobMetadataDigester::Blake3),
+        );
+        let image = uncompressed_data(&groups);
+        let test_cases = vec![
+            (0, 1, Some(32768), 4),
+            (CacheOptions::default().fetch_size, 1, None, 1),
+            (8192, 2, None, 3),
+        ];
+
+        for (fetch_size, workers, read_first, read_calls) in test_cases {
+            let backend =
+                Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data.clone(), &meta));
+            let cache_dir = tempdir().unwrap();
+            let options = CacheOptions {
+                fetch_size,
+                ..CacheOptions::default()
+            };
+            let cache =
+                LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options)
+                    .unwrap();
+            if let Some(offset) = read_first {
+                cache.read_at(offset, &mut [0u8; 16]).unwrap();
+                assert_eq!(backend.read_calls(), 1);
+            }
+
+            for _ in 0..2 {
+                cache
+                    .prefetch_all(workers, Duration::ZERO, &AtomicBool::new(false))
+                    .unwrap();
+                assert_eq!(backend.read_calls(), read_calls, "workers: {workers}");
+            }
+            assert!(cache.is_all_ready());
+            assert_eq!(fs::read(&cache.data_path).unwrap(), image);
+        }
+    }
+
+    #[test]
+    fn prefetch_all_rejects_a_bad_crc32_before_publishing() {
+        let payload = vec![0xacu8; 4096];
+        let meta = with_wrong_chunk_group_checksum(&single_chunk_group(&payload), 0);
+        let backend = Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, payload, &meta));
+        let cache_dir = tempdir().unwrap();
+        let cache = LocalBlobCache::open(
+            BLOB_ID,
+            1,
+            cache_dir.path(),
+            backend,
+            CacheOptions::default(),
+        )
+        .unwrap();
+
+        let err = cache
+            .prefetch_all(4, Duration::ZERO, &AtomicBool::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(is_chunk_group_crc_mismatch(&err));
+        assert!(!cache.is_chunk_group_ready(0));
+    }
+
+    #[test]
+    fn prefetch_lock_is_given_up_once_another_process_filled_the_blob() {
+        let payload = vec![0x42u8; 4096];
+        let meta = single_chunk_group(&payload);
+        let backend =
+            Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, payload.clone(), &meta));
+        let cache_dir = tempdir().unwrap();
+        let owner = LocalBlobCache::open(
+            BLOB_ID,
+            1,
+            cache_dir.path(),
+            backend.clone(),
+            CacheOptions::default(),
+        )
+        .unwrap();
+        let waiter = LocalBlobCache::open(
+            BLOB_ID,
+            1,
+            cache_dir.path(),
+            backend.clone(),
+            CacheOptions::default(),
+        )
+        .unwrap();
+        let interrupt = AtomicBool::new(false);
+
+        let guard = owner.prefetch_lock(Duration::ZERO, &interrupt).unwrap();
+        owner.prefetch_all(1, Duration::ZERO, &interrupt).unwrap();
+        assert_eq!(backend.read_calls(), 1);
+        assert!(waiter.prefetch_lock(Duration::ZERO, &interrupt).is_none());
+        assert!(waiter.is_chunk_group_ready(0));
+        drop(guard);
+        assert!(waiter.prefetch_lock(Duration::ZERO, &interrupt).is_some());
+
+        waiter.prefetch_all(1, Duration::ZERO, &interrupt).unwrap();
+        let mut all = vec![0u8; 4096];
+        waiter.read_at(0, &mut all).unwrap();
+        assert_eq!(all, payload);
+        assert_eq!(backend.read_calls(), 1);
+    }
+
+    #[test]
+    fn prefetch_lock_held_elsewhere_bounds_the_wait_and_never_blocks_reads() {
+        let payload = vec![0x33u8; 4096];
+        let meta = single_chunk_group(&payload);
+        let test_cases = vec![
+            (Duration::from_millis(50), false, Duration::from_millis(50)),
+            (Duration::from_secs(10), true, Duration::ZERO),
+        ];
+
+        for (timeout, interrupted, wait) in test_cases {
+            let backend =
+                Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, payload.clone(), &meta));
+            let cache_dir = tempdir().unwrap();
+            let owner = LocalBlobCache::open(
+                BLOB_ID,
+                1,
+                cache_dir.path(),
+                backend.clone(),
+                CacheOptions::default(),
+            )
+            .unwrap();
+            let waiter = LocalBlobCache::open(
+                BLOB_ID,
+                1,
+                cache_dir.path(),
+                backend,
+                CacheOptions::default(),
+            )
+            .unwrap();
+            let _guard = owner
+                .prefetch_lock(Duration::ZERO, &AtomicBool::new(false))
+                .unwrap();
+
+            let start = Instant::now();
+            assert!(waiter
+                .prefetch_lock(timeout, &AtomicBool::new(interrupted))
+                .is_none());
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed >= wait && elapsed < wait + Duration::from_secs(1),
+                "elapsed: {elapsed:?}"
+            );
+
+            let mut all = vec![0u8; 4096];
+            waiter.read_at(0, &mut all).unwrap();
+            assert_eq!(all, payload);
+        }
+    }
+
+    #[test]
+    fn prefetch_lock_takes_the_file_created_again_after_removal() {
+        let payload = vec![0x66u8; 4096];
+        let meta = single_chunk_group(&payload);
+        let backend = Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, payload, &meta));
+        let cache_dir = tempdir().unwrap();
+        let first = LocalBlobCache::open(
+            BLOB_ID,
+            1,
+            cache_dir.path(),
+            backend.clone(),
+            CacheOptions::default(),
+        )
+        .unwrap();
+        let second = LocalBlobCache::open(
+            BLOB_ID,
+            1,
+            cache_dir.path(),
+            backend,
+            CacheOptions::default(),
+        )
+        .unwrap();
+        let interrupt = AtomicBool::new(false);
+
+        let guard = first.prefetch_lock(Duration::ZERO, &interrupt).unwrap();
+        fs::remove_file(&first.prefetch_lock_path).unwrap();
+        drop(guard);
+
+        let guard = second.prefetch_lock(Duration::ZERO, &interrupt).unwrap();
+        assert!(guard.metadata().unwrap().nlink() > 0);
+        assert!(first
+            .prefetch_lock(Duration::from_millis(20), &interrupt)
+            .is_none());
+    }
+
+    #[test]
+    fn prefetch_lock_is_skipped_when_the_lock_file_cannot_be_opened() {
+        let payload = vec![0x21u8; 4096];
+        let meta = single_chunk_group(&payload);
+        let backend =
+            Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, payload.clone(), &meta));
+        let cache_dir = tempdir().unwrap();
+        let cache = LocalBlobCache::open(
+            BLOB_ID,
+            1,
+            cache_dir.path(),
+            backend,
+            CacheOptions::default(),
+        )
+        .unwrap();
+        fs::create_dir(&cache.prefetch_lock_path).unwrap();
+
+        assert!(cache
+            .prefetch_lock(Duration::ZERO, &AtomicBool::new(false))
+            .is_none());
+        let mut all = vec![0u8; 4096];
+        cache.read_at(0, &mut all).unwrap();
+        assert_eq!(all, payload);
+    }
+
+    #[test]
+    fn chunk_writer_gathers_chunks_into_runs() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("cache");
         let file = OpenOptions::new()
@@ -1943,134 +2164,62 @@ mod tests {
             .open(&path)
             .unwrap();
         let block = EROFS_BLOCK_SIZE as u64;
-        // (offset, fill, len): tail gaps below a block between chunks, then a
-        // two-block hole before the last chunk.
         let chunks = [
-            (0, 0xa1u8, 100usize),
-            (block, 0xb2, 5000),
-            (3 * block, 0xc3, 40),
-            (6 * block, 0xd4, 4096),
-            (7 * block, 0xe5, 1),
+            (0, vec![0xa1u8; 100]),
+            (block, vec![0xb2; 5000]),
+            (3 * block, vec![0xc3; 40]),
+            (6 * block, vec![0xd4; 4096]),
+            (7 * block, vec![0xe5; 1]),
         ];
-        let data: Vec<Vec<u8>> = chunks.iter().map(|(_, b, n)| vec![*b; *n]).collect();
         let mut expected = vec![0u8; 7 * block as usize + 1];
-        for ((offset, _, _), bytes) in chunks.iter().zip(&data) {
+        for (offset, bytes) in &chunks {
             expected[*offset as usize..*offset as usize + bytes.len()].copy_from_slice(bytes);
         }
 
         for max_iov in [2usize, 3, 1024] {
             file.set_len(0).unwrap();
-            let mut batch = ScatterBatch::new(&file);
-            batch.max_iov = max_iov;
-            for ((offset, _, _), bytes) in chunks.iter().zip(&data) {
-                batch.push(*offset, bytes).unwrap();
+            let mut writer = ChunkWriter::new(&file);
+            writer.max_iov = max_iov;
+            for (offset, bytes) in &chunks {
+                writer.push(*offset, bytes).unwrap();
             }
-            batch.flush().unwrap();
-            let written = fs::read(&path).unwrap();
-            assert_eq!(written, expected, "max_iov {max_iov}");
+            writer.flush().unwrap();
+            assert_eq!(fs::read(&path).unwrap(), expected, "max_iov: {max_iov}");
         }
 
-        // The whole-block hole before block 6 is never written: the file is
-        // sparse there (best effort, so only the content is asserted above)
-        // and the run restarts at the hole's end.
-        let mut batch = ScatterBatch::new(&file);
-        batch.push(3 * block, &data[2]).unwrap();
-        assert_eq!(batch.iov.len(), 1);
-        batch.push(6 * block, &data[3]).unwrap();
-        assert_eq!(batch.iov.len(), 1, "a whole-block gap starts a new run");
-        assert_eq!(batch.run_start, 6 * block);
-        batch.push(7 * block, &data[4]).unwrap();
-        assert_eq!(batch.iov.len(), 2, "back-to-back blocks share a run");
-        batch.flush().unwrap();
-    }
-
-    /// Wraps a real backend and counts data-range reads, so tests can assert
-    /// that cross-process sharing (group map + prefetch lock + batch skip)
-    /// actually eliminates duplicate backend traffic.
-    struct CountingBackend {
-        inner: Local,
-        reads: AtomicUsize,
-    }
-
-    impl CountingBackend {
-        fn new(dir: &Path) -> Arc<Self> {
-            Arc::new(Self {
-                inner: Local::new(dir.to_path_buf(), Arc::new(Metrics::new())),
-                reads: AtomicUsize::new(0),
-            })
-        }
-
-        fn reads(&self) -> usize {
-            self.reads.load(Ordering::SeqCst)
-        }
-    }
-
-    impl Backend for CountingBackend {
-        fn metrics(&self) -> &Arc<Metrics> {
-            self.inner.metrics()
-        }
-
-        fn get_blob_metadata(
-            &self,
-            blob_id: &[u8; SHA256_DIGEST_SIZE],
-        ) -> io::Result<BlobMetadata> {
-            self.inner.get_blob_metadata(blob_id)
-        }
-
-        fn get(
-            &self,
-            blob_id: &[u8; SHA256_DIGEST_SIZE],
-            offset: u64,
-            len: usize,
-        ) -> io::Result<Box<dyn BufRead + Send>> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            self.inner.get(blob_id, offset, len)
-        }
+        let mut writer = ChunkWriter::new(&file);
+        writer.push(3 * block, &chunks[2].1).unwrap();
+        assert_eq!(writer.iov.len(), 1);
+        writer.push(6 * block, &chunks[3].1).unwrap();
+        assert_eq!(writer.iov.len(), 1);
+        assert_eq!(writer.run_start, 6 * block);
+        writer.push(7 * block, &chunks[4].1).unwrap();
+        assert_eq!(writer.iov.len(), 2);
+        writer.flush().unwrap();
     }
 
     #[test]
-    fn local_blob_cache_fetches_from_local_backend() {
-        let backend_dir = tempdir().unwrap();
+    fn cache_bytes_gauge_follows_the_shared_chunk_group_map() {
+        let groups: Vec<Vec<Vec<u8>>> = (1..=4u8)
+            .map(|fill| vec![vec![fill; 12288], vec![!fill; 3996]])
+            .collect();
+        let (data, meta) = from_chunk_groups(
+            BlobMetadataCompressor::Zstd,
+            16384,
+            &groups,
+            Some(BlobMetadataDigester::Blake3),
+        );
+        let image = uncompressed_data(&groups);
+        let blob_bytes = meta.uncompressed_size() as f64;
+        let group_bytes = f64::from(meta.chunk_group(0).unwrap().uncompressed_size());
+        let backend = Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data.clone(), &meta));
+        let metrics = backend.metrics().clone();
         let cache_dir = tempdir().unwrap();
-        let payload = vec![0xceu8; 4096];
-        let meta = single_chunk_group(&payload);
-        let full_blob_id = FullBlob::new(&payload)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-
-        let backend: Arc<dyn Backend> = Arc::new(Local::new(
-            backend_dir.path().to_path_buf(),
-            Arc::new(Metrics::new()),
-        ));
-        let cached = LocalBlobCache::open(
-            full_blob_id,
-            1,
-            cache_dir.path(),
-            backend,
-            CacheOptions::default(),
-        )
-        .unwrap();
-
-        let mut buf = vec![0u8; 1024];
-        cached.read_at(512, &mut buf).unwrap();
-
-        assert_eq!(buf, payload[512..1536]);
-        assert!(cached.is_chunk_group_ready(0));
-        assert!(!cached.is_ondemand());
-        assert!(cached.read_at(4096, &mut buf).is_err());
-    }
-
-    #[test]
-    fn cache_bytes_are_read_from_the_shared_group_map_when_gathered() {
-        let backend_dir = tempdir().unwrap();
-        let cache_dir = tempdir().unwrap();
-        let (data, meta, _, image) = groups_blob();
-        let full_blob_id = FullBlob::new(&data)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-        let gauge = |metrics: &Metrics, status: &str| -> Option<f64> {
+        let options = CacheOptions {
+            fetch_size: 0,
+            ..CacheOptions::default()
+        };
+        let gauge = |status: &str| -> Option<f64> {
             metrics
                 .registry()
                 .gather()
@@ -2080,239 +2229,180 @@ mod tests {
                 .find(|metric| metric.get_label()[0].get_value() == status)
                 .map(|metric| metric.get_gauge().get_value())
         };
-        let open = |metrics: &Arc<Metrics>| {
-            let backend: Arc<dyn Backend> = Arc::new(Local::new(
-                backend_dir.path().to_path_buf(),
-                metrics.clone(),
-            ));
-            BlobCaches::new(
-                [(1u16, full_blob_id)],
-                backend,
-                Some(cache_dir.path()),
-                None,
-                fetch(0),
-            )
-            .unwrap()
-        };
-        let blob_bytes = meta.uncompressed_size() as f64;
-        let group_bytes = f64::from(meta.chunk_group(0).unwrap().uncompressed_size());
 
-        let metrics = Arc::new(Metrics::new());
-        let caches = open(&metrics);
-        assert_eq!(gauge(&metrics, "cached"), Some(0.0));
-        assert_eq!(gauge(&metrics, "uncached"), Some(0.0));
+        let caches = BlobCaches::new(
+            [(1u16, BLOB_ID)],
+            backend.clone(),
+            Some(cache_dir.path()),
+            None,
+            options,
+        )
+        .unwrap();
+        assert_eq!(gauge("cached"), Some(0.0));
+        assert_eq!(gauge("uncached"), Some(0.0));
 
         let cache = caches.cache(1, ReadKind::Ondemand).unwrap();
-        assert_eq!(gauge(&metrics, "cached"), Some(0.0));
-        assert_eq!(gauge(&metrics, "uncached"), Some(blob_bytes));
+        assert_eq!(gauge("cached"), Some(0.0));
+        assert_eq!(gauge("uncached"), Some(blob_bytes));
 
         let mut buf = vec![0u8; 16];
         cache.read_at(0, &mut buf).unwrap();
         assert_eq!(buf, image[..16]);
-        assert_eq!(gauge(&metrics, "cached"), Some(group_bytes));
-        assert_eq!(gauge(&metrics, "uncached"), Some(blob_bytes - group_bytes));
+        assert_eq!(gauge("cached"), Some(group_bytes));
+        assert_eq!(gauge("uncached"), Some(blob_bytes - group_bytes));
 
-        let other = open(&Arc::new(Metrics::new()));
+        let other = BlobCaches::new(
+            [(1u16, BLOB_ID)],
+            Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data, &meta)),
+            Some(cache_dir.path()),
+            None,
+            options,
+        )
+        .unwrap();
         other
             .cache(1, ReadKind::Ondemand)
             .unwrap()
             .read_at(16384, &mut buf)
             .unwrap();
-        assert_eq!(gauge(&metrics, "cached"), Some(2.0 * group_bytes));
-        assert_eq!(
-            gauge(&metrics, "uncached"),
-            Some(blob_bytes - 2.0 * group_bytes)
-        );
+        assert_eq!(gauge("cached"), Some(2.0 * group_bytes));
+        assert_eq!(gauge("uncached"), Some(blob_bytes - 2.0 * group_bytes));
 
         drop(caches);
-        assert_eq!(gauge(&metrics, "cached"), None);
+        assert_eq!(gauge("cached"), None);
 
-        let reopened = open(&metrics);
-        reopened.cache(1, ReadKind::Ondemand).unwrap();
-        assert_eq!(gauge(&metrics, "cached"), Some(2.0 * group_bytes));
+        let caches = BlobCaches::new(
+            [(1u16, BLOB_ID)],
+            backend,
+            Some(cache_dir.path()),
+            None,
+            options,
+        )
+        .unwrap();
+        caches.cache(1, ReadKind::Ondemand).unwrap();
+        assert_eq!(gauge("cached"), Some(2.0 * group_bytes));
     }
 
     #[test]
-    fn stale_group_map_without_data_file_is_reset() {
+    fn open_rejects_a_blob_meta_with_a_bad_header_crc32() {
+        let payload = vec![0xbdu8; 4096];
         let backend_dir = tempdir().unwrap();
-        let cache_dir = tempdir().unwrap();
-        let payload = vec![0x3du8; 4096];
-        let meta = single_chunk_group(&payload);
-        let full_blob_id = FullBlob::new(&payload)
-            .with_blob_metadata(&meta)
+        let blob_id = FullBlob::new(&payload)
+            .with_blob_metadata(&single_chunk_group(&payload))
             .with_blob_metadata_file()
             .save_in(backend_dir.path());
-        let backend: Arc<dyn Backend> = Arc::new(Local::new(
+        let blob_metadata_path = backend_dir
+            .path()
+            .join(format!("{}.blob.meta", hex::encode(blob_id)));
+        let mut raw = fs::read(&blob_metadata_path).unwrap();
+        raw[16] ^= 0xff;
+        fs::write(&blob_metadata_path, raw).unwrap();
+        let backend = Arc::new(Local::new(
             backend_dir.path().to_path_buf(),
             Arc::new(Metrics::new()),
         ));
+        let cache_dir = tempdir().unwrap();
 
-        // Warm the cache: data file created, group marked ready, sticky
-        // all-ready flag latched.
-        {
-            let cached = LocalBlobCache::open(
-                full_blob_id,
-                1,
-                cache_dir.path(),
-                backend.clone(),
-                CacheOptions::default(),
-            )
-            .unwrap();
-            let mut buf = vec![0u8; 1024];
-            cached.read_at(0, &mut buf).unwrap();
-            assert!(cached.chunk_group_map.is_all_ready());
-        }
-
-        // Model the operational accident: the data file is removed while the
-        // group map survives. Reopening must reset the group map instead of
-        // trusting ready bits that now point at sparse holes.
-        let prefix = hex::encode(backend.full_blob_id(&full_blob_id).unwrap());
-        fs::remove_file(cache_dir.path().join(format!("{prefix}.blob.data"))).unwrap();
-
-        let reopened = LocalBlobCache::open(
-            full_blob_id,
+        let err = LocalBlobCache::open(
+            blob_id,
             1,
             cache_dir.path(),
             backend,
             CacheOptions::default(),
         )
+        .err()
         .unwrap();
-        assert!(!reopened.is_chunk_group_ready(0));
-        assert!(!reopened.chunk_group_map.is_all_ready());
-
-        // The blob still reads correctly end-to-end after the reset.
-        let mut buf = vec![0u8; 1024];
-        reopened.read_at(512, &mut buf).unwrap();
-        assert_eq!(buf, payload[512..1536]);
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(err.to_string().contains("crc32"));
+        assert!(!cache_dir
+            .path()
+            .join(format!("{}.blob.meta", hex::encode(blob_id)))
+            .exists());
     }
 
     #[test]
-    fn open_times_out_on_a_held_reset_lock_and_resets_the_stale_group_map_on_retry() {
-        let test_cases = vec![true, false];
+    fn open_times_out_on_a_held_reset_lock_and_resets_on_retry() {
+        let payload = vec![0x3du8; 4096];
+        let meta = single_chunk_group(&payload);
 
-        for skip_verify_checksums in test_cases {
-            let backend_dir = tempdir().unwrap();
+        for skip_verify_checksums in [true, false] {
+            let backend =
+                Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, payload.clone(), &meta));
             let cache_dir = tempdir().unwrap();
-            let payload = vec![0x3du8; 4096];
-            let meta = single_chunk_group(&payload);
-            let full_blob_id = FullBlob::new(&payload)
-                .with_blob_metadata(&meta)
-                .with_blob_metadata_file()
-                .save_in(backend_dir.path());
-            let backend = CountingBackend::new(backend_dir.path());
             let options = CacheOptions {
                 skip_verify_checksums,
                 ..CacheOptions::default()
             };
-            let cached = open(full_blob_id, cache_dir.path(), backend.clone(), options);
-            let mut buf = [0u8; 32];
-            cached.read_at(0, &mut buf).unwrap();
-            assert_eq!(buf, payload[..32]);
-            assert!(cached.is_chunk_group_ready(0));
-            assert!(cached.chunk_group_map.is_all_ready());
-            let data_path = cached.cache_data_path.clone();
-            drop(cached);
+            let cache =
+                LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options)
+                    .unwrap();
+            cache.read_at(0, &mut [0u8; 16]).unwrap();
+            assert!(cache.is_all_ready());
+            let data_path = cache.data_path.clone();
+            drop(cache);
             fs::remove_file(&data_path).unwrap();
             let map_path = cache_dir
                 .path()
-                .join(format!("{}.group.map", hex::encode(full_blob_id)));
+                .join(format!("{}.group.map", hex::encode(BLOB_ID)));
             let map_inode = fs::metadata(&map_path).unwrap().ino();
-            let lock = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&map_path)
+            let map_file = File::open(&map_path).unwrap();
+            assert_eq!(
+                unsafe { libc::flock(map_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+
+            let start = Instant::now();
+            let err = LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options)
+                .err()
                 .unwrap();
-            // SAFETY: `lock` keeps the descriptor open for the duration of the call.
-            let locked = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            assert_eq!(locked, 0);
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(start.elapsed() >= Duration::from_secs(2));
+            assert!(!data_path.exists());
 
-            let started = Instant::now();
-            let err =
-                LocalBlobCache::open(full_blob_id, 1, cache_dir.path(), backend.clone(), options)
-                    .err()
+            drop(map_file);
+            let cache =
+                LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options)
                     .unwrap();
-            let elapsed = started.elapsed();
-
-            assert_eq!(
-                err.kind(),
-                io::ErrorKind::TimedOut,
-                "skip_verify_checksums={skip_verify_checksums}"
-            );
-            assert!(
-                elapsed >= Duration::from_secs(2),
-                "skip_verify_checksums={skip_verify_checksums}"
-            );
-            assert!(
-                !data_path.exists(),
-                "skip_verify_checksums={skip_verify_checksums}"
-            );
-
-            drop(lock);
-            let retry = open(full_blob_id, cache_dir.path(), backend.clone(), options);
-
-            assert!(
-                !retry.is_chunk_group_ready(0),
-                "skip_verify_checksums={skip_verify_checksums}"
-            );
-            assert!(
-                !retry.chunk_group_map.is_all_ready(),
-                "skip_verify_checksums={skip_verify_checksums}"
-            );
-            buf.fill(0);
-            retry.read_at(0, &mut buf).unwrap();
-            assert_eq!(
-                buf,
-                payload[..32],
-                "skip_verify_checksums={skip_verify_checksums}"
-            );
-            assert_eq!(
-                backend.reads(),
-                2,
-                "skip_verify_checksums={skip_verify_checksums}"
-            );
-            assert_eq!(
-                fs::metadata(&map_path).unwrap().ino(),
-                map_inode,
-                "skip_verify_checksums={skip_verify_checksums}"
-            );
+            assert!(cache.ready_ranges(0, 4096).unwrap().is_empty());
+            let mut all = vec![0u8; 4096];
+            cache.read_at(0, &mut all).unwrap();
+            assert_eq!(all, payload);
+            assert_eq!(backend.read_calls(), 2);
+            assert_eq!(fs::metadata(&map_path).unwrap().ino(), map_inode);
         }
     }
 
     #[test]
-    fn open_waiting_on_the_reset_lock_keeps_a_peers_replacement() {
-        use std::sync::mpsc;
-
-        let backend_dir = tempdir().unwrap();
-        let cache_dir = tempdir().unwrap();
+    fn open_waiting_on_the_reset_lock_keeps_the_file_another_process_rebuilt() {
         let payload = vec![0x5au8; 4096];
         let meta = single_chunk_group(&payload);
-        let full_blob_id = FullBlob::new(&payload)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-        let backend = CountingBackend::new(backend_dir.path());
+        let backend =
+            Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, payload.clone(), &meta));
+        let cache_dir = tempdir().unwrap();
         let options = CacheOptions {
             skip_verify_checksums: true,
             ..CacheOptions::default()
         };
-        let cached = open(full_blob_id, cache_dir.path(), backend.clone(), options);
-        let mut buf = [0u8; 32];
-        cached.read_at(0, &mut buf).unwrap();
-        assert!(cached.is_chunk_group_ready(0));
-        let data_path = cached.cache_data_path.clone();
-        drop(cached);
+        let cache =
+            LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options).unwrap();
+        cache.read_at(0, &mut [0u8; 32]).unwrap();
+        assert!(cache.is_chunk_group_ready(0));
+        let data_path = cache.data_path.clone();
+        drop(cache);
         fs::remove_file(&data_path).unwrap();
-        let map_path = cache_dir
-            .path()
-            .join(format!("{}.group.map", hex::encode(full_blob_id)));
-        let peer_map = ChunkGroupMap::open(&map_path, 1).unwrap();
-        let guard = peer_map.lock_for_reset().unwrap();
+        let map = ChunkGroupMap::open(
+            &cache_dir
+                .path()
+                .join(format!("{}.group.map", hex::encode(BLOB_ID))),
+            1,
+        )
+        .unwrap();
+        let guard = map.lock_for_reset().unwrap();
         let (tx, rx) = mpsc::channel();
 
         thread::scope(|scope| {
             scope.spawn(|| {
                 tx.send(LocalBlobCache::open(
-                    full_blob_id,
+                    BLOB_ID,
                     1,
                     cache_dir.path(),
                     backend.clone(),
@@ -2327,780 +2417,401 @@ mod tests {
 
             guard.reset();
             fs::write(&data_path, &payload).unwrap();
-            peer_map.set_ready(0).unwrap();
+            map.set_ready(0).unwrap();
             let data_inode = fs::metadata(&data_path).unwrap().ino();
             drop(guard);
-            let reopened = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
 
-            assert!(reopened.is_chunk_group_ready(0));
-            assert!(reopened.chunk_group_map.is_all_ready());
-            reopened.read_at(0, &mut buf).unwrap();
-            assert_eq!(buf, payload[..32]);
-            assert_eq!(backend.reads(), 1);
+            let cache = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert!(cache.is_all_ready());
+            let mut all = vec![0u8; 4096];
+            cache.read_at(0, &mut all).unwrap();
+            assert_eq!(all, payload);
+            assert_eq!(backend.read_calls(), 1);
             assert_eq!(fs::metadata(&data_path).unwrap().ino(), data_inode);
         });
     }
 
     #[test]
-    fn stale_group_map_reset_keeps_the_same_inode() {
-        use std::os::unix::fs::MetadataExt;
-
-        let backend_dir = tempdir().unwrap();
-        let cache_dir = tempdir().unwrap();
-        let payload = vec![0x2eu8; 4096];
-        let meta = single_chunk_group(&payload);
-        let full_blob_id = FullBlob::new(&payload)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-        let backend: Arc<dyn Backend> = Arc::new(Local::new(
-            backend_dir.path().to_path_buf(),
-            Arc::new(Metrics::new()),
-        ));
-
-        // A live handle keeps the group map mapped throughout, standing in for
-        // a process that is already running when the accident happens.
-        let live = LocalBlobCache::open(
-            full_blob_id,
-            1,
-            cache_dir.path(),
-            backend.clone(),
-            CacheOptions::default(),
-        )
-        .unwrap();
-        let mut buf = vec![0u8; 1024];
-        live.read_at(0, &mut buf).unwrap();
-        assert!(live.is_chunk_group_ready(0));
-
-        let prefix = hex::encode(backend.full_blob_id(&full_blob_id).unwrap());
-        let group_map_path = cache_dir.path().join(format!("{prefix}.group.map"));
-        let before = fs::metadata(&group_map_path).unwrap().ino();
-        fs::remove_file(cache_dir.path().join(format!("{prefix}.blob.data"))).unwrap();
-
-        let reopened = LocalBlobCache::open(
-            full_blob_id,
-            1,
-            cache_dir.path(),
-            backend,
-            CacheOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            fs::metadata(&group_map_path).unwrap().ino(),
-            before,
-            "the reset must not replace the group map file"
+    fn open_clears_the_ready_bits_it_cannot_trust() {
+        let groups: Vec<Vec<Vec<u8>>> = (1..=4u8)
+            .map(|fill| vec![vec![fill; 12288], vec![!fill; 3996]])
+            .collect();
+        let (data, meta) = from_chunk_groups(
+            BlobMetadataCompressor::Zstd,
+            16384,
+            &groups,
+            Some(BlobMetadataDigester::Blake3),
         );
+        let image = uncompressed_data(&groups);
+        let test_cases: Vec<(fn(&LocalBlobCache), bool, usize)> = vec![
+            (|_| {}, false, 0),
+            (|cache| cache.chunk_group_map.set_boot_tag(0), true, 0),
+            (
+                |cache| {
+                    File::options()
+                        .write(true)
+                        .open(&cache.data_path)
+                        .unwrap()
+                        .set_len(5 * 16384)
+                        .unwrap()
+                },
+                true,
+                0,
+            ),
+            (
+                |cache| {
+                    File::options()
+                        .write(true)
+                        .open(&cache.data_path)
+                        .unwrap()
+                        .set_len(0)
+                        .unwrap()
+                },
+                true,
+                4,
+            ),
+            (|cache| fs::remove_file(&cache.data_path).unwrap(), true, 4),
+        ];
 
-        // Because the inode is unchanged, the reset is visible through the
-        // mapping the live handle already holds; a replacement inode would
-        // have left it advertising readiness nobody else can see.
-        assert!(!live.is_chunk_group_ready(0));
-        assert!(!reopened.is_chunk_group_ready(0));
-    }
-
-    #[test]
-    fn prefetch_lock_dedups_across_handles() {
-        let backend_dir = tempdir().unwrap();
-        let cache_dir = tempdir().unwrap();
-        let payload = vec![0x5au8; 4096];
-        let meta = single_chunk_group(&payload);
-        let full_blob_id = FullBlob::new(&payload)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-
-        let backend: Arc<dyn Backend> = Arc::new(Local::new(
-            backend_dir.path().to_path_buf(),
-            Arc::new(Metrics::new()),
-        ));
-        // Two handles on the same cache directory model two concurrent
-        // processes (flock contention applies across file descriptors even
-        // within one process).
-        let owner = LocalBlobCache::open(
-            full_blob_id,
-            1,
-            cache_dir.path(),
-            backend.clone(),
-            CacheOptions::default(),
-        )
-        .unwrap();
-        let waiter = LocalBlobCache::open(
-            full_blob_id,
-            1,
-            cache_dir.path(),
-            backend,
-            CacheOptions::default(),
-        )
-        .unwrap();
-
-        let guard = owner.prefetch_lock().expect("first handle takes the lock");
-
-        // The owner finished all groups: the contender must give up on the
-        // lock (returning None) instead of waiting, since the shared group map
-        // already reports everything ready.
-        owner.chunk_group_map.set_ready(0).unwrap();
-        assert!(waiter.prefetch_lock().is_none());
-        assert!(waiter.is_chunk_group_ready(0));
-
-        // Once the owner releases the lock, it is acquirable again.
-        drop(guard);
-        assert!(waiter.prefetch_lock().is_some());
-    }
-
-    #[test]
-    fn prefetch_lock_degrades_when_lock_file_unusable() {
-        let backend_dir = tempdir().unwrap();
-        let cache_dir = tempdir().unwrap();
-        let payload = vec![0x21u8; 4096];
-        let meta = single_chunk_group(&payload);
-        let full_blob_id = FullBlob::new(&payload)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-
-        let backend: Arc<dyn Backend> = Arc::new(Local::new(
-            backend_dir.path().to_path_buf(),
-            Arc::new(Metrics::new()),
-        ));
-        let cached = LocalBlobCache::open(
-            full_blob_id,
-            1,
-            cache_dir.path(),
-            backend,
-            CacheOptions::default(),
-        )
-        .unwrap();
-
-        // Make the lock path unopenable for writing (it is a directory):
-        // locking must degrade to None instead of failing or hanging, and the
-        // blob must still be readable.
-        fs::create_dir(&cached.prefetch_lock_path).unwrap();
-        assert!(cached.prefetch_lock().is_none());
-        let mut buf = vec![0u8; 512];
-        cached.read_at(0, &mut buf).unwrap();
-        assert_eq!(buf, payload[..512]);
-    }
-
-    /// A cache file that takes no more data fails the fill but not the read.
-    #[test]
-    fn reads_are_served_from_the_backend_when_the_cache_file_refuses_writes() {
-        let backend_dir = tempdir().unwrap();
-        let (data, meta, _, image) = groups_blob();
-        let full_blob_id = FullBlob::new(&data)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-        let cache_dir = tempdir().unwrap();
-        let backend = CountingBackend::new(backend_dir.path());
-        let mut cached = open(full_blob_id, cache_dir.path(), backend.clone(), fetch(0));
-
-        let mut buf = vec![0u8; 100];
-        cached.read_at(10, &mut buf).unwrap();
-        assert_eq!(backend.reads(), 1);
-
-        // A descriptor opened for reading refuses every write, as a full
-        // disk does.
-        cached.cache_file = Arc::new(File::open(&cached.cache_data_path).unwrap());
-        let mut all = vec![0u8; image.len()];
-        cached.read_at(0, &mut all).unwrap();
-        assert_eq!(all, image);
-        let mut streamed = Vec::new();
-        cached
-            .write_data_to(16384 + 10, 100, &mut streamed)
+        for (change, cleared, read_calls) in test_cases {
+            let backend =
+                Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data.clone(), &meta));
+            let cache_dir = tempdir().unwrap();
+            let live = LocalBlobCache::open(
+                BLOB_ID,
+                1,
+                cache_dir.path(),
+                backend.clone(),
+                CacheOptions::default(),
+            )
             .unwrap();
-        assert_eq!(streamed, image[16394..16494]);
-
-        assert!((1..4).all(|index| !cached.is_chunk_group_ready(index)));
-        assert!(cached.ensure_range(16384, 4096).is_err());
-
-        let followers = AtomicUsize::new(0);
-        thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    let mut buf = vec![0u8; 100];
-                    cached.read_at(2 * 16384 + 10, &mut buf).unwrap();
-                    assert_eq!(buf, image[2 * 16384 + 10..2 * 16384 + 110]);
-                    followers.fetch_add(1, Ordering::Relaxed);
-                });
-            }
-        });
-        assert_eq!(followers.into_inner(), 4);
-    }
-
-    #[test]
-    fn on_demand_reads_ignore_a_held_prefetch_lock() {
-        let backend_dir = tempdir().unwrap();
-        let cache_dir = tempdir().unwrap();
-        let payload = vec![0x77u8; 4096];
-        let meta = single_chunk_group(&payload);
-        let full_blob_id = FullBlob::new(&payload)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-
-        let backend: Arc<dyn Backend> = Arc::new(Local::new(
-            backend_dir.path().to_path_buf(),
-            Arc::new(Metrics::new()),
-        ));
-        let owner = LocalBlobCache::open(
-            full_blob_id,
-            1,
-            cache_dir.path(),
-            backend.clone(),
-            CacheOptions::default(),
-        )
-        .unwrap();
-        let reader = LocalBlobCache::open(
-            full_blob_id,
-            1,
-            cache_dir.path(),
-            backend,
-            CacheOptions::default(),
-        )
-        .unwrap();
-
-        // Another instance holds the prefetch lock; the on-demand read path
-        // must proceed immediately (fetch the cold group itself) rather than
-        // queueing behind the lock.
-        let _guard = owner.prefetch_lock().expect("owner takes the lock");
-        let mut buf = vec![0u8; 1024];
-        reader.read_at(0, &mut buf).unwrap();
-        assert_eq!(buf, payload[..1024]);
-    }
-
-    #[test]
-    fn prefetch_behind_another_instance_does_no_backend_work() {
-        let backend_dir = tempdir().unwrap();
-        let cache_dir = tempdir().unwrap();
-        let payload = vec![0x42u8; 4096];
-        let meta = single_chunk_group(&payload);
-        let full_blob_id = FullBlob::new(&payload)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-
-        let backend = CountingBackend::new(backend_dir.path());
-        let first = open(
-            full_blob_id,
-            cache_dir.path(),
-            backend.clone(),
-            CacheOptions::default(),
-        );
-        let second = open(
-            full_blob_id,
-            cache_dir.path(),
-            backend.clone(),
-            CacheOptions::default(),
-        );
-
-        // The "owner" instance prefetches everything from the backend.
-        let guard = first.prefetch_lock();
-        first.prefetch_all(1, None).unwrap();
-        let after_owner = backend.reads();
-        assert!(after_owner > 0, "owner must stream from the backend");
-
-        // While the owner still holds the lock, a contending instance sees
-        // every group ready through the shared group map and gives up on the
-        // lock (None) instead of waiting.
-        assert!(second.prefetch_lock().is_none());
-        drop(guard);
-
-        // Repeating the prefetch afterwards issues zero backend reads: every
-        // group is already ready in the shared cache.
-        second.prefetch_all(1, None).unwrap();
-        assert_eq!(backend.reads(), after_owner, "waiter must not re-download");
-
-        // Cross-handle on-demand reads are also served from the shared cache.
-        let mut buf = vec![0u8; 4096];
-        second.read_at(0, &mut buf).unwrap();
-        assert_eq!(buf, payload);
-        assert_eq!(backend.reads(), after_owner);
-    }
-
-    #[test]
-    fn local_blob_cache_rejects_bad_blob_metadata_header_crc32() {
-        let backend_dir = tempdir().unwrap();
-        let cache_dir = tempdir().unwrap();
-        let payload = vec![0xbdu8; 4096];
-        let meta = single_chunk_group(&payload);
-        let full_blob_id = FullBlob::new(&payload)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-        let blob_metadata_path = backend_dir
-            .path()
-            .join(format!("{}.blob.meta", hex::encode(full_blob_id)));
-        let mut raw = fs::read(&blob_metadata_path).unwrap();
-        // Flip a byte of the header crc32 field (offset 16 in the v1 header).
-        raw[16] ^= 0xff;
-        fs::write(&blob_metadata_path, raw).unwrap();
-
-        let backend: Arc<dyn Backend> = Arc::new(Local::new(
-            backend_dir.path().to_path_buf(),
-            Arc::new(Metrics::new()),
-        ));
-        let err = match LocalBlobCache::open(
-            full_blob_id,
-            1,
-            cache_dir.path(),
-            backend,
-            CacheOptions::default(),
-        ) {
-            Ok(_) => panic!("corrupted blob meta crc32 should be rejected"),
-            Err(err) => err,
-        };
-
-        assert_eq!(err.kind(), io::ErrorKind::Other);
-        assert!(err.to_string().contains("crc32"));
-        assert!(!cache_dir
-            .path()
-            .join(format!("{}.blob.meta", hex::encode(full_blob_id)))
-            .exists());
-    }
-
-    /// Prefetch validates each decoded group against its crc32 before
-    /// publishing it.
-    #[test]
-    fn prefetch_rejects_bad_crc32_before_marking_groups_ready() {
-        let backend_dir = tempdir().unwrap();
-        let cache_dir = tempdir().unwrap();
-        let payload = vec![0xacu8; 4096];
-        let meta = BlobMetadata::new(
-            1,
-            1,
-            BlobMetadataCompressor::None,
-            None,
-            vec![
-                nydus_format::blob::BlobMetadataChunkGroup::new(
-                    0,
-                    0,
-                    0,
-                    4096,
-                    crc32c::crc32c(&payload).wrapping_add(1),
-                ),
-                nydus_format::blob::BlobMetadataChunkGroup::new(4096, 1, 1, 0, 0),
-            ],
-            vec![nydus_format::blob::BlobMetadataChunkLength::new(4096)],
-            vec![],
-            vec![],
-        )
-        .unwrap();
-        let full_blob_id = FullBlob::new(&payload)
-            .with_blob_metadata(&meta)
-            .with_blob_metadata_file()
-            .save_in(backend_dir.path());
-
-        let backend: Arc<dyn Backend> = Arc::new(Local::new(
-            backend_dir.path().to_path_buf(),
-            Arc::new(Metrics::new()),
-        ));
-        let cached = LocalBlobCache::open(
-            full_blob_id,
-            1,
-            cache_dir.path(),
-            backend,
-            CacheOptions::default(),
-        )
-        .unwrap();
-
-        let err = cached.prefetch_all(4, None).unwrap_err();
-
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("crc32"));
-        assert!(!cached.is_chunk_group_ready(0));
-    }
-
-    #[test]
-    fn local_blob_cache_reads_data_region_relative_compressed_offsets() {
-        let backend_dir = tempdir().unwrap();
-        let cache_dir = tempdir().unwrap();
-        let payload = vec![0x3du8; 4096];
-        let data_blob_id: [u8; SHA256_DIGEST_SIZE] = Sha256::digest(&payload).into();
-        let meta = single_chunk_group(&payload);
-        let full_blob_id = FullBlob::new(&payload)
-            .with_blob_metadata(&meta)
-            .save_in(backend_dir.path());
-
-        let backend: Arc<dyn Backend> = Arc::new(Local::new(
-            backend_dir.path().to_path_buf(),
-            Arc::new(Metrics::new()),
-        ));
-        let cached = LocalBlobCache::open(
-            full_blob_id,
-            1,
-            cache_dir.path(),
-            backend,
-            CacheOptions::default(),
-        )
-        .unwrap();
-
-        let mut buf = vec![0u8; 512];
-        cached.read_at(256, &mut buf).unwrap();
-
-        assert_eq!(buf, payload[256..768]);
-        assert!(cached.is_chunk_group_ready(0));
-        for suffix in [".blob.data", ".blob.meta", ".group.map"] {
-            assert!(cache_dir
-                .path()
-                .join(format!("{}{suffix}", hex::encode(full_blob_id)))
-                .is_file());
-        }
-        assert!(!cache_dir
-            .path()
-            .join(format!("{}.blob.data", hex::encode(data_blob_id)))
-            .exists());
-    }
-
-    // ---- ready bits across restarts and around a removed or resized file ----
-
-    /// A blob of four 16 KiB groups saved in a fresh backend directory.
-    struct Fixture {
-        backend_dir: tempfile::TempDir,
-        cache_dir: tempfile::TempDir,
-        id: [u8; SHA256_DIGEST_SIZE],
-        image: Vec<u8>,
-    }
-
-    impl Fixture {
-        fn new() -> Self {
-            Self::with_metadata(|meta| meta)
-        }
-
-        /// A fixture whose blob meta `change` rewrites.
-        fn with_metadata(change: impl FnOnce(BlobMetadata) -> BlobMetadata) -> Self {
-            let backend_dir = tempdir().unwrap();
-            let (data, meta, _, image) = groups_blob();
-            let meta = change(meta);
-            let id = FullBlob::new(&data)
-                .with_blob_metadata(&meta)
-                .with_blob_metadata_file()
-                .save_in(backend_dir.path());
-            Self {
-                backend_dir,
-                cache_dir: tempdir().unwrap(),
-                id,
-                image,
-            }
-        }
-
-        fn backend(&self) -> Arc<CountingBackend> {
-            CountingBackend::new(self.backend_dir.path())
-        }
-
-        fn open(&self, backend: &Arc<CountingBackend>, options: CacheOptions) -> LocalBlobCache {
-            open(self.id, self.cache_dir.path(), backend.clone(), options)
-        }
-
-        fn path(&self, suffix: &str) -> PathBuf {
-            self.cache_dir
-                .path()
-                .join(format!("{}{suffix}", hex::encode(self.id)))
-        }
-
-        /// Fill every group of the cache, then close it.
-        fn warm(&self) {
-            let backend = self.backend();
-            let cache = self.open(&backend, fetch(1 << 20));
-            let mut all = vec![0u8; self.image.len()];
-            cache.read_at(0, &mut all).unwrap();
-            assert_eq!(all, self.image);
-            assert!(cache.is_all_ready());
-        }
-
-        /// Leave the group map as a restart finds it: its bits were published
-        /// in another boot.
-        fn restart(&self) {
-            let current = current_boot_tag().expect("the test host exposes a boot id");
-            let map = ChunkGroupMap::open(&self.path(".group.map"), 4).unwrap();
-            map.set_boot_tag(current.wrapping_add(1).max(1));
-        }
-
-        /// Lose `len` bytes of the cache data file at `offset`, as a page the
-        /// crash kept from the disk.
-        fn punch(&self, offset: u64, len: u64) {
-            let file = OpenOptions::new()
-                .write(true)
-                .open(self.path(".blob.data"))
+            live.prefetch_all(1, Duration::ZERO, &AtomicBool::new(false))
                 .unwrap();
-            let rc = unsafe {
-                libc::fallocate(
-                    file.as_raw_fd(),
-                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                    offset as libc::off_t,
-                    len as libc::off_t,
-                )
+            change(&live);
+
+            let options = CacheOptions {
+                fetch_size: 0,
+                ..CacheOptions::default()
             };
-            assert_eq!(rc, 0, "punch hole: {}", io::Error::last_os_error());
-        }
-
-        fn flip(&self, offset: u64) {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(self.path(".blob.data"))
-                .unwrap();
-            let mut byte = [0u8];
-            file.read_exact_at(&mut byte, offset).unwrap();
-            file.write_all_at(&[byte[0] ^ 0x40], offset).unwrap();
-        }
-
-        fn read_all(&self, cache: &LocalBlobCache) -> io::Result<Vec<u8>> {
-            let mut all = vec![0u8; self.image.len()];
-            cache.read_at(0, &mut all).map(|()| all)
-        }
-    }
-
-    fn ready_groups(cache: &LocalBlobCache) -> Vec<usize> {
-        (0..4).filter(|&i| cache.is_chunk_group_ready(i)).collect()
-    }
-
-    fn options(skip_verify_checksums: bool) -> CacheOptions {
-        CacheOptions {
-            skip_verify_checksums,
-            fetch_size: 0,
-        }
-    }
-
-    /// After a restart the ready bits are cleared, but groups whose bytes
-    /// survived are verified and published again without a fetch.
-    #[test]
-    fn restart_clears_ready_bits_and_reuses_intact_groups() {
-        for skip_verify_checksums in [false, true] {
-            let fixture = Fixture::new();
-            fixture.warm();
-            fixture.restart();
-
-            let backend = fixture.backend();
-            let cache = fixture.open(&backend, options(skip_verify_checksums));
-            assert_eq!(ready_groups(&cache), Vec::<usize>::new());
-            assert!(!cache.is_all_ready());
+            let cache =
+                LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options)
+                    .unwrap();
+            assert_eq!(live.is_all_ready(), !cleared);
+            assert_eq!(cache.ready_ranges(0, 65536).unwrap().is_empty(), cleared);
             assert_eq!(
                 cache.chunk_group_map.boot_tag(),
                 current_boot_tag().unwrap()
             );
-
-            assert_eq!(fixture.read_all(&cache).unwrap(), fixture.image);
-            assert_eq!(backend.reads(), 0, "intact groups need no fetch");
-            assert_eq!(ready_groups(&cache), vec![0, 1, 2, 3]);
-            assert!(cache.chunk_group_map.latch_all_ready());
+            assert_eq!(fs::metadata(&cache.data_path).unwrap().len(), 65536);
+            let mut all = vec![0u8; image.len()];
+            cache.read_at(0, &mut all).unwrap();
+            assert_eq!(all, image);
+            assert_eq!(backend.read_calls(), 1 + read_calls);
         }
     }
 
-    /// Groups a crash left partly unwritten or with stray bytes fail the
-    /// check and are fetched again, each once, whatever the checksum option;
-    /// the intact ones are reused.
     #[test]
-    fn restart_refetches_groups_the_crash_damaged() {
-        for skip_verify_checksums in [false, true] {
-            let fixture = Fixture::new();
-            fixture.warm();
-            fixture.punch(16384 + 4096, 4096);
-            fixture.flip(3 * 16384 + 100);
-            fixture.restart();
+    fn restart_reuses_intact_chunk_groups_and_fetches_damaged_ones() {
+        let groups: Vec<Vec<Vec<u8>>> = (1..=4u8)
+            .map(|fill| vec![vec![fill; 12288], vec![!fill; 3996]])
+            .collect();
+        let image = uncompressed_data(&groups);
+        let test_cases = vec![(None, false, 0), (None, true, 2), (Some(2), false, 1)];
 
-            let backend = fixture.backend();
-            let cache = fixture.open(&backend, options(skip_verify_checksums));
-            assert_eq!(fixture.read_all(&cache).unwrap(), fixture.image);
-            assert_eq!(backend.reads(), 2, "groups 1 and 3 are fetched, alone");
-            assert_eq!(ready_groups(&cache), vec![0, 1, 2, 3]);
-            assert_eq!(fixture.read_all(&cache).unwrap(), fixture.image);
-            assert_eq!(backend.reads(), 2);
+        for (wrong_digest, damaged, read_calls) in test_cases {
+            for skip_verify_checksums in [false, true] {
+                let (data, meta) = from_chunk_groups(
+                    BlobMetadataCompressor::Zstd,
+                    16384,
+                    &groups,
+                    Some(BlobMetadataDigester::Blake3),
+                );
+                let meta = match wrong_digest {
+                    Some(index) => with_wrong_chunk_group_digest(&meta, index),
+                    None => meta,
+                };
+                let backend = Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data, &meta));
+                let cache_dir = tempdir().unwrap();
+                let warm = LocalBlobCache::open(
+                    BLOB_ID,
+                    1,
+                    cache_dir.path(),
+                    backend.clone(),
+                    CacheOptions::default(),
+                )
+                .unwrap();
+                warm.prefetch_all(1, Duration::ZERO, &AtomicBool::new(false))
+                    .unwrap();
+                if damaged {
+                    let file = OpenOptions::new()
+                        .write(true)
+                        .open(&warm.data_path)
+                        .unwrap();
+                    let punched = unsafe {
+                        libc::fallocate(
+                            file.as_raw_fd(),
+                            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                            20480,
+                            4096,
+                        )
+                    };
+                    assert_eq!(punched, 0);
+                    file.write_all_at(&[0xff], 49252).unwrap();
+                }
+                warm.chunk_group_map.set_boot_tag(0);
+                drop(warm);
+
+                let options = CacheOptions {
+                    skip_verify_checksums,
+                    fetch_size: 0,
+                };
+                let cache =
+                    LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options)
+                        .unwrap();
+                assert!(cache.ready_ranges(0, 65536).unwrap().is_empty());
+                assert_eq!(
+                    cache.chunk_group_map.boot_tag(),
+                    current_boot_tag().unwrap()
+                );
+                for _ in 0..2 {
+                    let mut all = vec![0u8; image.len()];
+                    cache.read_at(0, &mut all).unwrap();
+                    assert_eq!(all, image);
+                    assert_eq!(backend.read_calls(), 1 + read_calls);
+                }
+                assert!(cache.chunk_group_map.latch_all_ready());
+            }
         }
     }
 
-    /// A fetched group is checked against its crc only: a group whose digest
-    /// does not match is still served and cached, whatever the checksum
-    /// option.
     #[test]
-    fn fetched_groups_are_not_checked_against_their_digests() {
-        for skip_verify_checksums in [false, true] {
-            let fixture = Fixture::with_metadata(|meta| with_wrong_chunk_group_digest(&meta, 2));
-            let backend = fixture.backend();
-            let cache = fixture.open(&backend, options(skip_verify_checksums));
-            assert_eq!(fixture.read_all(&cache).unwrap(), fixture.image);
-            assert_eq!(backend.reads(), 4);
-            assert_eq!(ready_groups(&cache), vec![0, 1, 2, 3]);
-        }
-    }
-
-    /// After a restart a cached group is reused only when its digest matches
-    /// too: a group matching its crc but not its digest is fetched again,
-    /// whatever the checksum option.
-    #[test]
-    fn restart_checks_cached_groups_against_their_digests() {
-        for skip_verify_checksums in [false, true] {
-            let fixture = Fixture::with_metadata(|meta| with_wrong_chunk_group_digest(&meta, 2));
-            fixture.warm();
-            fixture.restart();
-
-            let backend = fixture.backend();
-            let cache = fixture.open(&backend, options(skip_verify_checksums));
-            assert_eq!(fixture.read_all(&cache).unwrap(), fixture.image);
-            assert_eq!(backend.reads(), 1, "only group 2 is fetched again");
-            assert_eq!(ready_groups(&cache), vec![0, 1, 2, 3]);
-        }
-    }
-
-    /// Within one boot the ready bits are trusted as they are: reopening
-    /// keeps them, and a map written before the boot tag existed is cleared
-    /// once, then kept.
-    #[test]
-    fn ready_bits_survive_reopening_within_a_boot() {
-        let fixture = Fixture::new();
-        fixture.warm();
-        let backend = fixture.backend();
-        let cache = fixture.open(&backend, fetch(0));
-        assert_eq!(ready_groups(&cache), vec![0, 1, 2, 3]);
-        assert_eq!(fixture.read_all(&cache).unwrap(), fixture.image);
-        assert_eq!(backend.reads(), 0);
-
-        cache.chunk_group_map.set_boot_tag(0);
-        drop(cache);
-        let cache = fixture.open(&backend, fetch(0));
-        assert_eq!(
-            ready_groups(&cache),
-            Vec::<usize>::new(),
-            "no boot tag, no trust"
+    fn restart_fetches_a_damaged_chunk_group_once_across_processes() {
+        let groups: Vec<Vec<Vec<u8>>> = (1..=4u8)
+            .map(|fill| vec![vec![fill; 12288], vec![!fill; 3996]])
+            .collect();
+        let (data, meta) = from_chunk_groups(
+            BlobMetadataCompressor::Zstd,
+            16384,
+            &groups,
+            Some(BlobMetadataDigester::Blake3),
         );
-        assert_eq!(
-            cache.chunk_group_map.boot_tag(),
-            current_boot_tag().unwrap()
-        );
-        assert_eq!(fixture.read_all(&cache).unwrap(), fixture.image);
-        drop(cache);
-        let cache = fixture.open(&backend, fetch(0));
-        assert_eq!(ready_groups(&cache), vec![0, 1, 2, 3]);
-        assert_eq!(backend.reads(), 0);
-    }
+        let image = uncompressed_data(&groups);
+        let backend = Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data, &meta));
+        let cache_dir = tempdir().unwrap();
+        let warm = LocalBlobCache::open(
+            BLOB_ID,
+            1,
+            cache_dir.path(),
+            backend.clone(),
+            CacheOptions::default(),
+        )
+        .unwrap();
+        warm.prefetch_all(1, Duration::ZERO, &AtomicBool::new(false))
+            .unwrap();
+        let file = OpenOptions::new()
+            .write(true)
+            .open(&warm.data_path)
+            .unwrap();
+        let punched = unsafe {
+            libc::fallocate(
+                file.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                32768,
+                8192,
+            )
+        };
+        assert_eq!(punched, 0);
+        warm.chunk_group_map.set_boot_tag(0);
+        drop(warm);
 
-    /// Readers of two handles on one cache directory (standing in for two
-    /// processes) race over a restarted cache: every byte they get is right,
-    /// and the one damaged group is fetched exactly once.
-    #[test]
-    fn concurrent_readers_after_a_restart_fetch_a_damaged_group_once() {
-        let fixture = Fixture::new();
-        fixture.warm();
-        fixture.punch(2 * 16384, 8192);
-        fixture.restart();
-
-        let (backend_a, backend_b) = (fixture.backend(), fixture.backend());
-        let a = fixture.open(&backend_a, fetch(0));
-        let b = fixture.open(&backend_b, fetch(0));
+        let options = CacheOptions {
+            fetch_size: 0,
+            ..CacheOptions::default()
+        };
+        let caches = [
+            LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options).unwrap(),
+            LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options).unwrap(),
+        ];
         thread::scope(|scope| {
-            for t in 0..16usize {
-                let cache = if t % 2 == 0 { &a } else { &b };
-                let image = &fixture.image;
+            for thread in 0..16usize {
+                let (cache, image) = (&caches[thread % 2], &image);
                 scope.spawn(move || {
                     for round in 0..64usize {
-                        let group = (t + round) % 4;
-                        let offset = group * 16384 + (round * 97) % 16000;
+                        let offset = (thread + round) % 4 * 16384 + (round * 97) % 16000;
                         let mut buf = vec![0u8; 256];
                         cache.read_at(offset as u64, &mut buf).unwrap();
-                        assert_eq!(buf, image[offset..offset + 256], "group {group}");
+                        assert_eq!(buf, image[offset..offset + 256], "offset: {offset}");
                     }
                 });
             }
         });
-        assert_eq!(backend_a.reads() + backend_b.reads(), 1);
-        assert_eq!(ready_groups(&a), vec![0, 1, 2, 3]);
+        assert_eq!(backend.read_calls(), 2);
+        let ready: Vec<usize> = (0..4)
+            .filter(|&index| caches[0].is_chunk_group_ready(index))
+            .collect();
+        assert_eq!(ready, [0, 1, 2, 3]);
     }
 
-    /// Prefetch after a restart publishes the intact groups in place and
-    /// fetches only the damaged one.
     #[test]
-    fn prefetch_after_a_restart_fetches_only_damaged_groups() {
-        let fixture = Fixture::new();
-        fixture.warm();
-        fixture.flip(100);
-        fixture.restart();
+    fn restart_prefetch_fetches_only_damaged_chunk_groups() {
+        let groups: Vec<Vec<Vec<u8>>> = (1..=4u8)
+            .map(|fill| vec![vec![fill; 12288], vec![!fill; 3996]])
+            .collect();
+        let (data, meta) = from_chunk_groups(
+            BlobMetadataCompressor::Zstd,
+            16384,
+            &groups,
+            Some(BlobMetadataDigester::Blake3),
+        );
+        let image = uncompressed_data(&groups);
+        let backend = Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data, &meta));
+        let cache_dir = tempdir().unwrap();
+        let warm = LocalBlobCache::open(
+            BLOB_ID,
+            1,
+            cache_dir.path(),
+            backend.clone(),
+            CacheOptions::default(),
+        )
+        .unwrap();
+        warm.prefetch_all(1, Duration::ZERO, &AtomicBool::new(false))
+            .unwrap();
+        warm.data_file.write_all_at(&[0xff], 100).unwrap();
+        warm.chunk_group_map.set_boot_tag(0);
+        drop(warm);
 
-        let backend = fixture.backend();
-        let cache = fixture.open(&backend, fetch(0));
-        cache.prefetch_all(2, None).unwrap();
-        assert_eq!(backend.reads(), 1);
+        let options = CacheOptions {
+            fetch_size: 0,
+            ..CacheOptions::default()
+        };
+        let cache =
+            LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options).unwrap();
+        cache
+            .prefetch_all(2, Duration::ZERO, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(backend.read_calls(), 2);
         assert!(cache.is_all_ready());
-        assert_eq!(fixture.read_all(&cache).unwrap(), fixture.image);
+        let mut all = vec![0u8; image.len()];
+        cache.read_at(0, &mut all).unwrap();
+        assert_eq!(all, image);
     }
 
-    /// A cache data file removed after the cache opened is never replaced
-    /// by an empty one under the old bits: the handle keeps its descriptor
-    /// and refuses the removed file, and the next open starts over.
     #[test]
-    fn removed_data_file_never_resurfaces_as_holes() {
+    fn read_at_never_checks_fetched_chunk_groups_against_their_digests() {
+        let groups: Vec<Vec<Vec<u8>>> = (1..=4u8)
+            .map(|fill| vec![vec![fill; 12288], vec![!fill; 3996]])
+            .collect();
+        let image = uncompressed_data(&groups);
+
         for skip_verify_checksums in [false, true] {
-            let fixture = Fixture::new();
-            fixture.warm();
-            let backend = fixture.backend();
-            let cache = fixture.open(&backend, options(skip_verify_checksums));
-            fs::remove_file(fixture.path(".blob.data")).unwrap();
+            let (data, meta) = from_chunk_groups(
+                BlobMetadataCompressor::Zstd,
+                16384,
+                &groups,
+                Some(BlobMetadataDigester::Blake3),
+            );
+            let meta = with_wrong_chunk_group_digest(&meta, 2);
+            let backend = Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data, &meta));
+            let cache_dir = tempdir().unwrap();
+            let options = CacheOptions {
+                skip_verify_checksums,
+                fetch_size: 0,
+            };
+            let cache =
+                LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options)
+                    .unwrap();
+
+            let mut all = vec![0u8; image.len()];
+            cache.read_at(0, &mut all).unwrap();
+            assert_eq!(all, image);
+            assert_eq!(backend.read_calls(), 4);
+            assert!(cache.is_all_ready());
+        }
+    }
+
+    #[test]
+    fn removed_data_file_is_never_read_as_holes() {
+        let groups: Vec<Vec<Vec<u8>>> = (1..=4u8)
+            .map(|fill| vec![vec![fill; 12288], vec![!fill; 3996]])
+            .collect();
+        let (data, meta) = from_chunk_groups(
+            BlobMetadataCompressor::Zstd,
+            16384,
+            &groups,
+            Some(BlobMetadataDigester::Blake3),
+        );
+        let image = uncompressed_data(&groups);
+
+        for skip_verify_checksums in [false, true] {
+            let backend =
+                Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data.clone(), &meta));
+            let cache_dir = tempdir().unwrap();
+            let options = CacheOptions {
+                skip_verify_checksums,
+                fetch_size: 0,
+            };
+            let cache =
+                LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options)
+                    .unwrap();
+            cache
+                .prefetch_all(1, Duration::ZERO, &AtomicBool::new(false))
+                .unwrap();
+            fs::remove_file(&cache.data_path).unwrap();
 
             let mut buf = vec![0u8; 64];
             match cache.read_at(16384, &mut buf) {
-                Ok(()) => assert_eq!(buf, fixture.image[16384..16448]),
+                Ok(()) => assert_eq!(buf, image[16384..16448]),
                 Err(err) => assert_eq!(err.kind(), io::ErrorKind::NotFound),
             }
-            assert!(
-                !fixture.path(".blob.data").exists(),
-                "never recreated by a read"
-            );
+            assert!(!cache.data_path.exists());
             drop(cache);
 
-            let cache = fixture.open(&backend, options(skip_verify_checksums));
-            assert_eq!(ready_groups(&cache), Vec::<usize>::new());
-            assert_eq!(fixture.read_all(&cache).unwrap(), fixture.image);
+            let cache =
+                LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend, options).unwrap();
+            assert!(cache.ready_ranges(0, 65536).unwrap().is_empty());
+            assert!(!cache.is_all_ready());
+            let mut all = vec![0u8; image.len()];
+            cache.read_at(0, &mut all).unwrap();
+            assert_eq!(all, image);
         }
     }
 
-    /// A handle still holding a removed data file never serves it after a
-    /// peer rebuilt the replacement and published every group in the shared
-    /// map, the mapped fast path included.
     #[test]
-    fn handle_on_a_removed_file_ignores_a_peers_rebuilt_cache() {
-        let fixture = Fixture::new();
-        let backend = fixture.backend();
-        let old = fixture.open(&backend, options(true));
+    fn removed_data_file_ignores_the_file_another_process_rebuilt() {
+        let groups: Vec<Vec<Vec<u8>>> = (1..=4u8)
+            .map(|fill| vec![vec![fill; 12288], vec![!fill; 3996]])
+            .collect();
+        let (data, meta) = from_chunk_groups(
+            BlobMetadataCompressor::Zstd,
+            16384,
+            &groups,
+            Some(BlobMetadataDigester::Blake3),
+        );
+        let image = uncompressed_data(&groups);
+        let backend = Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data, &meta));
+        let cache_dir = tempdir().unwrap();
+        let options = CacheOptions {
+            skip_verify_checksums: true,
+            fetch_size: 0,
+        };
+        let old =
+            LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options).unwrap();
+        old.read_at(0, &mut [0u8; 16]).unwrap();
+        fs::remove_file(&old.data_path).unwrap();
+
+        let rebuilt = LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend, options).unwrap();
+        rebuilt
+            .prefetch_all(1, Duration::ZERO, &AtomicBool::new(false))
+            .unwrap();
+        assert!(rebuilt.is_all_ready());
+
         let mut buf = vec![0u8; 16];
-        old.read_at(0, &mut buf).unwrap();
-        fs::remove_file(fixture.path(".blob.data")).unwrap();
-
-        let peer = fixture.open(&backend, options(true));
-        peer.prefetch_all(1, None).unwrap();
-        assert!(peer.is_all_ready());
-
-        let offset = 2 * 16384;
-        match old.read_at(offset as u64, &mut buf) {
-            Ok(()) => assert_eq!(buf, fixture.image[offset..offset + 16]),
+        match old.read_at(32768, &mut buf) {
+            Ok(()) => assert_eq!(buf, image[32768..32784]),
             Err(err) => assert_eq!(err.kind(), io::ErrorKind::NotFound),
         }
-        assert_eq!(fixture.read_all(&peer).unwrap(), fixture.image);
-    }
-
-    /// A cache data file truncated (or grown) by someone else is detected
-    /// when the cache opens: the bits are cleared and the data fetched again.
-    #[test]
-    fn resized_data_file_is_reset_on_open() {
-        for len in [0u64, 4096, 5 * 16384] {
-            let fixture = Fixture::new();
-            fixture.warm();
-            OpenOptions::new()
-                .write(true)
-                .open(fixture.path(".blob.data"))
-                .unwrap()
-                .set_len(len)
-                .unwrap();
-
-            let backend = fixture.backend();
-            let cache = fixture.open(&backend, options(true));
-            assert_eq!(ready_groups(&cache), Vec::<usize>::new(), "len {len}");
-            assert_eq!(
-                fs::metadata(fixture.path(".blob.data")).unwrap().len(),
-                fixture.image.len() as u64
-            );
-            assert_eq!(
-                fixture.read_all(&cache).unwrap(),
-                fixture.image,
-                "len {len}"
-            );
-        }
+        let mut all = vec![0u8; image.len()];
+        rebuilt.read_at(0, &mut all).unwrap();
+        assert_eq!(all, image);
     }
 }

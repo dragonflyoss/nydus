@@ -466,7 +466,7 @@ fn build_native_layer(store: &Path, name: &str, files: &[(&str, &[u8])]) -> Path
 
 #[test]
 fn flat_ranges_leave_unrelated_blobs_unopened() {
-    use nydus::build::merge::{merge_sources_to_bootstrap_bytes, WhiteoutSpec};
+    use nydus::build::merge::{merge_image, WhiteoutSpec};
 
     let dir = tempdir().unwrap();
     let store = dir.path().join("store");
@@ -474,10 +474,10 @@ fn flat_ranges_leave_unrelated_blobs_unopened() {
     let lower = build_native_layer(&store, "lower", &[("a", &vec![0xa1u8; 9000])]);
     let upper = build_native_layer(&store, "upper", &[("b", &vec![0xb2u8; 5000])]);
     let bootstrap = dir.path().join("image.boot");
-    fs::write(
-        &bootstrap,
-        merge_sources_to_bootstrap_bytes(&[lower.clone(), upper.clone()], WhiteoutSpec::Oci)
-            .unwrap(),
+    merge_image(
+        &[lower.clone(), upper.clone()],
+        WhiteoutSpec::Oci,
+        &mut fs::File::create(&bootstrap).unwrap(),
     )
     .unwrap();
     let reader = ErofsReader::open_metadata_only(&bootstrap).unwrap();
@@ -517,7 +517,7 @@ fn flat_ranges_leave_unrelated_blobs_unopened() {
 
 #[test]
 fn core_maps_local_native_layers_without_a_cache() {
-    use nydus::build::merge::{merge_sources_to_bootstrap_bytes, WhiteoutSpec};
+    use nydus::build::merge::{merge_image, WhiteoutSpec};
 
     let dir = tempdir().unwrap();
     let store = dir.path().join("store");
@@ -525,10 +525,10 @@ fn core_maps_local_native_layers_without_a_cache() {
     let lower = build_native_layer(&store, "lower", &[("a", &vec![0xa1u8; 9000])]);
     let upper = build_native_layer(&store, "upper", &[("b", &vec![0xb2u8; 5000])]);
     let bootstrap = dir.path().join("image.boot");
-    fs::write(
-        &bootstrap,
-        merge_sources_to_bootstrap_bytes(&[lower.clone(), upper.clone()], WhiteoutSpec::Oci)
-            .unwrap(),
+    merge_image(
+        &[lower.clone(), upper.clone()],
+        WhiteoutSpec::Oci,
+        &mut fs::File::create(&bootstrap).unwrap(),
     )
     .unwrap();
     let config = serde_yaml::from_str::<Config>(&format!(

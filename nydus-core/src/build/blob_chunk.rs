@@ -10,6 +10,7 @@ use nydus_format::erofs::{
 };
 use nydus_storage::io::write_zeros;
 use sha2::{Digest, Sha256};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -50,28 +51,15 @@ pub(crate) fn validate_chunk_group_min_size(chunk_group_min_size: u32) -> Result
     Ok(())
 }
 
-/// Which chunks the writer may alias to an earlier copy instead of storing
-/// again, identified by their BLAKE3 chunk digest.
-///
-/// Dedup applies to chunk-group builds that have a digester and is on by
-/// default; it is skipped quietly where it cannot apply (no digester, raw
-/// device, z_erofs). A hit hands the chunk index the earlier copy's
-/// placement, so the file reads the same blocks; zero chunks are holes in
-/// the chunk index and never take part. Duplicate detection trusts the
-/// 32-byte digest alone: a hit is not verified byte for byte, since that
-/// would mean retaining every stored chunk or re-reading the blob on each
-/// hit instead of streaming it once.
+/// The chunks a chunk dedup stored once: repeated large chunks within a blob,
+/// or large chunks of a merged layer pointed at a lower layer's copy.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ChunkDedup {
-    /// Store every chunk.
-    #[default]
-    Off,
-    /// Alias chunks that form a group of their own, that is chunks of at
-    /// least `chunk_group_min_size` bytes. Their chunk digest is also their
-    /// group digest, so deduplication by group digest alone applies the same
-    /// rule. Packing is left alone, so the chunk-group boundaries of similar
-    /// images still line up for deduplication by group digest.
-    LoneChunk,
+pub struct ChunkDedupStats {
+    /// The deduplicated chunks.
+    pub chunks: u64,
+
+    /// The uncompressed size of the deduplicated chunks.
+    pub uncompressed_size: u64,
 }
 
 /// Manages writing chunk data to a separate blob device. Every file is cut
@@ -85,6 +73,11 @@ pub enum ChunkDedup {
 /// block padding. The blob meta records the groups, the packs' member
 /// lengths and one digest per group (see
 /// `nydus_format::blob::BlobMetadata`).
+///
+/// With [`Self::with_chunk_dedup`], a large chunk whose digest repeats an
+/// earlier large chunk takes that chunk's placement instead of a group of its own,
+/// trusting the digest without comparing bytes. Packed chunks keep their
+/// copies, so the pack boundaries of similar images stay aligned.
 ///
 /// Because a chunk's address is only known once its group closes, the chunk
 /// addresses handed out by [`Self::write_reader_chunks`] are placeholders
@@ -104,7 +97,7 @@ pub struct BlobWriter<W> {
     // `None` when the caller names the blob itself (`--blob-id`), so no
     // sha256 pass over the data region is needed.
     data_hasher: Option<Sha256>,
-    /// The pack minimum, lone-chunk threshold and index span in bytes.
+    /// The pack minimum, large-chunk threshold and index span in bytes.
     chunk_group_min_size: u32,
     // Chunk mode: the pack of small chunks under construction, closed at a
     // content-defined boundary once it spans `pack_min_blocks` (see
@@ -119,20 +112,21 @@ pub struct BlobWriter<W> {
     // the chunk's group closes.
     placements: Vec<u64>,
     // Groups closed so far (the next group's index), all chunk byte
-    // lengths in group order, including lone chunks, one digest per sealed
+    // lengths in group order, including large chunks, one digest per sealed
     // group, and the written groups' ChunkGroupTable entries in group
     // order, without the last entry.
     next_group: u64,
     members: Vec<u32>,
     digests: Vec<BlobMetadataChunkGroupDigest>,
     blob_metadata_chunk_groups: Vec<BlobMetadataChunkGroup>,
-    // Chunk dedup: the requested level, the chunk digest -> placement index
-    // of every eligible chunk stored so far, and the hits and un-compressed
-    // bytes it saved (for the build summary). The map is empty when off.
-    chunk_dedup: ChunkDedup,
-    dedup_index: HashMap<[u8; BlobMetadataChunkGroupDigest::SIZE], u32>,
-    dedup_hits: u64,
-    dedup_bytes_saved: u64,
+    // Whether a repeated large chunk takes the placement of its first copy
+    // (see `Self::with_chunk_dedup`).
+    chunk_dedup: bool,
+    // The dedup index: the placement of the first copy of every large chunk,
+    // by digest, looked up before a large chunk is written.
+    chunk_dedup_index: HashMap<[u8; BlobMetadataChunkGroupDigest::SIZE], u64>,
+    // The repeated large chunks that took a placement from the dedup index.
+    chunk_dedup_stats: ChunkDedupStats,
     // Reused per-file read buffer: a fresh 1 MiB Vec per file costs an
     // mmap/munmap plus page faults for every source file.
     chunk_buf: Vec<u8>,
@@ -1009,7 +1003,7 @@ pub enum BlobLayout {
     /// [`PACK_STRICT_MASK`]). The minimum is independent of the file chunk
     /// size: when larger, even full chunks join packs. Every group but the
     /// last spans at least the minimum, recorded as the blob meta's lookup
-    /// index span; the standalone-chunk threshold is a writer rule only.
+    /// index span; the large-chunk threshold is a writer rule only.
     ChunkGroups { chunk_group_min_size: u32 },
     /// The padded address space written as-is: a native uncompressed EROFS
     /// device the kernel mounts directly (`erofs-none`). No chunk groups,
@@ -1098,10 +1092,9 @@ impl<W: Write> BlobWriter<W> {
             members: Vec::new(),
             digests: Vec::new(),
             blob_metadata_chunk_groups: Vec::new(),
-            chunk_dedup: ChunkDedup::Off,
-            dedup_index: HashMap::new(),
-            dedup_hits: 0,
-            dedup_bytes_saved: 0,
+            chunk_dedup: false,
+            chunk_dedup_index: HashMap::new(),
+            chunk_dedup_stats: ChunkDedupStats::default(),
             chunk_buf: Vec::new(),
             encoder: None,
             raw_device: false,
@@ -1172,28 +1165,18 @@ impl<W: Write> BlobWriter<W> {
         Ok(writer)
     }
 
-    /// Alias identical chunks at `level` (see [`ChunkDedup`]) instead of
-    /// storing each occurrence. A digester identifies the chunks and only
-    /// chunk-group layouts take part: a raw device or z_erofs writer, or one
-    /// without a digester, silently stays at [`ChunkDedup::Off`].
-    pub fn with_chunk_dedup(mut self, level: ChunkDedup) -> Self {
-        self.chunk_dedup = if self.raw_device || self.z_erofs_enabled() || self.digester.is_none() {
-            ChunkDedup::Off
-        } else {
-            level
-        };
+    /// Sets whether to deduplicate chunks: a large chunk repeating an earlier
+    /// large chunk takes its placement instead of a group of its own. Off by
+    /// default; raw device and z_erofs layouts and a writer without a
+    /// digester store every chunk.
+    pub fn with_chunk_dedup(mut self, chunk_dedup: bool) -> Self {
+        self.chunk_dedup = chunk_dedup;
         self
     }
 
-    /// The chunk dedup level the writer applies.
-    pub fn chunk_dedup(&self) -> ChunkDedup {
-        self.chunk_dedup
-    }
-
-    /// Deduplicated chunks and the un-compressed bytes they would have
-    /// occupied, for the build summary.
-    pub fn chunk_dedup_stats(&self) -> (u64, u64) {
-        (self.dedup_hits, self.dedup_bytes_saved)
+    /// Returns the chunks deduplicated so far.
+    pub fn chunk_dedup_stats(&self) -> ChunkDedupStats {
+        self.chunk_dedup_stats
     }
 
     /// Sets the worker count of the background compression pools; `None`
@@ -1503,7 +1486,7 @@ impl<W: Write> BlobWriter<W> {
         (self.writer, self.data_hasher)
     }
 
-    /// Lengths of all sealed chunks in group order, including lone chunks.
+    /// Lengths of all sealed chunks in group order, including large chunks.
     #[cfg(test)]
     fn blob_metadata_chunk_lengths(&self) -> &[u32] {
         &self.members
@@ -1515,7 +1498,7 @@ impl<W: Write> BlobWriter<W> {
         &self.blob_metadata_chunk_groups
     }
 
-    /// The most blocks a group spans: a lone chunk is at most a file chunk,
+    /// The most blocks a group spans: a large chunk is at most a file chunk,
     /// a pack at most `pack_span_blocks`.
     fn max_blocks_per_chunk_group(&self) -> u32 {
         u32::try_from(self.pack_span_blocks)
@@ -1908,7 +1891,7 @@ impl<W: Write> BlobWriter<W> {
         self.append_group_chunk(ChunkInput::Borrowed(data))
     }
 
-    /// Append an owned chunk, moving a lone chunk or a new pack directly
+    /// Append an owned chunk, moving a large chunk or a new pack directly
     /// into the encoder instead of copying through an intermediate buffer.
     fn append_owned_chunk(&mut self, data: Vec<u8>) -> Result<u64> {
         debug_assert!(!self.raw_device && !self.z_erofs_enabled());
@@ -1916,7 +1899,7 @@ impl<W: Write> BlobWriter<W> {
     }
 
     /// Add a borrowed or owned chunk through the shared chunk-group state
-    /// machine. Owned buffers are moved into lone groups and new packs.
+    /// machine. Owned buffers are moved into the groups of large chunks and into new packs.
     fn append_group_chunk(&mut self, input: ChunkInput<'_>) -> Result<u64> {
         let data = input.as_slice();
         let blocks = data.len().div_ceil(EROFS_BLOCK_SIZE as usize) as u64;
@@ -1925,31 +1908,26 @@ impl<W: Write> BlobWriter<W> {
         let digest = self.digester.map(|digester| match digester {
             BlobMetadataDigester::Blake3 => BlobMetadataChunkGroupDigest::from_chunks([data]),
         });
-        let lone = len >= self.chunk_group_min_size;
-        // Only a lone chunk is deduplicated, and a lone chunk is sealed as its
-        // own group before this call returns, so the earlier placement a
-        // duplicate points at is already resolved when it is handed out.
-        let dedup_key = match (self.chunk_dedup, digest) {
-            (ChunkDedup::LoneChunk, Some(digest)) if lone => Some(digest.get()),
-            _ => None,
-        };
-        if let Some(key) = dedup_key {
-            if let Some(&placement) = self.dedup_index.get(&key) {
-                self.dedup_hits += 1;
-                self.dedup_bytes_saved += u64::from(len);
-                return Ok(u64::from(placement));
+        let large = len >= self.chunk_group_min_size;
+        let placement = self.placements.len();
+
+        // A repeated large chunk shares the placement of its first copy.
+        if let Some(digest) = digest.filter(|_| self.chunk_dedup && large) {
+            match self.chunk_dedup_index.entry(digest.get()) {
+                Entry::Occupied(entry) => {
+                    self.chunk_dedup_stats.chunks += 1;
+                    self.chunk_dedup_stats.uncompressed_size += u64::from(len);
+                    return Ok(*entry.get());
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(placement as u64);
+                }
             }
         }
-        let placement = self.placements.len();
-        self.placements.push(PENDING);
-        if let Some(key) = dedup_key {
-            let index = u32::try_from(placement).map_err(|_| {
-                Error::Overflow("blob holds more chunks than dedup can index".to_string())
-            })?;
-            self.dedup_index.insert(key, index);
-        }
 
-        if lone {
+        self.placements.push(PENDING);
+
+        if large {
             let data = match input {
                 ChunkInput::Borrowed(data) => data.to_vec(),
                 ChunkInput::Owned(data) => data,
@@ -3583,184 +3561,120 @@ mod tests {
         }
     }
 
-    /// A writer over the test geometry applying `level` dedup.
-    fn dedup_writer(level: ChunkDedup) -> BlobWriter<Vec<u8>> {
-        writer(
-            TEST_CHUNK_SIZE,
-            BlobMetadataCompressor::None,
-            BlobLayout::ChunkGroups {
-                chunk_group_min_size: TEST_GROUP_MIN_SIZE,
-            },
-        )
-        .with_chunk_dedup(level)
-    }
-
     #[test]
-    fn chunk_dedup_off_stores_every_occurrence() {
-        let mut writer = dedup_writer(ChunkDedup::Off);
-        let data = filled(TEST_CHUNK_SIZE as usize, 3, Mark::Plain);
-        let mut first = write(&mut writer, &data);
-        let mut second = write(&mut writer, &data);
-        writer.finish().unwrap();
-        assert_ne!(
-            resolve(&writer, &mut first),
-            resolve(&writer, &mut second),
-            "off keeps both copies"
-        );
-        assert_eq!(writer.chunk_dedup_stats(), (0, 0));
-        assert_eq!(writer.blob_metadata().unwrap().chunk_count(), 2);
-    }
-
-    #[test]
-    fn chunk_dedup_lone_level_aliases_a_chunk_at_the_group_minimum() {
-        let mut writer = dedup_writer(ChunkDedup::LoneChunk);
-        // Exactly the minimum size still forms a group of its own.
-        let exact = filled(TEST_GROUP_MIN_SIZE as usize, 29, Mark::Plain);
-        let mut first = write(&mut writer, &exact);
-        let mut duplicate = write(&mut writer, &exact);
-        writer.finish().unwrap();
-
-        assert_eq!(
-            resolve(&writer, &mut first),
-            resolve(&writer, &mut duplicate)
-        );
-        let meta = writer.blob_metadata().unwrap();
-        assert_eq!(meta.chunk_count(), 1);
-        assert_eq!(meta.chunk_group_count(), 1);
-        assert_eq!(
-            writer.chunk_dedup_stats(),
-            (1, u64::from(TEST_GROUP_MIN_SIZE))
-        );
-    }
-
-    #[test]
-    fn chunk_dedup_lone_level_is_empty_when_full_chunks_are_packed() {
-        // A chunk size below the group minimum packs even full chunks, so
-        // the lone level has nothing to alias.
-        let mut writer = writer(
-            TEST_GROUP_MIN_SIZE,
-            BlobMetadataCompressor::None,
-            BlobLayout::ChunkGroups {
-                chunk_group_min_size: TEST_CHUNK_SIZE,
-            },
-        )
-        .with_chunk_dedup(ChunkDedup::LoneChunk);
-        let data = filled(TEST_GROUP_MIN_SIZE as usize, 31, Mark::Plain);
-        let mut first = write(&mut writer, &data);
-        let mut duplicate = write(&mut writer, &data);
-        writer.finish().unwrap();
-        assert_eq!(writer.chunk_dedup_stats(), (0, 0));
-        assert_ne!(
-            resolve(&writer, &mut first),
-            resolve(&writer, &mut duplicate)
-        );
-    }
-
-    #[test]
-    fn chunk_dedup_lone_level_leaves_packed_copies_alone() {
-        let mut writer = dedup_writer(ChunkDedup::LoneChunk);
+    fn append_group_chunk_deduplicates_repeated_large_chunks() {
+        let large = filled(TEST_CHUNK_SIZE as usize, 13, Mark::Plain);
+        let mut changed = large.clone();
+        changed[0] ^= 0xff;
+        let minimum = filled(TEST_GROUP_MIN_SIZE as usize, 29, Mark::Plain);
         let small = filled(TEST_GROUP_MIN_SIZE as usize / 2, 11, Mark::Plain);
-        let mut small_a = write(&mut writer, &small);
-        let mut small_b = write(&mut writer, &small);
-        let lone = filled(TEST_CHUNK_SIZE as usize, 13, Mark::Plain);
-        let mut lone_a = write(&mut writer, &lone);
-        let mut lone_b = write(&mut writer, &lone);
-        writer.finish().unwrap();
-
-        assert_ne!(
-            resolve(&writer, &mut small_a),
-            resolve(&writer, &mut small_b),
-            "packed chunks are outside the lone level"
-        );
-        assert_eq!(resolve(&writer, &mut lone_a), resolve(&writer, &mut lone_b));
-        assert_eq!(writer.chunk_dedup_stats(), (1, u64::from(TEST_CHUNK_SIZE)));
-        assert_eq!(writer.blob_metadata().unwrap().chunk_count(), 3);
-    }
-
-    #[test]
-    fn chunk_dedup_ignores_zero_chunks() {
-        let mut writer = dedup_writer(ChunkDedup::LoneChunk);
-        let data = filled(TEST_CHUNK_SIZE as usize, 23, Mark::Plain);
-        write(&mut writer, &data);
         let zeros = vec![0u8; TEST_CHUNK_SIZE as usize];
-        let first = write(&mut writer, &zeros);
-        let second = write(&mut writer, &zeros);
-        writer.finish().unwrap();
+        let test_cases = vec![
+            (
+                TEST_CHUNK_SIZE,
+                TEST_GROUP_MIN_SIZE,
+                Some(BlobMetadataDigester::Blake3),
+                true,
+                vec![&large[..], &large, &large, &changed],
+                vec![0, 0, 0, TEST_CHUNK_BLOCKS],
+                ChunkDedupStats {
+                    chunks: 2,
+                    uncompressed_size: 2 * u64::from(TEST_CHUNK_SIZE),
+                },
+            ),
+            (
+                TEST_CHUNK_SIZE,
+                TEST_GROUP_MIN_SIZE,
+                Some(BlobMetadataDigester::Blake3),
+                true,
+                vec![&minimum[..], &minimum],
+                vec![0, 0],
+                ChunkDedupStats {
+                    chunks: 1,
+                    uncompressed_size: u64::from(TEST_GROUP_MIN_SIZE),
+                },
+            ),
+            (
+                TEST_CHUNK_SIZE,
+                TEST_GROUP_MIN_SIZE,
+                Some(BlobMetadataDigester::Blake3),
+                true,
+                vec![&small[..], &small, &large, &large],
+                vec![TEST_CHUNK_BLOCKS, TEST_CHUNK_BLOCKS + 4, 0, 0],
+                ChunkDedupStats {
+                    chunks: 1,
+                    uncompressed_size: u64::from(TEST_CHUNK_SIZE),
+                },
+            ),
+            (
+                TEST_CHUNK_SIZE,
+                TEST_GROUP_MIN_SIZE,
+                Some(BlobMetadataDigester::Blake3),
+                true,
+                vec![&large[..], &zeros, &zeros],
+                vec![0, EROFS_NULL_ADDR, EROFS_NULL_ADDR],
+                ChunkDedupStats::default(),
+            ),
+            (
+                TEST_CHUNK_SIZE,
+                TEST_GROUP_MIN_SIZE,
+                None,
+                true,
+                vec![&large[..], &large],
+                vec![0, TEST_CHUNK_BLOCKS],
+                ChunkDedupStats::default(),
+            ),
+            (
+                TEST_CHUNK_SIZE,
+                TEST_GROUP_MIN_SIZE,
+                Some(BlobMetadataDigester::Blake3),
+                false,
+                vec![&large[..], &large],
+                vec![0, TEST_CHUNK_BLOCKS],
+                ChunkDedupStats::default(),
+            ),
+            (
+                TEST_GROUP_MIN_SIZE,
+                TEST_CHUNK_SIZE,
+                Some(BlobMetadataDigester::Blake3),
+                true,
+                vec![&minimum[..], &minimum],
+                vec![0, TEST_CHUNK_BLOCKS / 2],
+                ChunkDedupStats::default(),
+            ),
+        ];
 
-        assert_eq!(first[0].blkaddr, EROFS_NULL_ADDR);
-        assert_eq!(second[0].blkaddr, EROFS_NULL_ADDR);
-        assert_eq!(writer.chunk_dedup_stats(), (0, 0));
-        assert_eq!(writer.blob_metadata().unwrap().chunk_count(), 1);
-    }
+        for (
+            chunk_size,
+            chunk_group_min_size,
+            digester,
+            chunk_dedup,
+            files,
+            expected_blkaddrs,
+            expected_stats,
+        ) in test_cases
+        {
+            let mut writer = BlobWriter::new(
+                Vec::new(),
+                chunk_size,
+                BlobMetadataCompressor::None,
+                digester,
+                true,
+                BlobLayout::ChunkGroups {
+                    chunk_group_min_size,
+                },
+            )
+            .unwrap()
+            .with_chunk_dedup(chunk_dedup);
 
-    #[test]
-    fn chunk_dedup_is_deterministic() {
-        let build = || {
-            let mut writer = dedup_writer(ChunkDedup::LoneChunk);
-            let mut data = filled(TEST_CHUNK_SIZE as usize, 17, Mark::Plain);
-            for _ in 0..3 {
-                write(&mut writer, &data);
-            }
-            data[0] ^= 0xff;
-            write(&mut writer, &data);
+            let mut addrs = files
+                .into_iter()
+                .flat_map(|file| write(&mut writer, file))
+                .collect::<Vec<_>>();
             writer.finish().unwrap();
-            let stats = writer.chunk_dedup_stats();
-            (writer.writer, stats)
-        };
-        let (blob, stats) = build();
-        // Three identical chunks alias; the one differing byte does not.
-        assert_eq!(stats, (2, 2 * u64::from(TEST_CHUNK_SIZE)));
-        assert_eq!((blob, stats), build());
-    }
 
-    #[test]
-    fn chunk_dedup_skips_quietly_where_it_cannot_apply() {
-        let no_digest = BlobWriter::new(
-            Vec::new(),
-            TEST_CHUNK_SIZE,
-            BlobMetadataCompressor::None,
-            None,
-            true,
-            BlobLayout::ChunkGroups {
-                chunk_group_min_size: TEST_GROUP_MIN_SIZE,
-            },
-        )
-        .unwrap()
-        .with_chunk_dedup(ChunkDedup::LoneChunk);
-        assert_eq!(no_digest.chunk_dedup(), ChunkDedup::Off);
-
-        let raw = BlobWriter::new(
-            Vec::new(),
-            TEST_CHUNK_SIZE,
-            BlobMetadataCompressor::None,
-            Some(BlobMetadataDigester::Blake3),
-            true,
-            BlobLayout::RawDevice {
-                data_alignment: 0,
-                data_alignment_threshold: 0,
-            },
-        )
-        .unwrap()
-        .with_chunk_dedup(ChunkDedup::LoneChunk);
-        assert_eq!(raw.chunk_dedup(), ChunkDedup::Off);
-
-        let z_erofs = BlobWriter::new(
-            Vec::new(),
-            TEST_CHUNK_SIZE,
-            BlobMetadataCompressor::None,
-            Some(BlobMetadataDigester::Blake3),
-            true,
-            BlobLayout::ZErofs {
-                algorithm: ZErofsCompressor::Lz4,
-                pcluster: 64 * 1024,
-                base_blkaddr: 0,
-                fragment_threshold: 0,
-                data_alignment: 0,
-                data_alignment_threshold: 0,
-            },
-        )
-        .unwrap()
-        .with_chunk_dedup(ChunkDedup::LoneChunk);
-        assert_eq!(z_erofs.chunk_dedup(), ChunkDedup::Off);
+            assert_eq!(resolve(&writer, &mut addrs), expected_blkaddrs);
+            assert_eq!(writer.chunk_dedup_stats(), expected_stats);
+        }
     }
 }

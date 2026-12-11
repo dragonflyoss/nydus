@@ -44,7 +44,7 @@ use self::seed_peer_resolver::SeedPeerResolver;
 ///           │                      ├─ on-demand ─▶ next seed peer, max_retries times ─▶ error
 ///           │                      └─ prefetch ──▶ handed back as is, a transport failure as an error
 ///           ├─ on-demand ─▶ error
-///           └─ prefetch ──▶ wait for a seed peer, within the prefetch request timeout
+///           └─ prefetch ──▶ wait for a seed peer, within the dragonfly read timeout
 /// ```
 pub(crate) struct Dragonfly {
     /// The seed peer client of on-demand reads, retrying on the next seed peer.
@@ -86,7 +86,6 @@ impl Dragonfly {
             SeedPeerResolver::new(&dir, dragonfly.scheduler_endpoint.to_string()),
             dragonfly.max_retries as u8,
             dragonfly.request_read_timeout,
-            config.prefetch.request_timeout,
         );
         Ok(Self {
             ondemand_client,
@@ -258,14 +257,12 @@ struct SeedPeerClient {
 impl SeedPeerClient {
     /// Creates the on-demand client, failing fast without a seed peer, and the
     /// prefetch client, waiting for one, sharing one resolve task on `runtime`.
-    /// Both read under `request_read_timeout`. The on-demand client waits that
-    /// long for the proxy, the prefetch client `prefetch_request_timeout`.
+    /// Both read and wait for the proxy under `request_read_timeout`.
     fn clients(
         runtime: &Handle,
         seed_peer_resolver: SeedPeerResolver,
         max_retries: u8,
         request_read_timeout: Duration,
-        prefetch_request_timeout: Duration,
     ) -> (Self, Self) {
         let (ondemand_tx, ondemand_rx) = watch::channel(ConnectivityState::Connecting);
         let (prefetch_tx, prefetch_rx) = watch::channel(ConnectivityState::Connecting);
@@ -369,7 +366,7 @@ impl SeedPeerClient {
             },
             Self {
                 state: prefetch_rx,
-                ready_timeout: prefetch_request_timeout,
+                ready_timeout: request_read_timeout,
                 wait_for_ready: true,
             },
         )
@@ -530,8 +527,7 @@ mod tests {
                 runtime.handle(),
                 SeedPeerResolver::new(dir.path(), "http://127.0.0.1:1/".to_string()),
                 0,
-                Duration::from_secs(5),
-                Duration::from_millis(100),
+                Duration::from_millis(200),
             );
 
             assert_eq!(
@@ -572,7 +568,6 @@ mod tests {
                 SeedPeerResolver::new(dir.path(), "http://127.0.0.1:1/".to_string()),
                 0,
                 Duration::from_secs(5),
-                Duration::from_secs(5),
             );
             assert!(runtime.block_on(ondemand_client.ready()).is_ok());
 
@@ -593,7 +588,6 @@ mod tests {
             runtime.handle(),
             SeedPeerResolver::new(dir.path(), "http://127.0.0.1:1/".to_string()),
             0,
-            Duration::from_secs(5),
             Duration::from_secs(5),
         );
         assert!(runtime.block_on(clients.0.ready()).is_err());
@@ -620,7 +614,6 @@ mod tests {
                 format!("http://{}/", scheduler.local_addr().unwrap()),
             ),
             0,
-            Duration::from_secs(5),
             Duration::from_secs(5),
         );
         let _connection = scheduler.accept().unwrap();
@@ -734,5 +727,30 @@ mod tests {
         let err = proxy.ready().await.err().unwrap();
 
         assert_eq!(err.kind(), io::ErrorKind::Other);
+    }
+
+    #[test]
+    fn prefetch_ready_timeout_uses_dragonfly_request_read_timeout() {
+        let dir = tempdir().unwrap();
+        let runtime = Runtime::new().unwrap();
+        let config: Config = serde_yaml::from_str(&format!(
+            "runtime_dir: {}\nbackend:\n  type: registry\n  config:\n    addr: http://127.0.0.1:5000\n    repository: library/ubuntu\n    dragonfly:\n      scheduler_endpoint: http://127.0.0.1:1\n      request_read_timeout: 5s\nprefetch:\n  request_timeout: 1h\n",
+            dir.path().display()
+        ))
+        .unwrap();
+        let nydus_config::BackendConfig::Registry(registry) = &config.backend else {
+            panic!("expected registry backend");
+        };
+        let dragonfly = Dragonfly::new(
+            &config,
+            registry.dragonfly.as_ref().unwrap(),
+            runtime.handle(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            dragonfly.prefetch_client.ready_timeout,
+            Duration::from_secs(5)
+        );
     }
 }

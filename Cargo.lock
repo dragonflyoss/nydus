@@ -2226,7 +2226,7 @@ dependencies = [
 
 [[package]]
 name = "nydus"
-version = "3.0.0-rc.2"
+version = "3.0.0-rc.3"
 dependencies = [
  "anstream 0.6.21",
  "anstyle",
@@ -2240,6 +2240,7 @@ dependencies = [
  "hex",
  "http-body-util",
  "httparse",
+ "humantime-serde",
  "hyper",
  "hyper-util",
  "libc",
@@ -2257,6 +2258,7 @@ dependencies = [
  "nydus-telemetry",
  "nydus-test-utils",
  "prometheus",
+ "sd-notify",
  "sendfd",
  "serde",
  "serde_json",
@@ -2276,9 +2278,10 @@ dependencies = [
 
 [[package]]
 name = "nydus-backend"
-version = "3.0.0-rc.2"
+version = "3.0.0-rc.3"
 dependencies = [
  "async-trait",
+ "base64",
  "bytes",
  "dragonfly-api",
  "dragonfly-client-request",
@@ -2294,6 +2297,7 @@ dependencies = [
  "nydus-format",
  "nydus-telemetry",
  "nydus-test-utils",
+ "parking_lot",
  "rand 0.9.4",
  "rcgen",
  "reqwest",
@@ -2312,7 +2316,7 @@ dependencies = [
 
 [[package]]
 name = "nydus-config"
-version = "3.0.0-rc.2"
+version = "3.0.0-rc.3"
 dependencies = [
  "clap",
  "humantime-serde",
@@ -2327,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "nydus-core"
-version = "3.0.0-rc.2"
+version = "3.0.0-rc.3"
 dependencies = [
  "blake3",
  "crc32c",
@@ -2354,7 +2358,7 @@ dependencies = [
 
 [[package]]
 name = "nydus-error"
-version = "3.0.0-rc.2"
+version = "3.0.0-rc.3"
 dependencies = [
  "libc",
  "nydus-format",
@@ -2365,7 +2369,7 @@ dependencies = [
 
 [[package]]
 name = "nydus-format"
-version = "3.0.0-rc.2"
+version = "3.0.0-rc.3"
 dependencies = [
  "blake3",
  "crc32c",
@@ -2380,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "nydus-storage"
-version = "3.0.0-rc.2"
+version = "3.0.0-rc.3"
 dependencies = [
  "crc32c",
  "hex",
@@ -2404,7 +2408,7 @@ dependencies = [
 
 [[package]]
 name = "nydus-telemetry"
-version = "3.0.0-rc.2"
+version = "3.0.0-rc.3"
 dependencies = [
  "nydus-config",
  "prometheus",
@@ -2412,13 +2416,14 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-appender",
+ "tracing-journald",
  "tracing-panic",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "nydus-test-utils"
-version = "3.0.0-rc.2"
+version = "3.0.0-rc.3"
 dependencies = [
  "crc32c",
  "hex",
@@ -3294,6 +3299,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "sd-notify"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e4ef7359e694bfaf1dd27a30f9d760b54c00dfae9f19bd0c05a39bc9128fe76"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4044,6 +4058,17 @@ checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
  "valuable",
+]
+
+[[package]]
+name = "tracing-journald"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d3a81ed245bfb62592b1e2bc153e77656d94ee6a0497683a65a12ccaf2438d0"
+dependencies = [
+ "libc",
+ "tracing-core",
+ "tracing-subscriber",
 ]
 
 [[package]]

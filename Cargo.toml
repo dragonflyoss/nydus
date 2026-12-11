@@ -9,13 +9,15 @@ members = ["nydus", "nydus-backend", "nydus-config", "nydus-core", "nydus-error"
 fuser = { git = "https://github.com/Zephyrcf/fuser.git", rev = "675d99605556c609079d23c5600222cd5e569922" }
 
 [workspace.dependencies]
+base64 = "0.22"
 clap = { version = "4", features = ["derive", "env", "string"] }
 hex = "0.4"
 humantime-serde = "1"
-validator = { version = "0.20", features = ["derive"] }
 libc = "0.2"
 memmap2 = "0.9"
+parking_lot = "0.12"
 prometheus = { version = "0.13", default-features = false }
+sd-notify = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.10", features = ["asm"] }
@@ -23,6 +25,8 @@ tempfile = "3.1.0"
 thiserror = "2"
 tokio = "1"
 tracing = "0.1"
+tracing-journald = "0.3.1"
+validator = { version = "0.20", features = ["derive"] }
 xattr = "1"
 
 [profile.bench]

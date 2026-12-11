@@ -103,7 +103,7 @@ jobs:
           NYDUS_E2E_DRAGONFLY_SCHEDULER: http://127.0.0.1:8002
         run: |
           export KUBECONFIG="$HOME/.kube/config"
-          make e2e-run PKG=./dragonfly/... E2E_TIMEOUT=15m
+          make e2e-run E2E_PKG=./dragonfly/... E2E_TIMEOUT=15m
 
       - name: Export coverage
         run: make coverage-report
