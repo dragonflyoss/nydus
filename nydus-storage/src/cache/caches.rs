@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -319,19 +319,33 @@ impl BlobCaches {
         Ok(self.cache(blob_index, ReadKind::Prefetch)?.is_ondemand())
     }
 
+    /// Returns `(cached_bytes, content_length)` for `blob_index` if its cache
+    /// is already open, without triggering a cold open.
+    pub fn cached_bytes(&self, blob_index: u16) -> Option<(u64, u64)> {
+        self.slots
+            .get(&blob_index)?
+            .cache
+            .try_read()
+            .ok()?
+            .as_ref()?
+            .cached_bytes()
+    }
+
     /// Prefetch every chunk group of the blob identified by `blob_index`.
     /// An ondemand blob is streamed group by group into the
     /// source blobs' caches instead of filling its own. Up to `workers`
     /// batches are fetched concurrently. A non-zero `timeout` bounds the
     /// whole blob's prefetch; on expiry the prefetch aborts with
-    /// [`io::ErrorKind::TimedOut`].
+    /// [`io::ErrorKind::TimedOut`]. Once `interrupt` is raised, the prefetch
+    /// stops waiting for the prefetch lock and aborts before its next batch.
     pub fn prefetch_blob(
         &self,
         blob_index: u16,
         workers: usize,
         timeout: Duration,
+        interrupt: &AtomicBool,
     ) -> io::Result<()> {
-        let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
+        let timeout_start = Instant::now();
         let cache = self.cache(blob_index, ReadKind::Prefetch)?;
         // Serialize prefetch of the same blob across processes sharing the
         // cache directory: with many identical instances cold-starting on one
@@ -340,9 +354,14 @@ impl BlobCaches {
         // group map. On-demand reads never pass through here, so they are
         // never delayed by the lock. Held (via the guard's file descriptor)
         // until this function returns.
-        let _prefetch_lock = cache.prefetch_lock();
+        let _prefetch_lock = cache.prefetch_lock(timeout, interrupt);
+
+        // The lock wait and the prefetch share `timeout`.
+        let elapsed = timeout_start.elapsed();
+        super::check_prefetch(elapsed, timeout, interrupt)?;
+        let timeout = timeout.saturating_sub(elapsed);
         if !cache.is_ondemand() {
-            return cache.prefetch_all(workers, deadline);
+            return cache.prefetch_all(workers, timeout, interrupt);
         }
         // Time the ondemand blob prefetch and report how many source groups
         // it warmed versus skipped, so operators can tell whether the warmup
@@ -354,7 +373,8 @@ impl BlobCaches {
             blob_index,
             cache.as_ref(),
             workers,
-            deadline,
+            timeout,
+            interrupt,
             &filled,
             &skipped,
         );
@@ -383,12 +403,14 @@ impl BlobCaches {
     /// `skipped` count the groups written and the ones that could not be.
     /// Returns what the stream fetched, see
     /// [`BlobCache::for_each_ondemand_blob_chunk_group`].
+    #[allow(clippy::too_many_arguments)]
     fn prefetch_ondemand_blob(
         &self,
         blob_index: u16,
         cache: &dyn BlobCache,
         workers: usize,
-        deadline: Option<Instant>,
+        timeout: Duration,
+        interrupt: &AtomicBool,
         filled: &AtomicU64,
         skipped: &AtomicU64,
     ) -> io::Result<(u64, u64)> {
@@ -431,7 +453,7 @@ impl BlobCaches {
                 _ => false,
             }
         };
-        cache.for_each_ondemand_blob_chunk_group(workers, deadline, &skip, &|group, payload| {
+        cache.for_each_ondemand_blob_chunk_group(workers, timeout, interrupt, &skip, &|group, payload| {
             let (Some(redirect), Some(source)) = (group.redirect(), source_of(group)) else {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 self.metrics.cache.collect_write_failure_metrics(

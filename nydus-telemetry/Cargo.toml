@@ -10,13 +10,15 @@ readme = "README.md"
 
 [features]
 default = []
-# tracing-subscriber installation (stdout + rolling files + panic hook).
+# tracing-subscriber installation (stdout + rolling files, or the systemd
+# journal, + panic hook).
 # Only binaries enable this: libraries emit through the `tracing` facade and
 # never install subscribers.
 logging = [
   "dep:rolling-file",
   "dep:tracing",
   "dep:tracing-appender",
+  "dep:tracing-journald",
   "dep:tracing-panic",
   "dep:tracing-subscriber",
 ]
@@ -33,6 +35,9 @@ tracing-subscriber = { version = "0.3", features = [
   "env-filter",
   "time",
 ], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tracing-journald = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

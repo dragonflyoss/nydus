@@ -91,10 +91,10 @@ pub struct NydusCore {
     zero_file: Arc<File>,
     address_layout: FlatLayout,
     ondemand_recorder: Arc<OndemandRecorder>,
-    /// Stop flag of the detached background prefetch worker, raised on drop
-    /// so the worker starts no new blob instead of holding the cache and
+    /// Interrupt flag of the detached background prefetch worker, raised on
+    /// drop so the worker starts no new blob instead of holding the cache and
     /// backend alive after the core is gone.
-    prefetch_stop: Option<Arc<AtomicBool>>,
+    prefetch_interrupt: Option<Arc<AtomicBool>>,
 }
 
 impl NydusCore {
@@ -111,7 +111,7 @@ impl NydusCore {
     /// spawned before returning: for an optimized image it streams the
     /// "ondemand" blob first (priority), which holds the recorded working set
     /// in access order, then prefetches the remaining blobs.
-    /// Dropping the core raises the worker's stop flag so it winds down
+    /// Dropping the core raises the worker's interrupt flag so it winds down
     /// instead of retrying throttled prefetches forever.
     ///
     /// A registry backend runs its requests on `runtime`, or on a default one.
@@ -142,6 +142,7 @@ impl NydusCore {
             .with_context(|| format!("failed to stat bootstrap: {}", bootstrap.display()))?
             .len();
         let prefetch_concurrent_blob_count = config.prefetch.concurrent_blob_count;
+        let prefetch_concurrent_request_count = config.prefetch.concurrent_request_count;
         let prefetch_scope = config.prefetch.scope;
         let prefetch_timeout = config.prefetch.request_timeout;
         let cache_options = CacheOptions::from(&config.storage);
@@ -193,21 +194,22 @@ impl NydusCore {
         // set, so it keeps running (and keeps the caches alive) independently
         // of the returned core. The handle is detached: prefetch is
         // best-effort warmup and must never block core construction or
-        // teardown. The core retains only the worker's stop flag, raised on
-        // drop so the worker winds down after its current blob.
-        let mut prefetch_stop = None;
+        // teardown. The core retains only the worker's interrupt flag, raised
+        // on drop so the worker winds down after its current blob.
+        let mut prefetch_interrupt = None;
         if prefetch_scope != PrefetchScope::None {
             let prefetcher = BlobPrefetcher::new(
                 reader.blob_caches(),
-                reader.prefetch_plan(),
+                reader.prefetch_blob_indexes(),
                 prefetch_concurrent_blob_count,
+                prefetch_concurrent_request_count,
                 prefetch_scope,
                 prefetch_timeout,
             );
-            let stop_flag = prefetcher.stop_flag();
+            let interrupt = prefetcher.interrupt();
             match prefetcher.spawn() {
                 Ok(_handle) => {
-                    prefetch_stop = Some(stop_flag);
+                    prefetch_interrupt = Some(interrupt);
                     tracing::info!(
                         "nydus core: background prefetch started (scope={prefetch_scope:?})"
                     );
@@ -235,7 +237,7 @@ impl NydusCore {
             zero_file,
             address_layout,
             ondemand_recorder,
-            prefetch_stop,
+            prefetch_interrupt,
         })
     }
 
@@ -295,6 +297,12 @@ impl NydusCore {
     /// [`ondemand_json`]: Self::ondemand_json
     pub fn ondemand_recorder(&self) -> &Arc<OndemandRecorder> {
         &self.ondemand_recorder
+    }
+
+    /// Return the blob backend serving this core, e.g. to replace its
+    /// registry credentials.
+    pub fn backend(&self) -> &Arc<dyn Backend> {
+        &self.backend
     }
 
     /// Return the size of the flattened device view.
@@ -394,11 +402,11 @@ impl NydusCore {
 }
 
 impl Drop for NydusCore {
-    /// Raise the background prefetch worker's stop flag so it stops starting
-    /// new work after the core is gone.
+    /// Raise the background prefetch worker's interrupt flag so it stops
+    /// starting new work after the core is gone.
     fn drop(&mut self) {
-        if let Some(stop) = &self.prefetch_stop {
-            stop.store(true, Ordering::Relaxed);
+        if let Some(interrupt) = &self.prefetch_interrupt {
+            interrupt.store(true, Ordering::Relaxed);
         }
     }
 }

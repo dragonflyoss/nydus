@@ -3,8 +3,8 @@
 //! reads hit the cache instead of the backend.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -18,114 +18,93 @@ use crate::cache::BlobCaches;
 /// Drives blob-level prefetch after a nydus filesystem is mounted.
 ///
 /// Workflow:
-/// 1. Resolve [`PrefetchScope::Auto`] from the priority blobs' metadata:
-///    [`PrefetchScope::Ondemand`] when one of them is an ondemand
-///    blob, otherwise [`PrefetchScope::All`].
-/// 2. Prefetch the blobs declared in the root `trusted.nydus.prefetch.blobs`
-///    xattr sequentially (single thread): the ondemand blobs first; under
-///    `ondemand` nothing else, under `all` the other priority blobs follow in
-///    declared order.
-/// 3. When the scope is [`PrefetchScope::All`], prefetch the remaining blobs
-///    concurrently with a worker pool; otherwise only open every blob's cache
-///    (blob meta, sparse files) in the background, alongside step 2, so the
-///    backend bandwidth stays focused on the access-ordered hot set (e.g. an
-///    optimized image's "ondemand" blob) while no later read pays the
-///    metadata round trips.
+/// 1. Open every blob's cache concurrently in priority order and resolve
+///    [`PrefetchScope::Auto`]: [`PrefetchScope::Ondemand`] when any blob is an
+///    ondemand blob, otherwise [`PrefetchScope::All`].
+/// 2. Stream any ondemand blobs first (sequentially, in priority order) into
+///    the source blobs' caches so the hot set lands without competing for
+///    bandwidth and whole-blob pulls skip groups already filled.
+/// 3. When the scope resolves to [`PrefetchScope::All`], prefetch the remaining
+///    blobs concurrently in priority order with a worker pool.
 ///
 /// A blob whose prefetch fails is logged and skipped; the backend itself
 /// retries a read it could not serve once, hours later.
+/// [`Self::observer`] hands every result to a caller that needs all of
+/// them, as `nydus preheat` does without a mount.
 pub struct BlobPrefetcher {
+    /// The blob caches populated during prefetch.
     caches: Arc<BlobCaches>,
-    priority: Vec<u16>,
-    rest: Vec<u16>,
-    threads: usize,
+
+    /// The priority-ordered blob indexes to prefetch.
+    blob_indexes: Vec<u16>,
+
+    /// The maximum number of blobs prefetched concurrently.
+    concurrent_blob_count: usize,
+
+    /// The maximum number of concurrent range requests per blob.
+    concurrent_request_count: usize,
+
+    /// The configured prefetch scope.
     scope: PrefetchScope,
-    /// Per-blob prefetch timeout; `0s` disables the bound.
+
+    /// The per-blob prefetch timeout; `0s` disables the bound.
     timeout: Duration,
-    /// Cooperative stop flag: once raised, no new prefetch work is started.
-    stop: Arc<AtomicBool>,
+
+    /// The cooperative interrupt flag: once raised, no new blob is started and
+    /// the blobs in flight stop before their next batch.
+    interrupt: Arc<AtomicBool>,
+
+    /// The observer of every blob's prefetch result, refer to [`Self::observer`].
+    observer: Option<PrefetchObserver>,
 }
 
-/// The blob prefetch order: `priority` blobs stream first, sequentially and
-/// in declared order; `rest` follows through the worker pool when the scope
-/// is [`PrefetchScope::All`].
-pub struct PrefetchPlan {
-    /// Blob indexes to warm first, in declared order.
-    pub priority: Vec<u16>,
-    /// The remaining blob indexes, in ascending order.
-    pub rest: Vec<u16>,
-}
+/// The observer of a prefetch: called with the index of a blob and the result
+/// of its prefetch.
+type PrefetchObserver = Arc<dyn Fn(u16, &io::Result<()>) + Send + Sync>;
 
+/// Implements the blob prefetcher.
 impl BlobPrefetcher {
-    /// `plan` is typically the result of `ErofsReader::prefetch_plan`, and
-    /// `blobs` the matching cache set (`ErofsReader::blob_caches`).
+    /// `blob_indexes` is typically the priority-ordered result of
+    /// `ErofsReader::prefetch_blob_indexes`, and `caches` the matching cache
+    /// set (`ErofsReader::blob_caches`).
     pub fn new(
         caches: Arc<BlobCaches>,
-        plan: PrefetchPlan,
-        threads: usize,
+        blob_indexes: Vec<u16>,
+        concurrent_blob_count: usize,
+        concurrent_request_count: usize,
         scope: PrefetchScope,
         timeout: Duration,
     ) -> Self {
         Self {
             caches,
-            priority: plan.priority,
-            rest: plan.rest,
-            threads: threads.max(1),
+            blob_indexes,
+            concurrent_blob_count,
+            concurrent_request_count,
             scope,
             timeout,
-            stop: Arc::new(AtomicBool::new(false)),
+            interrupt: Arc::new(AtomicBool::new(false)),
+            observer: None,
         }
     }
 
-    /// A handle to this prefetcher's stop flag. Storing `true` makes the
-    /// prefetcher stop starting new work, so a detached prefetch thread can
-    /// be wound down on unmount.
-    pub fn stop_flag(&self) -> Arc<AtomicBool> {
-        self.stop.clone()
+    /// Reports the result of every blob's prefetch to `observer`, on the
+    /// thread that prefetched the blob. With the interrupt flag, a caller that
+    /// needs every blob can stop at the first one that fails instead of
+    /// having it skipped.
+    #[must_use]
+    pub fn observer(
+        mut self,
+        observer: impl Fn(u16, &io::Result<()>) + Send + Sync + 'static,
+    ) -> Self {
+        self.observer = Some(Arc::new(observer));
+        self
     }
 
-    fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
-    }
-
-    /// Open every blob's cache on a small worker pool, priority blobs first,
-    /// so the blob meta round trips overlap each other and the priority
-    /// prefetch instead of being paid one blob at a time — by the phase 1
-    /// `is_ondemand` checks (an optimized image lists every blob in its
-    /// prefetch xattr) or by the first reads. Returns the workers' handles.
-    fn spawn_blob_openers(&self) -> Vec<JoinHandle<()>> {
-        // Popped from the back, so reverse to hand out the priority blobs first.
-        let mut queue: Vec<u16> = self.priority.iter().chain(&self.rest).copied().collect();
-        queue.reverse();
-        let worker_count = self.threads.min(queue.len());
-        let queue = Arc::new(Mutex::new(queue));
-        let mut handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
-            let blobs = self.caches.clone();
-            let queue = queue.clone();
-            let stop = self.stop.clone();
-            let handle = thread::Builder::new()
-                .name("nydus_blob_open".to_string())
-                .spawn(move || loop {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let blob_index = queue.lock().unwrap().pop();
-                    match blob_index {
-                        Some(blob_index) => {
-                            if let Err(err) = blobs.cache(blob_index, ReadKind::Prefetch) {
-                                warn!("failed to open blob {} cache: {}", blob_index, err);
-                            }
-                        }
-                        None => break,
-                    }
-                });
-            match handle {
-                Ok(handle) => handles.push(handle),
-                Err(err) => warn!("failed to spawn blob open worker: {}", err),
-            }
-        }
-        handles
+    /// Returns a handle to this prefetcher's interrupt flag. Storing `true`
+    /// starts no new blob and stops the blobs in flight before their next
+    /// batch, so a prefetch thread winds down on unmount or failure.
+    pub fn interrupt(&self) -> Arc<AtomicBool> {
+        self.interrupt.clone()
     }
 
     /// Spawn a background thread that drives the whole prefetch workflow. The
@@ -137,146 +116,147 @@ impl BlobPrefetcher {
     }
 
     /// Drive the whole prefetch workflow synchronously on the calling thread:
-    /// ondemand priority blobs first, then (only when the scope resolves to
-    /// [`PrefetchScope::All`]) the other priority blobs in declared order and
-    /// the remaining blobs through a worker pool. Per-blob failures are
-    /// logged and skipped.
-    pub fn run(mut self) {
-        if self.scope == PrefetchScope::None || self.stopped() {
+    /// ondemand blobs first (sequentially, in priority order), then (when the
+    /// scope resolves to [`PrefetchScope::All`]) the remaining blobs
+    /// concurrently in priority order. Per-blob failures are logged and skipped.
+    pub fn run(self) {
+        if self.scope == PrefetchScope::None
+            || self.interrupt.load(Ordering::Acquire)
+            || self.blob_indexes.is_empty()
+        {
             return;
         }
 
-        // Under the "ondemand" scope the non-ondemand blobs are not pulled, but
-        // every cache is opened in the background (blob meta fetched and
-        // validated, sparse files created) so nothing pays those round trips
-        // serially later: neither the ondemand checks below nor block-device
-        // frontends, which probe many blobs right after the device appears.
-        // "auto" needs the same checks to pick its scope, so it starts the
-        // openers too. The openers run alongside the priority prefetch and
-        // are joined once it is done.
-        let openers = if self.scope != PrefetchScope::All {
-            self.spawn_blob_openers()
-        } else {
-            Vec::new()
-        };
+        // Open caches concurrently alongside the ondemand scan and Phase 1 so
+        // metadata round trips overlap; join before Phase 2.
+        let next = AtomicUsize::new(0);
+        let (scope, regular_blobs) = thread::scope(|s| {
+            self.spawn_blob_workers(
+                s,
+                "nydus_blob_open",
+                &self.blob_indexes,
+                &next,
+                |blob_index| {
+                    if let Err(err) = self.caches.cache(blob_index, ReadKind::Prefetch) {
+                        warn!("failed to open blob {} cache: {}", blob_index, err);
+                    }
+                },
+            );
 
-        // Which priority blobs are ondemand blobs: needed to resolve
-        // `auto`, to pick the blobs `ondemand` pulls and to order phase 1 under
-        // `all`. A blob whose meta cannot be read is treated as a plain blob
-        // and logged.
-        let ondemand: Vec<bool> = self
-            .priority
-            .iter()
-            .map(|&blob_index| {
-                if self.stopped() {
-                    return false;
+            let mut ondemand_blobs = Vec::new();
+            let mut regular_blobs = Vec::new();
+            for &blob_index in &self.blob_indexes {
+                if self.interrupt.load(Ordering::Acquire) {
+                    break;
                 }
+
                 match self.caches.is_ondemand(blob_index) {
-                    Ok(ondemand) => ondemand,
+                    Ok(true) => ondemand_blobs.push(blob_index),
+                    Ok(false) => regular_blobs.push(blob_index),
                     Err(err) => {
-                        warn!("failed to inspect priority blob {}: {}", blob_index, err);
-                        false
+                        warn!("failed to inspect blob {}: {}", blob_index, err);
+                        regular_blobs.push(blob_index);
                     }
                 }
-            })
-            .collect();
-        let scope = match self.scope {
-            PrefetchScope::Auto => {
-                let resolved = if ondemand.contains(&true) {
-                    PrefetchScope::Ondemand
-                } else {
-                    PrefetchScope::All
-                };
-                info!("prefetch scope auto resolved to {:?}", resolved);
-                resolved
             }
-            scope => scope,
-        };
 
-        // Phase 1: priority blobs, sequential. Ondemand blobs go first (they
-        // stream the recorded working set into the source blobs' caches, so
-        // whole-blob pulls that follow skip the groups already filled); under
-        // "ondemand" they are the only blobs pulled, under "all" the other
-        // priority blobs follow in declared order.
-        let priority_with_flag = || self.priority.iter().copied().zip(ondemand.iter().copied());
-        let mut phase1: Vec<u16> = priority_with_flag()
-            .filter(|&(_, ondemand)| ondemand)
-            .map(|(index, _)| index)
-            .collect();
-        if scope == PrefetchScope::All {
-            phase1.extend(
-                priority_with_flag()
-                    .filter(|&(_, ondemand)| !ondemand)
-                    .map(|(index, _)| index),
+            let scope = match self.scope {
+                PrefetchScope::Auto if !ondemand_blobs.is_empty() => PrefetchScope::Ondemand,
+                PrefetchScope::Auto => PrefetchScope::All,
+                scope => scope,
+            };
+            if self.scope == PrefetchScope::Auto {
+                info!("prefetch scope auto resolved to {:?}", scope);
+            }
+
+            // Phase 1: stream ondemand blobs sequentially in priority order.
+            for blob_index in ondemand_blobs {
+                if self.interrupt.load(Ordering::Acquire) {
+                    break;
+                }
+                self.prefetch_blob(blob_index);
+            }
+
+            (scope, regular_blobs)
+        });
+
+        // Phase 2: prefetch remaining blobs concurrently in priority order.
+        if self.interrupt.load(Ordering::Acquire)
+            || scope != PrefetchScope::All
+            || regular_blobs.is_empty()
+        {
+            return;
+        }
+
+        let next = AtomicUsize::new(0);
+        thread::scope(|s| {
+            self.spawn_blob_workers(
+                s,
+                "nydus_prefetch_worker",
+                &regular_blobs,
+                &next,
+                |blob_index| self.prefetch_blob(blob_index),
             );
-        }
-        for blob_index in phase1 {
-            if self.stopped() {
-                break;
-            }
-            let metrics = &self.caches.metrics().storage;
-            match self
-                .caches
-                .prefetch_blob(blob_index, self.threads, self.timeout)
+        });
+    }
+
+    /// Spawns up to `concurrent_blob_count` scoped workers walking
+    /// `blob_indexes` in order via `next`.
+    fn spawn_blob_workers<'scope, 'env, F>(
+        &'env self,
+        scope: &'scope thread::Scope<'scope, 'env>,
+        name: &str,
+        blob_indexes: &'env [u16],
+        next: &'env AtomicUsize,
+        f: F,
+    ) where
+        F: Fn(u16) + Copy + Send + 'env,
+    {
+        for _ in 0..self.concurrent_blob_count.min(blob_indexes.len()) {
+            if let Err(err) =
+                thread::Builder::new()
+                    .name(name.to_string())
+                    .spawn_scoped(scope, move || loop {
+                        if self.interrupt.load(Ordering::Acquire) {
+                            break;
+                        }
+
+                        let Some(&blob_index) =
+                            blob_indexes.get(next.fetch_add(1, Ordering::Relaxed))
+                        else {
+                            break;
+                        };
+
+                        f(blob_index);
+                    })
             {
-                Ok(()) => {
-                    metrics.collect_prefetch_task_finished_metrics();
-                    info!("prefetched priority blob {}", blob_index)
-                }
-                Err(err) => {
-                    metrics.collect_prefetch_task_failure_metrics();
-                    warn!("failed to prefetch priority blob {}: {}", blob_index, err)
-                }
+                warn!("failed to spawn {}: {}", name, err);
             }
         }
+    }
 
-        for handle in openers {
-            let _ = handle.join();
+    /// Prefetches a single blob, notifying the observer and recording metrics.
+    fn prefetch_blob(&self, blob_index: u16) {
+        let metrics = &self.caches.metrics().storage;
+        let result = self.caches.prefetch_blob(
+            blob_index,
+            self.concurrent_request_count,
+            self.timeout,
+            &self.interrupt,
+        );
+
+        if let Some(observer) = &self.observer {
+            observer(blob_index, &result);
         }
 
-        // Phase 2: remaining blobs, concurrent worker pool. Skipped unless the
-        // scope resolved to "all".
-        if !self.stopped() && scope == PrefetchScope::All && !self.rest.is_empty() {
-            let worker_count = self.threads.min(self.rest.len());
-            let queue = Arc::new(Mutex::new(std::mem::take(&mut self.rest)));
-            let timeout = self.timeout;
-            let mut handles = Vec::with_capacity(worker_count);
-            for _ in 0..worker_count {
-                let blobs = self.caches.clone();
-                let queue = queue.clone();
-                let stop = self.stop.clone();
-                let handle = thread::Builder::new()
-                    .name("nydus_prefetch_worker".to_string())
-                    .spawn(move || loop {
-                        if stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let blob_index = {
-                            let mut guard = queue.lock().unwrap();
-                            guard.pop()
-                        };
-                        let Some(blob_index) = blob_index else {
-                            break;
-                        };
-                        let metrics = &blobs.metrics().storage;
-                        match blobs.prefetch_blob(blob_index, 1, timeout) {
-                            Ok(()) => {
-                                metrics.collect_prefetch_task_finished_metrics();
-                                info!("prefetched blob {}", blob_index)
-                            }
-                            Err(err) => {
-                                metrics.collect_prefetch_task_failure_metrics();
-                                warn!("failed to prefetch blob {}: {}", blob_index, err)
-                            }
-                        }
-                    });
-                match handle {
-                    Ok(handle) => handles.push(handle),
-                    Err(err) => warn!("failed to spawn prefetch worker: {}", err),
-                }
+        match result {
+            Ok(()) => {
+                metrics.collect_prefetch_task_finished_metrics();
+                info!("prefetched blob {}", blob_index);
             }
-            for handle in handles {
-                let _ = handle.join();
+            Err(err) => {
+                metrics.collect_prefetch_task_failure_metrics();
+                warn!("failed to prefetch blob {}: {}", blob_index, err);
             }
         }
     }
@@ -288,14 +268,17 @@ mod tests {
     use crate::cache::CacheOptions;
     use std::io::BufRead;
     use std::path::Path;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
 
     use nydus_backend::{Backend, Local};
-    use nydus_format::blob::BlobMetadata;
+    use nydus_format::blob::{BlobMetadata, BlobMetadataCompressor};
     use nydus_format::utils::SHA256_DIGEST_SIZE;
     use nydus_telemetry::metrics::Metrics;
     use nydus_test_utils::blob::FullBlob;
-    use nydus_test_utils::metadata::{single_chunk_group, single_chunk_group_ondemand};
+    use nydus_test_utils::fault::{Fault, FaultBackend, FaultRule};
+    use nydus_test_utils::metadata::{
+        from_chunk_groups, single_chunk_group, single_chunk_group_ondemand,
+    };
     use tempfile::tempdir;
 
     struct FlakyBackend {
@@ -367,16 +350,7 @@ mod tests {
             )
             .unwrap(),
         );
-        BlobPrefetcher::new(
-            caches,
-            PrefetchPlan {
-                priority: vec![0],
-                rest: Vec::new(),
-            },
-            1,
-            PrefetchScope::All,
-            Duration::ZERO,
-        )
+        BlobPrefetcher::new(caches, vec![0], 1, 1, PrefetchScope::All, Duration::ZERO)
     }
 
     fn test_payload() -> (Vec<u8>, BlobMetadata) {
@@ -416,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn raised_stop_flag_skips_the_prefetch() {
+    fn raised_interrupt_skips_the_prefetch() {
         let backend_dir = tempdir().unwrap();
         let cache_dir = tempdir().unwrap();
         let (payload, meta) = test_payload();
@@ -430,7 +404,7 @@ mod tests {
             &payload,
             &meta,
         );
-        prefetcher.stop_flag().store(true, Ordering::SeqCst);
+        prefetcher.interrupt().store(true, Ordering::SeqCst);
 
         prefetcher.run();
 
@@ -438,8 +412,10 @@ mod tests {
     }
 
     struct RecordingBackend {
-        inner: Local,
+        inner: Arc<dyn Backend>,
         reads: Mutex<Vec<[u8; SHA256_DIGEST_SIZE]>>,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
     }
 
     impl Backend for RecordingBackend {
@@ -461,7 +437,11 @@ mod tests {
             len: usize,
         ) -> io::Result<Box<dyn BufRead + Send>> {
             self.reads.lock().unwrap().push(*blob_id);
-            self.inner.get(blob_id, offset, len)
+            let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(in_flight, Ordering::SeqCst);
+            let reader = self.inner.get(blob_id, offset, len);
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            reader
         }
     }
 
@@ -485,8 +465,13 @@ mod tests {
             .with_blob_metadata_file()
             .save_in(backend_dir);
         let backend = Arc::new(RecordingBackend {
-            inner: Local::new(backend_dir.to_path_buf(), Arc::new(Metrics::new())),
+            inner: Arc::new(Local::new(
+                backend_dir.to_path_buf(),
+                Arc::new(Metrics::new()),
+            )),
             reads: Mutex::new(Vec::new()),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
         });
         let caches = Arc::new(
             BlobCaches::new(
@@ -501,11 +486,11 @@ mod tests {
         (backend, caches, [plain_id, ondemand_id])
     }
 
-    fn blobs_read(scope: PrefetchScope, plan: PrefetchPlan) -> Vec<u16> {
+    fn blobs_read(scope: PrefetchScope, blob_indexes: Vec<u16>) -> Vec<u16> {
         let backend_dir = tempdir().unwrap();
         let cache_dir = tempdir().unwrap();
         let (backend, caches, ids) = plain_and_ondemand_blobs(backend_dir.path(), cache_dir.path());
-        BlobPrefetcher::new(caches, plan, 2, scope, Duration::ZERO).run();
+        BlobPrefetcher::new(caches, blob_indexes, 2, 1, scope, Duration::ZERO).run();
         let mut order = Vec::new();
         for read in backend.reads.lock().unwrap().iter() {
             let index = if *read == ids[0] { 1 } else { 2 };
@@ -518,48 +503,162 @@ mod tests {
 
     #[test]
     fn scope_none_pulls_nothing_even_with_an_ondemand_blob() {
-        let plan = PrefetchPlan {
-            priority: vec![2, 1],
-            rest: Vec::new(),
-        };
-        assert!(blobs_read(PrefetchScope::None, plan).is_empty());
+        assert!(blobs_read(PrefetchScope::None, vec![2, 1]).is_empty());
     }
 
     #[test]
     fn scope_ondemand_streams_only_the_ondemand_blob() {
-        let plan = PrefetchPlan {
-            priority: vec![2, 1],
-            rest: Vec::new(),
-        };
-        assert_eq!(blobs_read(PrefetchScope::Ondemand, plan), vec![2]);
-        let plan = PrefetchPlan {
-            priority: vec![1],
-            rest: vec![2],
-        };
-        assert!(blobs_read(PrefetchScope::Ondemand, plan).is_empty());
+        assert_eq!(blobs_read(PrefetchScope::Ondemand, vec![2, 1]), vec![2]);
+        assert!(blobs_read(PrefetchScope::Ondemand, vec![1]).is_empty());
     }
 
     #[test]
     fn scope_all_streams_the_ondemand_blob_before_the_others() {
-        let plan = PrefetchPlan {
-            priority: vec![1, 2],
-            rest: Vec::new(),
-        };
-        let read = blobs_read(PrefetchScope::All, plan);
+        let read = blobs_read(PrefetchScope::All, vec![1, 2]);
         assert_eq!(read.first(), Some(&2), "reads: {read:?}");
     }
 
     #[test]
     fn scope_auto_picks_ondemand_with_an_ondemand_blob_and_all_without() {
-        let plan = PrefetchPlan {
-            priority: vec![2, 1],
-            rest: Vec::new(),
-        };
-        assert_eq!(blobs_read(PrefetchScope::Auto, plan), vec![2]);
-        let plan = PrefetchPlan {
-            priority: vec![1],
-            rest: Vec::new(),
-        };
-        assert_eq!(blobs_read(PrefetchScope::Auto, plan), vec![1]);
+        assert_eq!(blobs_read(PrefetchScope::Auto, vec![2, 1]), vec![2]);
+        assert_eq!(blobs_read(PrefetchScope::Auto, vec![1]), vec![1]);
+    }
+
+    #[test]
+    fn run_prefetches_in_priority_order_within_the_concurrency_limits() {
+        let test_cases = vec![
+            (4, 1, 1, 1, 1),
+            (4, 1, 2, 1, 2),
+            (2, 1, 4, 1, 2),
+            (1, 4, 1, 2, 2),
+            (2, 4, 2, 2, 4),
+        ];
+
+        for (
+            blob_count,
+            chunk_group_count,
+            concurrent_blob_count,
+            concurrent_request_count,
+            max_in_flight,
+        ) in test_cases
+        {
+            let cache_dir = tempdir().unwrap();
+            let groups: Vec<Vec<Vec<u8>>> = (0..chunk_group_count)
+                .map(|fill| vec![vec![fill; 4096]])
+                .collect();
+            let (data, meta) =
+                from_chunk_groups(BlobMetadataCompressor::Zstd, 16384, &groups, None);
+            let blobs: Vec<(u16, [u8; SHA256_DIGEST_SIZE])> = (1..=blob_count)
+                .map(|id| (u16::from(id), [id; SHA256_DIGEST_SIZE]))
+                .collect();
+            let mut fault = FaultBackend::in_memory();
+            for (_, blob_id) in &blobs {
+                fault = fault.with_blob(*blob_id, data.clone(), &meta);
+            }
+            fault.inject(FaultRule::read(Fault::Delay(Duration::from_millis(100))));
+            let backend = Arc::new(RecordingBackend {
+                inner: Arc::new(fault),
+                reads: Mutex::new(Vec::new()),
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+            });
+            let caches = Arc::new(
+                BlobCaches::new(
+                    blobs.clone(),
+                    backend.clone(),
+                    Some(cache_dir.path()),
+                    None,
+                    CacheOptions::default(),
+                )
+                .unwrap(),
+            );
+            BlobPrefetcher::new(
+                caches,
+                blobs.iter().map(|(blob_index, _)| *blob_index).collect(),
+                concurrent_blob_count,
+                concurrent_request_count,
+                PrefetchScope::All,
+                Duration::ZERO,
+            )
+            .run();
+
+            let mut order = Vec::new();
+            for read in backend.reads.lock().unwrap().iter() {
+                if !order.contains(&read[0]) {
+                    order.push(read[0]);
+                }
+            }
+            assert_eq!(order.len(), usize::from(blob_count));
+            assert!(
+                order
+                    .iter()
+                    .enumerate()
+                    .all(|(position, &id)| usize::from(id - 1).abs_diff(position)
+                        < concurrent_blob_count),
+                "order: {order:?}"
+            );
+            assert_eq!(backend.max_in_flight.load(Ordering::SeqCst), max_in_flight);
+        }
+    }
+
+    #[test]
+    fn observer_is_told_the_result_of_every_blob() {
+        let backend_dir = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let (_backend, caches, _ids) =
+            plain_and_ondemand_blobs(backend_dir.path(), cache_dir.path());
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let observed = results.clone();
+        BlobPrefetcher::new(caches, vec![1, 2], 2, 1, PrefetchScope::All, Duration::ZERO)
+            .observer(move |blob_index, result| {
+                observed.lock().unwrap().push((blob_index, result.is_ok()));
+            })
+            .run();
+
+        let mut results = results.lock().unwrap().clone();
+        results.sort_unstable();
+        assert_eq!(results, vec![(1, true), (2, true)]);
+    }
+
+    #[test]
+    fn observer_raising_interrupt_skips_the_remaining_blobs() {
+        let backend_dir = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let ids = [0xabu8, 0xcd].map(|byte| {
+            let payload = vec![byte; 4096];
+            FullBlob::new(&payload)
+                .with_blob_metadata(&single_chunk_group(&payload))
+                .with_blob_metadata_file()
+                .save_in(backend_dir.path())
+        });
+        let backend = FlakyBackend::new(backend_dir.path(), usize::MAX, || {
+            io::Error::other("ordinary failure")
+        });
+        let caches = Arc::new(
+            BlobCaches::new(
+                [(1u16, ids[0]), (2u16, ids[1])],
+                backend.clone(),
+                Some(cache_dir.path()),
+                None,
+                CacheOptions::default(),
+            )
+            .unwrap(),
+        );
+        let prefetcher =
+            BlobPrefetcher::new(caches, vec![1, 2], 1, 1, PrefetchScope::All, Duration::ZERO);
+        let interrupt = prefetcher.interrupt();
+        let failed = Arc::new(Mutex::new(Vec::new()));
+        let observed = failed.clone();
+        prefetcher
+            .observer(move |blob_index, result| {
+                if result.is_err() {
+                    interrupt.store(true, Ordering::SeqCst);
+                    observed.lock().unwrap().push(blob_index);
+                }
+            })
+            .run();
+
+        assert_eq!(*failed.lock().unwrap(), vec![1]);
+        assert_eq!(backend.attempts(), 1);
     }
 }

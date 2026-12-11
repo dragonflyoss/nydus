@@ -1,5 +1,5 @@
 use clap::{Parser, ValueEnum};
-use nydus::build::merge::{merge_sources_to_bootstrap_writer, WhiteoutSpec as MergeWhiteoutSpec};
+use nydus::build::merge::{merge_image, WhiteoutSpec as MergeWhiteoutSpec};
 use nydus::error::{Context, Result};
 use nydus_telemetry::logging::init_command_tracing;
 use std::fs::File;
@@ -80,14 +80,14 @@ impl MergeCommand {
         let output = File::create(&self.bootstrap)
             .with_context(|| format!("failed to create bootstrap: {}", self.bootstrap.display()))?;
         let mut writer = BufWriter::new(output);
-        let stats = merge_sources_to_bootstrap_writer(&self.sources, whiteout_spec, &mut writer)?;
+        let stats = merge_image(&self.sources, whiteout_spec, &mut writer)?;
         writer
             .flush()
             .with_context(|| format!("failed to flush bootstrap: {}", self.bootstrap.display()))?;
-        if stats.aliased_groups > 0 {
+        if stats.chunks > 0 {
             info!(
-                "aliased {} duplicate lone chunk groups: {} bytes of logical space now resolve to earlier layers",
-                stats.aliased_groups, stats.aliased_bytes
+                "pointed {} repeated large chunks ({} bytes) at lower layers",
+                stats.chunks, stats.uncompressed_size
             );
         }
 
