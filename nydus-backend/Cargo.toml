@@ -1,6 +1,6 @@
 [package]
 name = "nydus-backend"
-version = "3.0.0-rc.2"
+version = "3.0.0-rc.3"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -62,9 +62,9 @@ libc = { workspace = true, optional = true }
 lru = { version = "0.18", optional = true }
 parking_lot = { workspace = true, optional = true }
 rand = { version = "0.9", optional = true }
-nydus-config = { version = "3.0.0-rc.2", path = "../nydus-config" }
-nydus-format = { version = "3.0.0-rc.2", path = "../nydus-format" }
-nydus-telemetry = { version = "3.0.0-rc.2", path = "../nydus-telemetry" }
+nydus-config = { version = "3.0.0-rc.3", path = "../nydus-config" }
+nydus-format = { version = "3.0.0-rc.3", path = "../nydus-format" }
+nydus-telemetry = { version = "3.0.0-rc.3", path = "../nydus-telemetry" }
 reqwest = { version = "0.12", default-features = false, features = [
   "hickory-dns",
   "rustls-tls",
