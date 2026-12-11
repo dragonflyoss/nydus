@@ -123,3 +123,54 @@ jobs:
           files: coverage/go-unit-integration.out,coverage/rust-e2e.lcov
           flags: unittests
           disable_search: true
+
+  test-snapshotter:
+    name: Test Snapshotter
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      COVERAGE: 1
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: nydus-snapshotter/go.mod
+          cache-dependency-path: nydus-snapshotter/go.sum
+
+      - name: Install dependencies
+        run: |
+          go install go.uber.org/mock/mockgen@$(cd nydus-snapshotter && go list -m -f '{{.Version}}' go.uber.org/mock)
+          sudo modprobe fuse
+
+      - name: Check generated files
+        run: |
+          make generate-snapshotter
+          go -C nydus-snapshotter mod tidy -diff
+          git diff --exit-code -- nydus-snapshotter
+
+      - name: Run tests
+        run: make test-snapshotter
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        timeout-minutes: 1
+        continue-on-error: true
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/go-snapshotter-unit.out
+          flags: unittests
+          disable_search: true
+
+  build-snapshotter-image:
+    name: Build Snapshotter Image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build image
+        run: make docker-build-snapshotter DOCKER_BUILD_FLAGS='--target verify'
