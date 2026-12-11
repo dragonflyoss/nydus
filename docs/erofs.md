@@ -27,7 +27,7 @@ raw EROFS devices themselves.
 
 | Build compressor | File layout | Backend data | Kernel-visible cache |
 | --- | --- | --- | --- |
-| `none`, `zstd`, `lz4` | CHUNK_BASED | Dense chunk bytes packed into chunk groups (a lone chunk, or a pack of small ones closed at content-defined boundaries), each independently decodable and optionally compressed, described by the blob meta | Plain data with each chunk starting on its own 4KiB block |
+| `none`, `zstd`, `lz4` | CHUNK_BASED | Dense chunk bytes packed into chunk groups (a large chunk, or a pack of small ones closed at content-defined boundaries), each independently decodable and optionally compressed, described by the blob meta | Plain data with each chunk starting on its own 4KiB block |
 | `erofs-none` | CHUNK_BASED | The padded chunk address space itself, no blob meta | The device, read as-is |
 | `erofs-lz4`, `erofs-zstd` | COMPRESSED_FULL | Native z_erofs pclusters and fragments, no blob meta | The device, read as-is; kernel EROFS decompresses it |
 
@@ -187,19 +187,12 @@ can span many small files.
 
 ### What is and is not deduplicated
 
-By default the chunk-based writer deduplicates lone chunks: a chunk of at least
-the group minimum whose BLAKE3 digest repeats an earlier chunk of the same blob
-has its chunk index point at the first copy instead of taking a group of its
-own. Packed chunks are left alone, which keeps the content-defined group
-boundaries of similar images aligned for deduplication by group digest. A
-build with `--digester none` (which omits the group digests that are also an
-inspection index and the identity a content-addressed cache keys groups by), or
-with an `erofs-*` compressor, cannot deduplicate and stores every chunk.
-`nydus merge` applies the same rule across layers at chunk-group granularity in
-the emitted bootstrap, requiring both the group digest and the chunks'
-boundaries to match; it aliases lone groups only, and the source blobs keep
-every copy. All-zero chunks use holes and consume no blob data or chunk entry
-either way. Hardlinks reuse inodes/data by identity.
+The chunk-based writer stores a repeated large chunk once: its chunk index
+points at the first copy's blocks. `nydus merge` points a repeated large chunk
+of an upper layer at the lowest layer's copy. Packed chunks keep their copies,
+and a build with `--digester none` or an `erofs-*` compressor stores every
+chunk (see [Chunk dedup](nydus.md#chunk-dedup)). All-zero chunks use holes and
+consume no blob data or chunk entry. Hardlinks reuse inodes/data by identity.
 
 Native z_erofs stores every small file's bytes again in the packed inode,
 even when identical to another file's; deduplication is left to the block
