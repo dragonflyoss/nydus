@@ -1,7 +1,7 @@
 use nydus_error::{Error, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::api_server::ControlProtocol;
+use crate::api_server::UpgradeProtocol;
 use crate::continuity::{Identity, Mode};
 
 /// The identity a FUSE instance advertises to its continuity peers.
@@ -38,9 +38,9 @@ impl InstanceInfo {
 }
 
 impl Identity for InstanceInfo {
-    const CONTROL: ControlProtocol = ControlProtocol {
+    const CONTROL: UpgradeProtocol = UpgradeProtocol {
         path: "/fuse/handoff",
-        token: "nydus-fuse-control/1",
+        name: "nydus-fuse-control/1",
     };
     const MODE: Mode = Mode::Transfer;
 

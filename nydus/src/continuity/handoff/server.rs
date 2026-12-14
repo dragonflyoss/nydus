@@ -4,13 +4,14 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use nydus_backend::Backend;
 use nydus_core::{Metrics, OndemandRecorder};
 use nydus_error::{Context, Error, Result};
 use tracing::{info, warn};
 
 use super::protocol::{Request, Response};
 use super::SessionControl;
-use crate::api_server::{remove_socket, ApiServer, ControlEndpoint};
+use crate::api_server::{ApiServer, UpgradeAction, UpgradeHandler};
 use crate::continuity::peer::{authenticate_peer, PeerProcess};
 use crate::continuity::wire::{
     connect_until, read_buffered_frame_until, read_frame_until, write_frame_until, ProtocolDeadline,
@@ -37,13 +38,15 @@ pub(crate) struct ControlServer {
 
 impl ControlServer {
     /// The caller holds startup serialization through binding and publication.
-    /// `metrics` and the `ondemand` record back `/metrics` and `/trace` on the same listener.
+    /// `metrics` and the `ondemand` record back `/metrics` and `/trace` on the same listener,
+    /// and `backend` the credential route.
     pub(crate) fn start<S: SessionControl>(
         path: &Path,
         info: S::Identity,
         session: S,
         metrics: Arc<Metrics>,
         ondemand: Arc<OndemandRecorder>,
+        backend: Option<Arc<dyn Backend>>,
     ) -> Result<Self> {
         let listener = match bind_listener(path) {
             Ok(listener) => listener,
@@ -52,19 +55,26 @@ impl ControlServer {
         };
         let handler_path = path.to_path_buf();
         let lifecycle = session.lifecycle();
-        let control = ControlEndpoint {
-            protocol: S::Identity::CONTROL,
-            handler: Arc::new(move |stream, buffered| {
-                handle_connection(stream, buffered, &info, &session, &handler_path)
-            }),
-        };
-        let api = match ApiServer::from_listener(listener, Some(control), metrics, ondemand) {
-            Ok(api) => api,
-            Err(err) => {
-                remove_socket(path);
-                return Err(err).context("failed to start the control apiserver");
+        let upgrade = UpgradeHandler::new(S::Identity::CONTROL, move |stream, buffered| {
+            if handle_connection(stream, buffered, &info, &session, &handler_path)? {
+                Ok(UpgradeAction::Shutdown)
+            } else {
+                Ok(UpgradeAction::Continue)
             }
-        };
+        });
+        let mut api = ApiServer::from_listener(listener, Some(upgrade), metrics, ondemand, backend);
+        if let Err(err) = api.serve() {
+            if let Err(remove_err) = std::fs::remove_file(path) {
+                if remove_err.kind() != io::ErrorKind::NotFound {
+                    warn!(
+                        "failed to remove api socket {}: {}",
+                        path.display(),
+                        remove_err
+                    );
+                }
+            }
+            return Err(err).context("failed to start the control apiserver");
+        }
         info!("control apiserver listening on unix://{}", path.display());
         Ok(Self {
             api: Some(api),
@@ -77,10 +87,18 @@ impl ControlServer {
 impl Drop for ControlServer {
     fn drop(&mut self) {
         if let Some(api) = self.api.take() {
-            api.stop();
+            api.shutdown();
         }
         if !self.lifecycle.is_released() {
-            remove_socket(&self.path);
+            if let Err(err) = std::fs::remove_file(&self.path) {
+                if err.kind() != io::ErrorKind::NotFound {
+                    warn!(
+                        "failed to remove api socket {}: {}",
+                        self.path.display(),
+                        err
+                    );
+                }
+            }
         }
     }
 }
@@ -89,7 +107,15 @@ fn bind_listener(path: &Path) -> io::Result<UnixListener> {
     let listener = UnixListener::bind(path)?;
     if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
         drop(listener);
-        remove_socket(path);
+        if let Err(remove_err) = std::fs::remove_file(path) {
+            if remove_err.kind() != io::ErrorKind::NotFound {
+                warn!(
+                    "failed to remove api socket {}: {}",
+                    path.display(),
+                    remove_err
+                );
+            }
+        }
         return Err(err);
     }
     Ok(listener)
@@ -236,7 +262,15 @@ fn hand_off<S: SessionControl>(
             if let Err(err) = ready {
                 let released = resolve_failed_handoff(stream, session, &successor, err)?;
                 if released {
-                    remove_socket(path);
+                    if let Err(remove_err) = std::fs::remove_file(path) {
+                        if remove_err.kind() != io::ErrorKind::NotFound {
+                            warn!(
+                                "failed to remove api socket {}: {}",
+                                path.display(),
+                                remove_err
+                            );
+                        }
+                    }
                 }
                 return Ok(released);
             }
@@ -252,7 +286,11 @@ fn hand_off<S: SessionControl>(
     };
     session.lifecycle().mark_released()?;
     session.release()?;
-    remove_socket(path);
+    if let Err(err) = std::fs::remove_file(path) {
+        if err.kind() != io::ErrorKind::NotFound {
+            warn!("failed to remove api socket {}: {}", path.display(), err);
+        }
+    }
     let deadline = ProtocolDeadline::after(CONTROL_RESPONSE_TIMEOUT, "handoff verdict");
     if let Err(err) = write_frame_until(stream, deadline, &verdict) {
         warn!("failed to send handoff verdict: {}", err.report());
@@ -350,9 +388,15 @@ mod tests {
             let path = dir.path().join("api.sock");
             let info = LiveInfo::new();
             let session = TestSession::<false>::default();
-            let server =
-                ControlServer::start(&path, info.clone(), session.clone(), metrics(), ondemand())
-                    .unwrap();
+            let server = ControlServer::start(
+                &path,
+                info.clone(),
+                session.clone(),
+                metrics(),
+                ondemand(),
+                None,
+            )
+            .unwrap();
             let mut stream = connect(&path, &info);
             assert!(matches!(
                 read_frame_until::<Response<LiveInfo>>(&mut stream, test_deadline()).unwrap(),
@@ -404,9 +448,15 @@ mod tests {
                 fail_release,
                 ..Default::default()
             };
-            let server =
-                ControlServer::start(&path, info.clone(), session.clone(), metrics(), ondemand())
-                    .unwrap();
+            let server = ControlServer::start(
+                &path,
+                info.clone(),
+                session.clone(),
+                metrics(),
+                ondemand(),
+                None,
+            )
+            .unwrap();
             let mut stream = connect(&path, &info);
             let response =
                 read_frame_until::<Response<KernelInfo>>(&mut stream, test_deadline()).unwrap();
@@ -433,6 +483,7 @@ mod tests {
             TestSession::<false>::default(),
             metrics(),
             ondemand(),
+            None,
         )
         .unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
@@ -482,6 +533,7 @@ mod tests {
             session.clone(),
             metrics(),
             ondemand(),
+            None,
         )
         .unwrap();
         for frame in [
@@ -527,6 +579,7 @@ mod tests {
                 TestSession::<false>::default(),
                 metrics(),
                 ondemand(),
+                None,
             )
         };
         let dir = tempfile::tempdir().unwrap();

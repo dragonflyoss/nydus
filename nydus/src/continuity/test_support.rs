@@ -42,9 +42,9 @@ impl<const KERNEL: bool> TestInfo<KERNEL> {
 }
 
 impl<const KERNEL: bool> Identity for TestInfo<KERNEL> {
-    const CONTROL: crate::api_server::ControlProtocol = crate::api_server::ControlProtocol {
+    const CONTROL: crate::api_server::UpgradeProtocol = crate::api_server::UpgradeProtocol {
         path: "/resource/control",
-        token: "nydus-resource-control/1",
+        name: "nydus-resource-control/1",
     };
     const MODE: Mode = if KERNEL { Mode::Kernel } else { Mode::Transfer };
     fn pid(&self) -> u32 {

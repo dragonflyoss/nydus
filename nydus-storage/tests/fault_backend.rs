@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -249,7 +250,9 @@ fn prefetch_all_reports_backend_errors_without_blocking_ondemand_reads() {
     backend
         .inject(FaultRule::read(Fault::Error(io::ErrorKind::TimedOut)).on_kind(ReadKind::Prefetch));
 
-    let err = cached.prefetch_all(1, None).unwrap_err();
+    let err = cached
+        .prefetch_all(1, Duration::ZERO, &AtomicBool::new(false))
+        .unwrap_err();
 
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     assert!(!cached.is_all_ready());
@@ -259,7 +262,9 @@ fn prefetch_all_reports_backend_errors_without_blocking_ondemand_reads() {
     );
 
     backend.clear_faults();
-    cached.prefetch_all(2, None).unwrap();
+    cached
+        .prefetch_all(2, Duration::ZERO, &AtomicBool::new(false))
+        .unwrap();
 
     assert!(cached.is_all_ready());
     assert_eq!(
@@ -336,7 +341,9 @@ fn prefetch_of_an_ondemand_blob_tries_an_unopenable_source_blob_once() {
     )
     .unwrap();
 
-    caches.prefetch_blob(2, 1, Duration::ZERO).unwrap();
+    caches
+        .prefetch_blob(2, 1, Duration::ZERO, &AtomicBool::new(false))
+        .unwrap();
 
     // The blob meta of the ondemand blob, and one attempt at its source's.
     assert_eq!(backend.metadata_calls(), 2);

@@ -5,24 +5,25 @@
 //! touch those caches. The filesystem reader keeps the metadata half (device
 //! table parsing, prefetch xattr) and delegates all cache access here.
 
-use std::collections::HashMap;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant};
-
-use prometheus::core::{Collector, Desc};
-use prometheus::proto::MetricFamily;
-use prometheus::{IntGaugeVec, Opts};
-use tracing::{info, warn};
-
-use crate::ondemand::OndemandRecorder;
 use nydus_backend::{Backend, ReadKind};
 use nydus_format::blob::BlobMetadataChunkGroupExtent;
 use nydus_format::utils::SHA256_DIGEST_SIZE;
 use nydus_telemetry::metrics::{CacheMetrics, Metrics, WriteFailureReason, WriteKind};
+use prometheus::core::{Collector, Desc};
+use prometheus::proto::MetricFamily;
+use prometheus::{IntGaugeVec, Opts};
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+use tracing::{debug, info, warn};
 
+use crate::ondemand::OndemandRecorder;
+
+use super::gc_lock::GcLock;
 use super::remote::DecodedGroupCache;
 use super::{
     write_failure_reason, BlobCache, CacheOptions, LocalBlobCache, RawDeviceBlobCache,
@@ -39,25 +40,41 @@ const UNCACHED: &str = "uncached";
 /// lazily on first read or prefetch so mounting does not pay a blob.meta
 /// download per blob up front.
 struct BlobSlot {
+    /// The digest identifying the blob in the backend.
     blob_id: [u8; SHA256_DIGEST_SIZE],
+
+    /// The device index of the blob in the bootstrap device table.
     blob_index: u16,
+
     /// The local cache directory; `None` selects the diskless
     /// [`RemoteBlobCache`], which serves reads from the backend.
     cache_dir: Option<PathBuf>,
+
+    /// The backend serving the blob.
     backend: Arc<dyn Backend>,
+
     /// Decoded chunk groups of the diskless caches, one budget for the set.
     decoded_groups: Arc<DecodedGroupCache>,
+
+    /// The ondemand access recorder of the image, if enabled.
     ondemand_recorder: Option<Arc<OndemandRecorder>>,
+
     /// The options of the image's caches.
     options: CacheOptions,
+
     /// Double-checked lazy init: reads take the read lock (hot path), a cold
     /// slot takes the write lock and re-checks before opening. A failed open
     /// leaves the slot empty, so it stays retryable.
     cache: RwLock<Option<Arc<dyn BlobCache>>>,
+
     /// Serializes the cold opens of prefetch, which run outside `cache`.
     prefetch_open: Mutex<()>,
+
+    /// Shared GC lock acquired when the set opened, reused by [`LocalBlobCache`].
+    gc_lock: Option<Arc<GcLock>>,
 }
 
+/// Implements the lazy per-blob cache slot.
 impl BlobSlot {
     /// The blob's cache, `kind` attributing the blob metadata fetch a cold
     /// open may need.
@@ -105,6 +122,7 @@ impl BlobSlot {
                     self.ondemand_recorder.clone(),
                     kind,
                     self.options,
+                    self.gc_lock.clone(),
                 )?),
                 None => Arc::new(RemoteBlobCache::open(
                     self.blob_id,
@@ -188,12 +206,19 @@ impl Collector for CacheBytesCollector {
 
 /// The set of per-blob lazy caches backing an opened image.
 pub struct BlobCaches {
+    /// The lazy cache slots keyed by bootstrap blob index.
     slots: Arc<HashMap<u16, BlobSlot>>,
+
     /// The metrics of the image, the backend's.
     metrics: Arc<Metrics>,
+
     /// The `nydus_cache_bytes` collector registered in the metrics, `None`
     /// when the registry already had one.
     collector: Option<CacheBytesCollector>,
+
+    /// The shared GC locks held on every cached blob for the lifetime of the
+    /// set; empty when running diskless or only over raw devices.
+    gc_locks: Vec<Arc<GcLock>>,
 }
 
 /// Implements the drop of the set.
@@ -209,6 +234,7 @@ impl Drop for BlobCaches {
     }
 }
 
+/// Implements the per-blob lazy cache set.
 impl BlobCaches {
     /// An empty set for metadata-only readers: every lookup fails with
     /// `NotFound` and no cache directory is created.
@@ -217,6 +243,7 @@ impl BlobCaches {
             slots: Arc::new(HashMap::new()),
             metrics: Arc::new(Metrics::new()),
             collector: None,
+            gc_locks: Vec::new(),
         }
     }
 
@@ -234,6 +261,88 @@ impl BlobCaches {
     ) -> io::Result<Self> {
         let decoded_groups = Arc::new(DecodedGroupCache::default());
         let metrics = backend.metrics().clone();
+        let entries: Vec<(u16, [u8; SHA256_DIGEST_SIZE])> = entries.into_iter().collect();
+
+        let mut gc_locks = Vec::new();
+        let mut gc_locks_by_blob: HashMap<[u8; SHA256_DIGEST_SIZE], Arc<GcLock>> = HashMap::new();
+        if let Some(dir) = cache_dir {
+            // Inspect each unique blob once, deduplicating by full_blob_id in
+            // deterministic order before locking so duplicate bootstrap entries
+            // never acquire two fds or re-open local blobs.
+            let mut lockable: BTreeMap<[u8; SHA256_DIGEST_SIZE], Vec<[u8; SHA256_DIGEST_SIZE]>> =
+                BTreeMap::new();
+            let mut checked: HashMap<[u8; SHA256_DIGEST_SIZE], bool> =
+                HashMap::with_capacity(entries.len());
+            for &(_, blob_id) in &entries {
+                if checked.contains_key(&blob_id) {
+                    continue;
+                }
+                let is_raw = match backend.is_raw_device(&blob_id) {
+                    Ok(is_raw) => is_raw,
+                    Err(err) => {
+                        if err.kind() != io::ErrorKind::NotFound {
+                            debug!("deferring backend error on blob {}: {err}", blob_id[0]);
+                        }
+                        false
+                    }
+                };
+                checked.insert(blob_id, is_raw);
+                if !is_raw {
+                    if let Ok(full_id) = backend.full_blob_id(&blob_id) {
+                        lockable.entry(full_id).or_default().push(blob_id);
+                    }
+                }
+            }
+
+            if !lockable.is_empty() {
+                let writable = match fs::create_dir_all(dir) {
+                    Ok(()) => true,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                        ) =>
+                    {
+                        warn!(
+                            "cache dir {} is not writable for gc locks, continuing unlocked: {err}",
+                            dir.display()
+                        );
+                        false
+                    }
+                    Err(err) => return Err(err),
+                };
+
+                if writable {
+                    gc_locks.reserve(lockable.len());
+                    for (full_id, blob_ids) in lockable {
+                        match GcLock::acquire(dir, &hex::encode(full_id)) {
+                            Ok(lock) => {
+                                let lock = Arc::new(lock);
+                                gc_locks.push(lock.clone());
+                                for blob_id in blob_ids {
+                                    gc_locks_by_blob.insert(blob_id, lock.clone());
+                                }
+                            }
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    io::ErrorKind::PermissionDenied
+                                        | io::ErrorKind::ReadOnlyFilesystem
+                                ) =>
+                            {
+                                warn!(
+                                    "cache dir {} is not writable for gc locks, continuing unlocked: {err}",
+                                    dir.display()
+                                );
+                                break;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+            }
+        }
+
         let slots: Arc<HashMap<u16, BlobSlot>> = Arc::new(
             entries
                 .into_iter()
@@ -250,6 +359,7 @@ impl BlobCaches {
                             options,
                             cache: RwLock::new(None),
                             prefetch_open: Mutex::new(()),
+                            gc_lock: gc_locks_by_blob.get(&blob_id).cloned(),
                         },
                     )
                 })
@@ -270,7 +380,15 @@ impl BlobCaches {
             slots,
             metrics,
             collector,
+            gc_locks,
         })
+    }
+
+    /// Refreshes the modification time of every held GC lock.
+    pub fn refresh_gc_locks(&self) {
+        for lock in &self.gc_locks {
+            lock.refresh();
+        }
     }
 
     /// The metrics of the image, which the caches and the prefetch over them
@@ -319,19 +437,33 @@ impl BlobCaches {
         Ok(self.cache(blob_index, ReadKind::Prefetch)?.is_ondemand())
     }
 
+    /// Returns `(cached_bytes, content_length)` for `blob_index` if its cache
+    /// is already open, without triggering a cold open.
+    pub fn cached_bytes(&self, blob_index: u16) -> Option<(u64, u64)> {
+        self.slots
+            .get(&blob_index)?
+            .cache
+            .try_read()
+            .ok()?
+            .as_ref()?
+            .cached_bytes()
+    }
+
     /// Prefetch every chunk group of the blob identified by `blob_index`.
     /// An ondemand blob is streamed group by group into the
     /// source blobs' caches instead of filling its own. Up to `workers`
     /// batches are fetched concurrently. A non-zero `timeout` bounds the
     /// whole blob's prefetch; on expiry the prefetch aborts with
-    /// [`io::ErrorKind::TimedOut`].
+    /// [`io::ErrorKind::TimedOut`]. Once `interrupt` is raised, the prefetch
+    /// stops waiting for the prefetch lock and aborts before its next batch.
     pub fn prefetch_blob(
         &self,
         blob_index: u16,
         workers: usize,
         timeout: Duration,
+        interrupt: &AtomicBool,
     ) -> io::Result<()> {
-        let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
+        let timeout_start = Instant::now();
         let cache = self.cache(blob_index, ReadKind::Prefetch)?;
         // Serialize prefetch of the same blob across processes sharing the
         // cache directory: with many identical instances cold-starting on one
@@ -340,9 +472,14 @@ impl BlobCaches {
         // group map. On-demand reads never pass through here, so they are
         // never delayed by the lock. Held (via the guard's file descriptor)
         // until this function returns.
-        let _prefetch_lock = cache.prefetch_lock();
+        let _prefetch_lock = cache.prefetch_lock(timeout, interrupt);
+
+        // The lock wait and the prefetch share `timeout`.
+        let elapsed = timeout_start.elapsed();
+        super::check_prefetch(elapsed, timeout, interrupt)?;
+        let timeout = timeout.saturating_sub(elapsed);
         if !cache.is_ondemand() {
-            return cache.prefetch_all(workers, deadline);
+            return cache.prefetch_all(workers, timeout, interrupt);
         }
         // Time the ondemand blob prefetch and report how many source groups
         // it warmed versus skipped, so operators can tell whether the warmup
@@ -354,7 +491,8 @@ impl BlobCaches {
             blob_index,
             cache.as_ref(),
             workers,
-            deadline,
+            timeout,
+            interrupt,
             &filled,
             &skipped,
         );
@@ -383,16 +521,18 @@ impl BlobCaches {
     /// `skipped` count the groups written and the ones that could not be.
     /// Returns what the stream fetched, see
     /// [`BlobCache::for_each_ondemand_blob_chunk_group`].
+    #[allow(clippy::too_many_arguments)]
     fn prefetch_ondemand_blob(
         &self,
         blob_index: u16,
         cache: &dyn BlobCache,
         workers: usize,
-        deadline: Option<Instant>,
+        timeout: Duration,
+        interrupt: &AtomicBool,
         filled: &AtomicU64,
         skipped: &AtomicU64,
     ) -> io::Result<(u64, u64)> {
-        // Open each source blob once for the stream, a failed open included.
+        /// Cached lookup result of a source blob's [`BlobCache`].
         type Source = Arc<OnceLock<Option<Arc<dyn BlobCache>>>>;
         let sources: Mutex<HashMap<u16, Source>> = Mutex::new(HashMap::new());
         let source_of = |group: &BlobMetadataChunkGroupExtent| -> Option<Arc<dyn BlobCache>> {
@@ -431,7 +571,7 @@ impl BlobCaches {
                 _ => false,
             }
         };
-        cache.for_each_ondemand_blob_chunk_group(workers, deadline, &skip, &|group, payload| {
+        cache.for_each_ondemand_blob_chunk_group(workers, timeout, interrupt, &skip, &|group, payload| {
             let (Some(redirect), Some(source)) = (group.redirect(), source_of(group)) else {
                 skipped.fetch_add(1, Ordering::Relaxed);
                 self.metrics.cache.collect_write_failure_metrics(
@@ -457,5 +597,132 @@ impl BlobCaches {
             };
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nydus_backend::Backend;
+    use nydus_format::blob::BlobMetadata;
+    use tempfile::tempdir;
+
+    struct StubBackend {
+        metrics: Arc<Metrics>,
+        raw_device: io::Result<bool>,
+    }
+
+    impl StubBackend {
+        fn backend(raw_device: bool) -> Arc<dyn Backend> {
+            Arc::new(Self {
+                metrics: Arc::new(Metrics::new()),
+                raw_device: Ok(raw_device),
+            })
+        }
+    }
+
+    impl Backend for StubBackend {
+        fn metrics(&self) -> &Arc<Metrics> {
+            &self.metrics
+        }
+
+        fn is_raw_device(&self, _blob_id: &[u8; SHA256_DIGEST_SIZE]) -> io::Result<bool> {
+            match &self.raw_device {
+                Ok(raw) => Ok(*raw),
+                Err(err) => Err(io::Error::new(err.kind(), err.to_string())),
+            }
+        }
+
+        fn get_blob_metadata(
+            &self,
+            _blob_id: &[u8; SHA256_DIGEST_SIZE],
+        ) -> io::Result<BlobMetadata> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+        }
+
+        fn get(
+            &self,
+            _blob_id: &[u8; SHA256_DIGEST_SIZE],
+            _offset: u64,
+            _size: usize,
+        ) -> io::Result<Box<dyn io::BufRead + Send>> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+        }
+    }
+
+    #[test]
+    fn blob_caches_creates_gc_locks_only_for_cached_non_raw_blobs() {
+        let blob_id = [0x11u8; SHA256_DIGEST_SIZE];
+        let lock_name = format!("{}.gc.lock", hex::encode(blob_id));
+
+        let diskless = BlobCaches::new(
+            [(1, blob_id)],
+            StubBackend::backend(false),
+            None,
+            None,
+            CacheOptions::default(),
+        )
+        .unwrap();
+        assert!(diskless.gc_locks.is_empty());
+
+        let raw_dir = tempdir().unwrap();
+        let raw_cache_dir = raw_dir.path().join("cache");
+        let raw = BlobCaches::new(
+            [(1, blob_id)],
+            StubBackend::backend(true),
+            Some(&raw_cache_dir),
+            None,
+            CacheOptions::default(),
+        )
+        .unwrap();
+        assert!(raw.gc_locks.is_empty());
+        assert!(!raw_cache_dir.exists());
+
+        let cached_dir = tempdir().unwrap();
+        let cached_cache_dir = cached_dir.path().join("cache");
+        let cached = BlobCaches::new(
+            [(1, blob_id), (2, blob_id)],
+            StubBackend::backend(false),
+            Some(&cached_cache_dir),
+            None,
+            CacheOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(cached.gc_locks.len(), 1);
+        assert!(cached_cache_dir.join(&lock_name).exists());
+        cached.refresh_gc_locks();
+    }
+
+    #[test]
+    fn blob_caches_defers_is_raw_device_errors_to_lazy_open() {
+        let blob_id = [0x22u8; SHA256_DIGEST_SIZE];
+        let dir = tempdir().unwrap();
+        let corrupt: Arc<dyn Backend> = Arc::new(StubBackend {
+            metrics: Arc::new(Metrics::new()),
+            raw_device: Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt footer")),
+        });
+        let cached = BlobCaches::new(
+            [(1, blob_id)],
+            corrupt,
+            Some(dir.path()),
+            None,
+            CacheOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(cached.gc_locks.len(), 1);
+
+        let missing: Arc<dyn Backend> = Arc::new(StubBackend {
+            metrics: Arc::new(Metrics::new()),
+            raw_device: Err(io::Error::new(io::ErrorKind::NotFound, "missing blob")),
+        });
+        let cached = BlobCaches::new(
+            [(1, blob_id)],
+            missing,
+            Some(dir.path()),
+            None,
+            CacheOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(cached.gc_locks.len(), 1);
     }
 }

@@ -1,14 +1,15 @@
 //! Registry authentication: the `WWW-Authenticate` challenge and the header
 //! that answers it.
 
-use std::io;
-use std::str::FromStr;
-use std::sync::RwLock;
-use std::time::{Duration, Instant};
-
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use http_auth::ChallengeParser;
+use parking_lot::RwLock;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::Deserialize;
+use std::io;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
 use url::Url;
 
 use super::transport::Fetcher;
@@ -91,71 +92,54 @@ impl FromStr for Challenge {
     }
 }
 
-/// The header value that authorizes a request, the configured bearer token
-/// or the answer to a challenge, marked sensitive so request logs redact it.
+/// The header value that authorizes a request, marked sensitive so request
+/// logs redact it.
 #[derive(Debug, Clone)]
 enum Authorization {
     /// The configured basic credentials, which never expire.
     Basic(HeaderValue),
 
-    /// A bearer token, the configured one or one from the token server.
-    Bearer {
+    /// A bearer token provided directly via config, kept until a `401`
+    /// invalidates it.
+    ProvidedBearer(HeaderValue),
+
+    /// A bearer token issued by a token server in answer to a `Bearer`
+    /// challenge.
+    IssuedBearer {
         /// The `Bearer ...` header value.
         value: HeaderValue,
 
-        /// The instant the token was configured or fetched.
+        /// The instant the token was issued.
         created_at: Instant,
 
-        /// The lifetime of the token, `None` when it does not expire.
+        /// The lifetime of the token, `None` when the token server omits it.
         expires_in: Option<Duration>,
     },
 }
 
 /// Implements the authorization header value.
 impl Authorization {
-    /// Creates the basic authorization for `encoded`, the config's
-    /// `base64(user:pass)`.
-    fn basic(encoded: &str) -> io::Result<Self> {
-        Ok(Self::Basic(Self::header_value(&format!(
-            "Basic {encoded}"
-        ))?))
-    }
-
-    /// Creates a bearer authorization for `token` that expires `expires_in`
-    /// from now, `None` keeping it until a `401` invalidates it.
-    fn bearer(token: &str, expires_in: Option<Duration>) -> io::Result<Self> {
-        Ok(Self::Bearer {
-            value: Self::header_value(&format!("Bearer {token}"))?,
-            created_at: Instant::now(),
-            expires_in,
-        })
-    }
-
-    /// Parses `value` into a sensitive header value.
-    fn header_value(value: &str) -> io::Result<HeaderValue> {
-        let mut value: HeaderValue = value.parse().map_err(|_| {
-            io::Error::other(
-                "credentials contain bytes that are invalid in an HTTP header".to_string(),
-            )
-        })?;
-
-        value.set_sensitive(true);
-        Ok(value)
-    }
-
     /// Returns the header value to send.
     fn value(&self) -> &HeaderValue {
         match self {
-            Self::Basic(value) | Self::Bearer { value, .. } => value,
+            Self::Basic(value) | Self::ProvidedBearer(value) | Self::IssuedBearer { value, .. } => {
+                value
+            }
         }
     }
 
-    /// Returns whether the authorization is still valid, a bearer token until
-    /// the leeway before it expires, at most half its lifetime.
+    /// Returns whether the authorization answers a challenge. A provided bearer
+    /// token does not, so `set_basic` leaves it intact.
+    fn is_answer(&self) -> bool {
+        matches!(self, Self::Basic(_) | Self::IssuedBearer { .. })
+    }
+
+    /// Returns whether the authorization is still valid, an issued bearer
+    /// token until the leeway before it expires, at most half its lifetime.
     fn is_valid(&self) -> bool {
         match self {
-            Self::Basic(_) => true,
-            Self::Bearer {
+            Self::Basic(_) | Self::ProvidedBearer(_) => true,
+            Self::IssuedBearer {
                 created_at,
                 expires_in,
                 ..
@@ -205,20 +189,70 @@ impl FetchTokenResponse {
             ));
         }
 
-        Authorization::bearer(&token, self.expires_in.map(Duration::from_secs))
+        Ok(Authorization::IssuedBearer {
+            value: Authorizer::bearer_header(&token)?,
+            created_at: Instant::now(),
+            expires_in: self.expires_in.map(Duration::from_secs),
+        })
     }
 }
 
-/// The authentication state of one registry: the configured basic
-/// credentials and the authorization requests are sent with.
-pub(crate) struct Authorizer {
-    /// The configured basic credentials, `None` when the config has no `auth`.
-    basic: Option<Authorization>,
+/// The credentials and active authorization of one registry, updated together
+/// under one lock.
+///
+/// `basic_credentials` holds the static `Basic` credentials used only to answer
+/// a `401` challenge (never sent proactively), while `authorization` holds the
+/// active `Authorization` header attached to outgoing requests.
+///
+/// ```text
+/// new(basic, bearer)
+///   ├─ basic_credentials ◀─ basic (source credentials, never sent until challenged)
+///   ├─ authorization     ◀─ ProvidedBearer(bearer) or None
+///   └─ generation        ◀─ 0
+///
+/// authorize (every outgoing request)
+///   └─ authorization is Some and valid ──▶ attach Authorization header ──▶ 2xx
+///
+/// 401 response
+///   ├─ invalidate(stale) ──▶ clear authorization when it still matches stale
+///   │                        (basic_credentials stays intact)
+///   └─ authenticate(challenge)
+///        ├─ Basic  ──▶ wrap basic_credentials as Authorization::Basic
+///        ├─ Bearer ──▶ fetch token from realm using basic_credentials
+///        │             ──▶ wrap as Authorization::IssuedBearer
+///        └─ commit into authorization only if generation is unchanged;
+///           otherwise retry the handshake with the new credentials
+///
+/// set_basic(username, password)
+///   ├─ unchanged ──▶ no-op (keeps current authorization)
+///   └─ changed   ──▶ replace basic_credentials, generation += 1
+///                     ├─ authorization is Basic / IssuedBearer ──▶ clear to None
+///                     └─ authorization is ProvidedBearer       ──▶ keep intact
+/// ```
+struct AuthorizerState {
+    /// The static `Basic <base64>` credentials from the configured `auth` or
+    /// [`Authorizer::set_basic`], never attached directly to outgoing requests
+    /// and used only to answer a `401` challenge (`Basic` or `Bearer` token
+    /// fetch).
+    basic_credentials: Option<HeaderValue>,
 
-    /// The authorization requests are sent with: the configured bearer token
-    /// at first, then the answer to the last challenge, kept until it expires
-    /// or a `401` invalidates it.
-    authorization: RwLock<Option<Authorization>>,
+    /// The active [`Authorization`] attached to outgoing requests: the
+    /// configured bearer token at first, then the confirmed answer to the last
+    /// `401` challenge, kept until it expires, a `401` invalidates it, or
+    /// credential rotation clears a challenge answer.
+    authorization: Option<Authorization>,
+
+    /// The number of times `basic_credentials` was replaced, incremented on
+    /// every change so an in-flight handshake started with stale credentials
+    /// cannot overwrite `authorization`.
+    generation: u64,
+}
+
+/// The registry authorizer managing [`AuthorizerState`] and serializing `401`
+/// challenge handshakes. No error echoes a credential.
+pub(crate) struct Authorizer {
+    /// The basic credentials, active authorization and replacement generation.
+    state: RwLock<AuthorizerState>,
 
     /// The lock one handshake holds while it answers a challenge, so a burst
     /// of challenged requests fetches one token and the rest reuse it.
@@ -232,28 +266,63 @@ impl Authorizer {
     /// before any challenge, `basic` answers the challenge once a `401`
     /// invalidates it.
     pub(crate) fn new(basic: Option<&str>, bearer: Option<&str>) -> io::Result<Self> {
-        if bearer.is_some_and(|token| token.trim().is_empty()) {
-            return Err(io::Error::other("registry bearer token is empty"));
-        }
-
         Ok(Self {
-            basic: basic.map(Authorization::basic).transpose()?,
-            authorization: RwLock::new(
-                bearer
-                    .map(|token| Authorization::bearer(token, None))
-                    .transpose()?,
-            ),
+            state: RwLock::new(AuthorizerState {
+                basic_credentials: basic.map(Self::basic_header).transpose()?,
+                authorization: bearer
+                    .map(Self::bearer_header)
+                    .transpose()?
+                    .map(Authorization::ProvidedBearer),
+                generation: 0,
+            }),
             handshake: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Replaces the basic credentials with `username` and `password` and
+    /// forgets a kept answer, so the next challenge is answered with them.
+    ///
+    /// A `username` holding a colon is `InvalidInput`: the colon ends the
+    /// user name of basic credentials, refer to
+    /// https://www.rfc-editor.org/rfc/rfc7617#section-2.
+    pub(crate) fn set_basic(&self, username: &str, password: &str) -> io::Result<()> {
+        if username.contains(':') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "username holds a colon",
+            ));
+        }
+
+        let basic_credentials =
+            Self::basic_header(&STANDARD.encode(format!("{username}:{password}")))?;
+
+        // The same credentials replace nothing, so a push that repeats them
+        // costs the daemon no token.
+        let mut state = self.state.write();
+        if state.basic_credentials.as_ref() == Some(&basic_credentials) {
+            return Ok(());
+        }
+
+        state.basic_credentials = Some(basic_credentials);
+        state.generation += 1;
+        if state
+            .authorization
+            .as_ref()
+            .is_some_and(Authorization::is_answer)
+        {
+            state.authorization = None;
+        }
+
+        Ok(())
     }
 
     /// Adds the `Authorization` header to `headers` when the configured bearer
     /// token or the answer to a challenge is kept and still valid.
     pub(crate) fn authorize(&self, headers: &mut HeaderMap) {
         if let Some(value) = self
-            .authorization
+            .state
             .read()
-            .unwrap()
+            .authorization
             .as_ref()
             .filter(|authorization| authorization.is_valid())
             .map(|authorization| authorization.value().clone())
@@ -265,56 +334,83 @@ impl Authorizer {
     /// Forgets the kept answer when it is still `stale`, the one a request was
     /// refused with.
     pub(crate) fn invalidate(&self, stale: &HeaderValue) {
-        let mut authorization = self.authorization.write().unwrap();
-        if authorization
+        let mut state = self.state.write();
+        if state
+            .authorization
             .as_ref()
             .is_some_and(|current| current.value() == stale)
         {
-            *authorization = None;
+            state.authorization = None;
         }
     }
 
     /// Answers `challenge` with the basic credentials or a bearer token fetched
-    /// through `fetcher`, one handshake at a time.
+    /// through `fetcher`, one handshake at a time, and returns the header
+    /// value to send.
+    ///
+    /// A challenge whose answer a replaced credential outdated meanwhile is
+    /// answered again, so the request is never sent without one.
     pub(crate) async fn authenticate(
         &self,
         fetcher: &impl Fetcher,
         challenge: Challenge,
-    ) -> io::Result<()> {
+    ) -> io::Result<HeaderValue> {
         let _handshake = self.handshake.lock().await;
-        if self
-            .authorization
-            .read()
-            .unwrap()
-            .as_ref()
-            .is_some_and(Authorization::is_valid)
-        {
-            return Ok(());
+        loop {
+            // Check and load under the lock the setters bump and replace
+            // under, so a replacement lands wholly before or after.
+            let (generation, basic_credentials) = {
+                let state = self.state.read();
+                if let Some(valid) = state.authorization.as_ref().filter(|kept| kept.is_valid()) {
+                    return Ok(valid.value().clone());
+                }
+
+                (state.generation, state.basic_credentials.clone())
+            };
+
+            let result = match &challenge {
+                Challenge::Basic => basic_credentials.map(Authorization::Basic).ok_or_else(|| {
+                    io::Error::other("registry requires basic-auth credentials".to_string())
+                }),
+                Challenge::Bearer {
+                    realm,
+                    service,
+                    scope,
+                } => {
+                    self.fetch_token(fetcher, realm, service, scope, basic_credentials.as_ref())
+                        .await
+                }
+            };
+
+            let authorization = match result {
+                Ok(authorization) => authorization,
+                Err(err) => {
+                    if self.state.read().generation != generation {
+                        continue;
+                    }
+
+                    return Err(err);
+                }
+            };
+
+            let mut state = self.state.write();
+            if state.generation == generation {
+                let value = authorization.value().clone();
+                state.authorization = Some(authorization);
+                return Ok(value);
+            }
         }
-
-        let authorization = match challenge {
-            Challenge::Basic => self.basic.clone().ok_or_else(|| {
-                io::Error::other("registry requires basic-auth credentials".to_string())
-            })?,
-            Challenge::Bearer {
-                realm,
-                service,
-                scope,
-            } => self.fetch_token(fetcher, &realm, &service, &scope).await?,
-        };
-
-        *self.authorization.write().unwrap() = Some(authorization);
-        Ok(())
     }
 
     /// Fetches a bearer token from `realm` through `fetcher`, never Dragonfly,
-    /// with the basic credentials when configured.
+    /// with `basic_credentials` when configured.
     async fn fetch_token(
         &self,
         fetcher: &impl Fetcher,
         realm: &str,
         service: &str,
         scope: &str,
+        basic_credentials: Option<&HeaderValue>,
     ) -> io::Result<Authorization> {
         let mut url = Url::parse(realm)
             .map_err(|err| io::Error::other(format!("invalid realm {realm}: {err}")))?;
@@ -325,8 +421,8 @@ impl Authorizer {
         );
 
         let mut headers = HeaderMap::new();
-        if let Some(basic) = &self.basic {
-            headers.insert(AUTHORIZATION, basic.value().clone());
+        if let Some(basic_credentials) = basic_credentials {
+            headers.insert(AUTHORIZATION, basic_credentials.clone());
         }
 
         let response = fetcher.get(&url, headers).await?;
@@ -343,6 +439,49 @@ impl Authorizer {
         })?;
 
         token.into_authorization()
+    }
+
+    /// Parses `encoded`, the config's `base64(user:pass)`, into a sensitive
+    /// `Basic ...` header value, or `InvalidInput` when it is not valid.
+    fn basic_header(encoded: &str) -> io::Result<HeaderValue> {
+        if !STANDARD
+            .decode(encoded)
+            .is_ok_and(|decoded| decoded.contains(&b':'))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "auth is not base64 of user:pass",
+            ));
+        }
+
+        Self::sensitive_header(&format!("Basic {encoded}"))
+    }
+
+    /// Parses a bearer `token` into a sensitive `Bearer ...` header value, or
+    /// `InvalidInput` when `token` is empty or cannot be carried in a header.
+    fn bearer_header(token: &str) -> io::Result<HeaderValue> {
+        if token.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "registry bearer token is empty",
+            ));
+        }
+
+        Self::sensitive_header(&format!("Bearer {token}"))
+    }
+
+    /// Parses `value` into a sensitive header value, or `InvalidInput` when a
+    /// header cannot carry it.
+    fn sensitive_header(value: &str) -> io::Result<HeaderValue> {
+        let mut value: HeaderValue = value.parse().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "credentials contain bytes that are invalid in an HTTP header",
+            )
+        })?;
+
+        value.set_sensitive(true);
+        Ok(value)
     }
 }
 
@@ -441,6 +580,27 @@ mod tests {
     }
 
     #[test]
+    fn new_rejects_malformed_credentials() {
+        let test_cases = vec![
+            (Some("Ym9i"), None),
+            (Some("Ym9iOmh1bnRlcjI"), None),
+            (Some("bob:hunter2"), None),
+            (Some(""), None),
+            (None, Some("")),
+            (None, Some(" ")),
+            (None, Some("a\nb")),
+        ];
+
+        for (basic, bearer) in test_cases {
+            assert_eq!(
+                Authorizer::new(basic, bearer).err().map(|err| err.kind()),
+                Some(io::ErrorKind::InvalidInput),
+                "{basic:?} {bearer:?}"
+            );
+        }
+    }
+
+    #[test]
     fn new_keeps_rejected_credentials_out_of_the_error() {
         let test_cases = vec![(Some("secret\nvalue"), None), (None, Some("secret\nvalue"))];
 
@@ -466,38 +626,46 @@ mod tests {
 
     #[test]
     fn basic_marks_the_header_value_sensitive() {
-        let authorization = Authorization::basic("YWxpY2U6c2VjcmV0").unwrap();
-        assert!(authorization.value().is_sensitive());
-        assert_eq!(format!("{authorization:?}"), "Basic(Sensitive)");
+        let header = Authorizer::basic_header("YWxpY2U6c2VjcmV0").unwrap();
+        assert!(header.is_sensitive());
+        assert_eq!(format!("{header:?}"), "Sensitive");
     }
 
     #[test]
     fn authorize_adds_the_header_until_the_token_nears_expiry() {
-        let bearer = |expires_in: u64, age: u64| Authorization::Bearer {
+        let issued = |expires_in: u64, age: u64| Authorization::IssuedBearer {
             value: HeaderValue::from_static("Bearer xyz"),
             created_at: Instant::now() - Duration::from_secs(age),
             expires_in: Some(Duration::from_secs(expires_in)),
         };
         let test_cases = vec![
             (
-                Authorization::basic("YWxpY2U6c2VjcmV0").unwrap(),
+                Authorization::Basic(Authorizer::basic_header("YWxpY2U6c2VjcmV0").unwrap()),
                 Some("Basic YWxpY2U6c2VjcmV0"),
             ),
             (
-                Authorization::bearer("xyz", None).unwrap(),
+                Authorization::ProvidedBearer(Authorizer::bearer_header("xyz").unwrap()),
                 Some("Bearer xyz"),
             ),
-            (bearer(3600, 0), Some("Bearer xyz")),
-            (bearer(40, 19), Some("Bearer xyz")),
-            (bearer(40, 21), None),
-            (bearer(30, 14), Some("Bearer xyz")),
-            (bearer(30, 16), None),
-            (bearer(21, 9), Some("Bearer xyz")),
-            (bearer(21, 11), None),
-            (bearer(20, 9), Some("Bearer xyz")),
-            (bearer(20, 11), None),
-            (bearer(1, 0), Some("Bearer xyz")),
-            (bearer(0, 0), None),
+            (
+                Authorization::IssuedBearer {
+                    value: Authorizer::bearer_header("xyz").unwrap(),
+                    created_at: Instant::now(),
+                    expires_in: None,
+                },
+                Some("Bearer xyz"),
+            ),
+            (issued(3600, 0), Some("Bearer xyz")),
+            (issued(40, 19), Some("Bearer xyz")),
+            (issued(40, 21), None),
+            (issued(30, 14), Some("Bearer xyz")),
+            (issued(30, 16), None),
+            (issued(21, 9), Some("Bearer xyz")),
+            (issued(21, 11), None),
+            (issued(20, 9), Some("Bearer xyz")),
+            (issued(20, 11), None),
+            (issued(1, 0), Some("Bearer xyz")),
+            (issued(0, 0), None),
         ];
 
         for (authorization, expected) in test_cases {
@@ -506,7 +674,7 @@ mod tests {
             authorizer.authorize(&mut headers);
             assert_eq!(headers.get(AUTHORIZATION), None);
 
-            *authorizer.authorization.write().unwrap() = Some(authorization);
+            authorizer.state.write().authorization = Some(authorization);
             authorizer.authorize(&mut headers);
             assert_eq!(
                 headers.get(AUTHORIZATION),
@@ -526,7 +694,10 @@ mod tests {
             None,
         )
         .unwrap();
-        let test_cases: Vec<(Option<&str>, fn(io::Result<()>, Option<HeaderValue>))> = vec![
+        let test_cases: Vec<(
+            Option<&str>,
+            fn(io::Result<HeaderValue>, Option<HeaderValue>),
+        )> = vec![
             (Some("YWxpY2U6c2VjcmV0"), |result, header| {
                 assert!(result.is_ok());
                 assert_eq!(header.unwrap(), "Basic YWxpY2U6c2VjcmV0");
@@ -609,10 +780,326 @@ mod tests {
     }
 
     #[test]
+    fn set_basic_replaces_the_credentials_and_drops_the_kept_answer() {
+        let issued = || Authorization::IssuedBearer {
+            value: Authorizer::bearer_header("xyz").unwrap(),
+            created_at: Instant::now(),
+            expires_in: Some(Duration::from_secs(3600)),
+        };
+        let issued_without_expiry = || Authorization::IssuedBearer {
+            value: Authorizer::bearer_header("xyz").unwrap(),
+            created_at: Instant::now(),
+            expires_in: None,
+        };
+        let provided = || Authorization::ProvidedBearer(Authorizer::bearer_header("xyz").unwrap());
+        let test_cases: Vec<(
+            (&str, &str),
+            fn() -> Authorization,
+            Option<io::ErrorKind>,
+            Option<&str>,
+            &str,
+        )> = vec![
+            (
+                ("bob", "hunter2"),
+                issued,
+                None,
+                None,
+                "Basic Ym9iOmh1bnRlcjI=",
+            ),
+            (
+                ("bob", "hunter2"),
+                issued_without_expiry,
+                None,
+                None,
+                "Basic Ym9iOmh1bnRlcjI=",
+            ),
+            (("bob", ""), issued, None, None, "Basic Ym9iOg=="),
+            (("bob", "pa:ss"), issued, None, None, "Basic Ym9iOnBhOnNz"),
+            (
+                ("alice", "secret"),
+                issued,
+                None,
+                Some("Bearer xyz"),
+                "Basic YWxpY2U6c2VjcmV0",
+            ),
+            (
+                ("bob", "hunter2"),
+                provided,
+                None,
+                Some("Bearer xyz"),
+                "Basic Ym9iOmh1bnRlcjI=",
+            ),
+            (
+                ("bo:b", "hunter2"),
+                issued,
+                Some(io::ErrorKind::InvalidInput),
+                Some("Bearer xyz"),
+                "Basic YWxpY2U6c2VjcmV0",
+            ),
+        ];
+
+        for ((username, password), initial, err, header, basic) in test_cases {
+            let authorizer = Authorizer::new(Some("YWxpY2U6c2VjcmV0"), None).unwrap();
+            authorizer.state.write().authorization = Some(initial());
+
+            assert_eq!(
+                authorizer
+                    .set_basic(username, password)
+                    .err()
+                    .map(|err| err.kind()),
+                err,
+                "{username}"
+            );
+            let mut headers = HeaderMap::new();
+            authorizer.authorize(&mut headers);
+            assert_eq!(
+                headers.get(AUTHORIZATION),
+                header.map(HeaderValue::from_static).as_ref(),
+                "{username}"
+            );
+            assert_eq!(
+                authorizer.state.read().basic_credentials.as_ref().unwrap(),
+                basic,
+                "{username}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticate_answers_a_basic_challenge_with_the_replaced_credentials() {
+        let http_client = Http::new(
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            3,
+            None,
+            &TlsConfig::default(),
+            None,
+        )
+        .unwrap();
+        let test_cases = vec![
+            (None, "Basic Ym9iOmh1bnRlcjI="),
+            (Some("YWxpY2U6c2VjcmV0"), "Basic Ym9iOmh1bnRlcjI="),
+        ];
+
+        for (basic, expected) in test_cases {
+            let authorizer = Authorizer::new(basic, None).unwrap();
+            authorizer.set_basic("bob", "hunter2").unwrap();
+            authorizer
+                .authenticate(&http_client, Challenge::Basic)
+                .await
+                .unwrap();
+            let mut headers = HeaderMap::new();
+            authorizer.authorize(&mut headers);
+            assert_eq!(headers[AUTHORIZATION], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticate_answers_again_when_a_credential_is_replaced_meanwhile() {
+        let http_client = Http::new(
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            3,
+            None,
+            &TlsConfig::default(),
+            None,
+        )
+        .unwrap();
+        let test_cases: Vec<(fn(&Authorizer) -> io::Result<()>, &str, Vec<&str>)> = vec![
+            (|_| Ok(()), "Bearer abc", vec!["Basic YWxpY2U6c2VjcmV0"]),
+            (
+                |authorizer| authorizer.set_basic("bob", "hunter2"),
+                "Bearer def",
+                vec!["Basic YWxpY2U6c2VjcmV0", "Basic Ym9iOmh1bnRlcjI="],
+            ),
+        ];
+
+        for (replace, expected, fetches) in test_cases {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let realm = format!("http://{}/token", listener.local_addr().unwrap());
+            let fetched = std::sync::Arc::new(tokio::sync::Notify::new());
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (notify, recorded, count) = (fetched.clone(), requests.clone(), fetches.len());
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                for (i, token) in ["abc", "def"].into_iter().take(count).enumerate() {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut request = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        stream.read_exact(&mut byte).unwrap();
+                        request.push(byte[0]);
+                    }
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8(request).unwrap());
+                    if i == 0 {
+                        notify.notify_one();
+                        released.recv().unwrap();
+                    }
+                    let body = format!(r#"{{"token":"{token}","expires_in":300}}"#);
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+            });
+            let authorizer = Authorizer::new(Some("YWxpY2U6c2VjcmV0"), None).unwrap();
+            let challenge = Challenge::Bearer {
+                realm,
+                service: String::new(),
+                scope: String::new(),
+            };
+
+            let (sent, ()) =
+                tokio::join!(authorizer.authenticate(&http_client, challenge), async {
+                    fetched.notified().await;
+                    replace(&authorizer).unwrap();
+                    release.send(()).unwrap();
+                });
+
+            assert_eq!(sent.unwrap(), expected);
+            let mut headers = HeaderMap::new();
+            authorizer.authorize(&mut headers);
+            assert_eq!(headers[AUTHORIZATION], expected);
+            let sent_with: Vec<String> = requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| {
+                    request
+                        .lines()
+                        .find_map(|line| {
+                            line.split_once(": ")
+                                .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                                .map(|(_, value)| value.to_string())
+                        })
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(sent_with, fetches, "{expected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticate_retries_a_failed_fetch_when_a_credential_is_replaced_meanwhile() {
+        let http_client = Http::new(
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            0,
+            None,
+            &TlsConfig::default(),
+            None,
+        )
+        .unwrap();
+        let test_cases: Vec<(fn(&Authorizer) -> io::Result<()>, Option<&str>, Vec<&str>)> = vec![
+            (|_| Ok(()), None, vec!["Basic YWxpY2U6c2VjcmV0"]),
+            (
+                |authorizer| authorizer.set_basic("bob", "hunter2"),
+                Some("Bearer def"),
+                vec!["Basic YWxpY2U6c2VjcmV0", "Basic Ym9iOmh1bnRlcjI="],
+            ),
+        ];
+
+        for (replace, expected, fetches) in test_cases {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let realm = format!("http://{}/token", listener.local_addr().unwrap());
+            let fetched = std::sync::Arc::new(tokio::sync::Notify::new());
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (notify, recorded, count) = (fetched.clone(), requests.clone(), fetches.len());
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                for i in 0..count {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut request = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        stream.read_exact(&mut byte).unwrap();
+                        request.push(byte[0]);
+                    }
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8(request).unwrap());
+                    if i == 0 {
+                        notify.notify_one();
+                        released.recv().unwrap();
+                        let body = "unauthorized";
+                        write!(
+                            stream,
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .unwrap();
+                    } else {
+                        let body = r#"{"token":"def","expires_in":300}"#;
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .unwrap();
+                    }
+                }
+            });
+            let authorizer = Authorizer::new(Some("YWxpY2U6c2VjcmV0"), None).unwrap();
+            let challenge = Challenge::Bearer {
+                realm,
+                service: String::new(),
+                scope: String::new(),
+            };
+
+            let (sent, ()) =
+                tokio::join!(authorizer.authenticate(&http_client, challenge), async {
+                    fetched.notified().await;
+                    replace(&authorizer).unwrap();
+                    release.send(()).unwrap();
+                });
+
+            assert_eq!(
+                sent.ok(),
+                expected.map(HeaderValue::from_static),
+                "{expected:?}"
+            );
+            let mut headers = HeaderMap::new();
+            authorizer.authorize(&mut headers);
+            assert_eq!(
+                headers.get(AUTHORIZATION),
+                expected.map(HeaderValue::from_static).as_ref(),
+                "{expected:?}"
+            );
+            let sent_with: Vec<String> = requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| {
+                    request
+                        .lines()
+                        .find_map(|line| {
+                            line.split_once(": ")
+                                .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                                .map(|(_, value)| value.to_string())
+                        })
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(sent_with, fetches, "{expected:?}");
+        }
+    }
+
+    #[test]
     fn invalidate_forgets_only_the_answer_a_request_was_refused_with() {
         let authorizer = Authorizer::new(None, None).unwrap();
-        *authorizer.authorization.write().unwrap() =
-            Some(Authorization::bearer("fresh", Some(Duration::from_secs(3600))).unwrap());
+        authorizer.state.write().authorization = Some(Authorization::IssuedBearer {
+            value: Authorizer::bearer_header("fresh").unwrap(),
+            created_at: Instant::now(),
+            expires_in: Some(Duration::from_secs(3600)),
+        });
 
         authorizer.invalidate(&HeaderValue::from_static("Bearer stale"));
         let mut headers = HeaderMap::new();
@@ -631,18 +1118,20 @@ mod tests {
             (r#"{"token":"abc","expires_in":300}"#, |authorization| {
                 let authorization = authorization.unwrap();
                 assert_eq!(authorization.value(), "Bearer abc");
+                assert!(authorization.is_answer());
                 assert!(matches!(
                     authorization,
-                    Authorization::Bearer { expires_in: Some(expires_in), .. }
+                    Authorization::IssuedBearer { expires_in: Some(expires_in), .. }
                         if expires_in == Duration::from_secs(300)
                 ));
             }),
             (r#"{"access_token":"abc"}"#, |authorization| {
                 let authorization = authorization.unwrap();
                 assert_eq!(authorization.value(), "Bearer abc");
+                assert!(authorization.is_answer());
                 assert!(matches!(
                     authorization,
-                    Authorization::Bearer {
+                    Authorization::IssuedBearer {
                         expires_in: None,
                         ..
                     }

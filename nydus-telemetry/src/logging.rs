@@ -1,26 +1,25 @@
-use rolling_file::*;
+use rolling_file::{BasicRollingFileAppender, RollingConditionBasic};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 use tracing::{info, Level};
 use tracing_appender::non_blocking::NonBlockingBuilder;
 pub use tracing_appender::non_blocking::WorkerGuard;
-use tracing_subscriber::{
-    filter::LevelFilter,
-    fmt::{time::ChronoLocal, Layer},
-    prelude::*,
-    EnvFilter, Registry,
-};
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::fmt::time::ChronoLocal;
+use tracing_subscriber::fmt::Layer;
+use tracing_subscriber::prelude::*;
+use tracing_subscriber::{EnvFilter, Registry};
 
 /// The limit of lines a log writer buffers, the default of 128k lines
 /// pinning about 4 MiB per writer at startup.
 const LOG_BUFFERED_LINES_LIMIT: usize = 1024;
 
-/// The size a log file is rolled at, between two hourly rolls.
+/// The size a log file is rolled at.
 const LOG_FILE_MAX_SIZE: u64 = 10 * 1024 * 1024;
 
-/// Initializes the tracing system for the service, which logs to both stdout
-/// and files under `log_dir` rolled every hour and at 10 MiB.
+/// Initializes the tracing system for the service, which logs to files under
+/// `log_dir` rolled at 10 MiB and optionally to stdout when `console` is true.
 pub fn init_tracing(
     name: &str,
     log_dir: PathBuf,
@@ -41,9 +40,7 @@ pub fn init_tracing(
     let log_file = log_dir.join(name).with_extension("log");
     let rolling_appender = BasicRollingFileAppender::new(
         &log_file,
-        RollingConditionBasic::new()
-            .hourly()
-            .max_size(LOG_FILE_MAX_SIZE),
+        RollingConditionBasic::new().max_size(LOG_FILE_MAX_SIZE),
         log_max_files,
     )
     .map_err(|err| {
@@ -55,28 +52,28 @@ pub fn init_tracing(
 
     let mut guards = vec![];
 
-    // Setup stdout layer.
-    let (stdout_writer, stdout_guard) = NonBlockingBuilder::default()
-        .buffered_lines_limit(LOG_BUFFERED_LINES_LIMIT)
-        .finish(std::io::stdout());
-    guards.push(stdout_guard);
+    // Setup optional stdout layer only when console output is enabled.
+    let stdout_logging_layer = if console {
+        let (stdout_writer, stdout_guard) = NonBlockingBuilder::default()
+            .buffered_lines_limit(LOG_BUFFERED_LINES_LIMIT)
+            .finish(std::io::stdout());
+        guards.push(stdout_guard);
 
-    // Initialize stdout layer.
-    let stdout_filter = if console {
-        LevelFilter::from_level(log_level)
+        Some(
+            Layer::new()
+                .with_writer(stdout_writer)
+                .with_file(true)
+                .with_line_number(true)
+                .with_target(false)
+                .with_thread_names(false)
+                .with_thread_ids(false)
+                .with_timer(ChronoLocal::rfc_3339())
+                .pretty()
+                .with_filter(LevelFilter::from_level(log_level)),
+        )
     } else {
-        LevelFilter::OFF
+        None
     };
-    let stdout_logging_layer = Layer::new()
-        .with_writer(stdout_writer)
-        .with_file(true)
-        .with_line_number(true)
-        .with_target(false)
-        .with_thread_names(false)
-        .with_thread_ids(false)
-        .with_timer(ChronoLocal::rfc_3339())
-        .pretty()
-        .with_filter(stdout_filter);
 
     // Setup file layer.
     let (rolling_writer, rolling_writer_guard) = NonBlockingBuilder::default()
@@ -167,15 +164,19 @@ mod tests {
 
     #[test]
     fn init_tracing_creates_log_dir_and_returns_guards() {
-        let temp_dir = TempDir::new().expect("failed to create temp dir");
-        let log_dir = temp_dir.path().join("logs");
-        assert!(!log_dir.exists());
+        let test_cases = vec![(false, 1), (true, 2)];
 
-        let guards = init_tracing("test-service", log_dir.clone(), Level::INFO, 10, false).unwrap();
-        assert!(log_dir.exists());
-        assert!(log_dir.is_dir());
-        assert!(!guards.is_empty());
-        assert_eq!(guards.len(), 2);
+        for (console, expected_guards) in test_cases {
+            let temp_dir = TempDir::new().expect("failed to create temp dir");
+            let log_dir = temp_dir.path().join("logs");
+            assert!(!log_dir.exists());
+
+            let guards =
+                init_tracing("test-service", log_dir.clone(), Level::INFO, 10, console).unwrap();
+            assert!(log_dir.exists());
+            assert!(log_dir.is_dir());
+            assert_eq!(guards.len(), expected_guards);
+        }
     }
 
     #[test]

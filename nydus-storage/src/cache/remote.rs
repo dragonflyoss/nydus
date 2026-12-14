@@ -11,6 +11,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use nydus_backend::{Backend, ReadKind};
@@ -238,7 +239,8 @@ impl BlobCache for RemoteBlobCache {
     fn prefetch_all(
         &self,
         _workers: usize,
-        _deadline: Option<std::time::Instant>,
+        _timeout: std::time::Duration,
+        _interrupt: &AtomicBool,
     ) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -503,7 +505,10 @@ mod tests {
             io::ErrorKind::Unsupported
         );
         assert_eq!(
-            remote.prefetch_all(1, None).unwrap_err().kind(),
+            remote
+                .prefetch_all(1, std::time::Duration::ZERO, &AtomicBool::new(false))
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::Unsupported
         );
         assert!(!remote.is_ondemand());

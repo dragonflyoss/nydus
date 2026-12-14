@@ -131,24 +131,28 @@ impl Error {
     /// `{err}` in a log line silently drops the cause chain — print edges
     /// format errors as `err.report()` instead.
     pub fn report(&self) -> impl fmt::Display + '_ {
-        struct Report<'a>(&'a Error);
-
-        impl fmt::Display for Report<'_> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                use std::error::Error as _;
-
-                write!(f, "{}", self.0)?;
-                let mut source = self.0.source();
-                while let Some(cause) = source {
-                    write!(f, ": {cause}")?;
-                    source = cause.source();
-                }
-                Ok(())
-            }
-        }
-
-        Report(self)
+        report(self)
     }
+}
+
+/// Returns an adapter that prints `err` and every `source()` beneath it as one
+/// `": "`-separated line, matching [`Error::report`].
+pub fn report<'a>(err: &'a (dyn std::error::Error + 'static)) -> impl fmt::Display + 'a {
+    struct Report<'a>(&'a (dyn std::error::Error + 'static));
+
+    impl fmt::Display for Report<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{}", self.0)?;
+            let mut source = self.0.source();
+            while let Some(cause) = source {
+                write!(f, ": {cause}")?;
+                source = cause.source();
+            }
+            Ok(())
+        }
+    }
+
+    Report(err)
 }
 
 /// Converts a format-layer error into the project-wide error, so control-plane

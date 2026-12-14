@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use memmap2::Mmap;
@@ -18,7 +19,6 @@ use nydus_format::erofs::{
 };
 use nydus_storage::cache::{BlobCaches, CacheOptions};
 use nydus_storage::ondemand::OndemandRecorder;
-use nydus_storage::prefetch::PrefetchPlan;
 use nydus_telemetry::metrics::Metrics;
 use sha2::{Digest, Sha256};
 
@@ -465,30 +465,30 @@ impl ErofsReader {
         workers: usize,
         timeout: std::time::Duration,
     ) -> io::Result<()> {
-        self.blobs.prefetch_blob(blob_index, workers, timeout)
+        self.blobs
+            .prefetch_blob(blob_index, workers, timeout, &AtomicBool::new(false))
     }
 
-    /// Build the blob prefetch plan: blobs listed in the root prefetch xattr (in
-    /// order, deduplicated, filtered to existing blobs), followed by the
-    /// remaining blob indexes in ascending order.
-    pub fn prefetch_plan(&self) -> PrefetchPlan {
-        let mut ordered = Vec::new();
+    /// Returns all blob indexes ordered for prefetch: blobs listed in the root
+    /// prefetch xattr first (in declared order, deduplicated, filtered to
+    /// existing blobs), followed by the remaining blob indexes in ascending order.
+    pub fn prefetch_blob_indexes(&self) -> Vec<u16> {
+        let mut blob_indexes = Vec::new();
         let mut seen = HashSet::new();
         for blob_index in self.read_prefetch_order() {
             if self.blobs.contains(blob_index) && seen.insert(blob_index) {
-                ordered.push(blob_index);
+                blob_indexes.push(blob_index);
             }
         }
-        let mut rest: Vec<u16> = self
+
+        let mut remaining: Vec<u16> = self
             .blobs
             .indexes()
             .filter(|id| !seen.contains(id))
             .collect();
-        rest.sort_unstable();
-        PrefetchPlan {
-            priority: ordered,
-            rest,
-        }
+        remaining.sort_unstable();
+        blob_indexes.extend(remaining);
+        blob_indexes
     }
 
     /// Ordered blob indexes from the root `trusted.nydus.prefetch.blobs` xattr,

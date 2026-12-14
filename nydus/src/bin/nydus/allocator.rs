@@ -35,10 +35,17 @@ impl Mimalloc {
         (c"MIMALLOC_PURGE_DELAY", c"10"),
     ];
 
-    /// The subcommands that run a mount service, see
+    /// The subcommands that run inside the daemon cgroup slice, see
     /// [`crate::Command::is_daemon`].
-    const DAEMON_COMMANDS: [&'static [u8]; 6] =
-        [b"fuse", b"ublk", b"uffd", b"fanotify", b"nbd", b"fileio"];
+    const DAEMON_COMMANDS: [&'static [u8]; 7] = [
+        b"fuse",
+        b"ublk",
+        b"uffd",
+        b"fanotify",
+        b"nbd",
+        b"fileio",
+        b"preheat",
+    ];
 
     /// Returns whether the NUL-separated command line `cmdline` runs a mount
     /// service, its subcommand being its first argument that is not a flag.

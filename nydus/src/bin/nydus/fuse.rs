@@ -3,12 +3,10 @@ use fuser::{Config as FuseConfig, MountOption, SessionACL};
 use nydus::error::{Context, Error, Result};
 use nydus::fuse::upgrade::Startup;
 use nydus::fuse::ErofsFs;
+use nydus::sdnotify;
 use nydus::signal;
 use nydus_backend::{Backend, Local};
-use nydus_config::{
-    default_prefetch_concurrent_blob_count, default_prefetch_request_timeout, default_runtime_dir,
-    BackendConfig, Config, PrefetchScope,
-};
+use nydus_config::{default_runtime_dir, BackendConfig, Config, PrefetchConfig, PrefetchScope};
 use nydus_core::{CacheOptions, ErofsReader, OndemandRecorder};
 use nydus_storage::prefetch::BlobPrefetcher;
 use nydus_telemetry::logging::init_tracing;
@@ -128,6 +126,9 @@ pub struct FuseCommand {
         long,
         hide = true,
         default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true",
         env = "NYDUS_FUSE_CONSOLE",
         help = "Specify whether to print log"
     )]
@@ -149,7 +150,7 @@ impl FuseCommand {
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop = shutdown.clone();
         let signal_thread = signal::spawn_signal_thread("fuse", signals, move || {
-            stop.store(true, Ordering::Relaxed);
+            stop.store(true, Ordering::Release);
         })?;
         let result = self.run(shutdown);
         signal_thread.shutdown()?;
@@ -193,31 +194,17 @@ impl FuseCommand {
                 .and_then(|config| config.storage.dir.clone())
         };
 
-        let (prefetch_scope, prefetch_concurrent_blob_count, prefetch_timeout) =
-            match storage_config.as_ref() {
-                Some(config) => {
-                    // `--prefetch` forces prefetch on when the config disables it.
-                    let scope = if config.prefetch.scope == PrefetchScope::None && self.prefetch {
-                        PrefetchScope::default()
-                    } else {
-                        config.prefetch.scope
-                    };
-                    (
-                        scope,
-                        config.prefetch.concurrent_blob_count,
-                        config.prefetch.request_timeout,
-                    )
-                }
-                None => (
-                    if self.prefetch {
-                        PrefetchScope::default()
-                    } else {
-                        PrefetchScope::None
-                    },
-                    default_prefetch_concurrent_blob_count(),
-                    default_prefetch_request_timeout(),
-                ),
-            };
+        let mut prefetch = storage_config
+            .as_ref()
+            .map(|config| config.prefetch.clone())
+            .unwrap_or_else(|| PrefetchConfig {
+                scope: PrefetchScope::None,
+                ..PrefetchConfig::default()
+            });
+        // `--prefetch` forces prefetch on when the config disables it.
+        if prefetch.scope == PrefetchScope::None && self.prefetch {
+            prefetch.scope = PrefetchScope::default();
+        }
 
         // Build the blob backend. A direct `--blob <path>` is self-contained and
         // needs no backend. Otherwise a `--bootstrap` is served by either an
@@ -268,7 +255,7 @@ impl FuseCommand {
             .as_ref()
             .map(|config| CacheOptions::from(&config.storage))
             .unwrap_or_default();
-        let reader = match (&self.blob, &self.bootstrap, backend) {
+        let reader = match (&self.blob, &self.bootstrap, backend.clone()) {
             // A self-contained full blob still wants the decoded-chunk-group
             // cache: without it every read decodes from the blob in place.
             (Some(blob), None, _) => ErofsReader::open_blob(
@@ -322,41 +309,64 @@ impl FuseCommand {
             image_digest.as_ref().map(|digest| digest.as_slice()),
             reader.metrics().clone(),
             ondemand_recorder,
+            backend,
         )?;
+
+        // Start the watchdog keep-alive before a session exists: a daemon
+        // that cannot keep it up fails here, with no mount for the service
+        // manager's kill to take down.
+        let mut sdnotify = sdnotify::Client::from_env();
+        if let Some(client) = &mut sdnotify {
+            client.start()?;
+        }
         let session = startup.start(fs, &config, shutdown)?;
 
-        let mut prefetch_stop = None;
-        if prefetch_scope == PrefetchScope::None {
+        // The mount is served and a configured API endpoint is published, or
+        // its publication failed after a hot upgrade: report readiness to the
+        // service manager.
+        if let Some(client) = &sdnotify {
+            client.notify_ready();
+        }
+
+        let mut prefetch_interrupt = None;
+        if prefetch.scope == PrefetchScope::None {
             info!("blob prefetch disabled (enable with --prefetch or the config's prefetch.scope)");
         } else if cache_dir.is_none() {
             info!("blob prefetch disabled: diskless reads have no cache to warm (set --cache-dir or storage.dir)");
         } else {
             let prefetcher = BlobPrefetcher::new(
                 reader.blob_caches(),
-                reader.prefetch_plan(),
-                prefetch_concurrent_blob_count,
-                prefetch_scope,
-                prefetch_timeout,
+                reader.prefetch_blob_indexes(),
+                prefetch.concurrent_blob_count,
+                prefetch.concurrent_request_count,
+                prefetch.scope,
+                prefetch.request_timeout,
             );
-            let stop = prefetcher.stop_flag();
+            let interrupt = prefetcher.interrupt();
             match prefetcher.spawn() {
                 Ok(_handle) => {
-                    prefetch_stop = Some(stop);
+                    prefetch_interrupt = Some(interrupt);
                     info!(
-                        "started blob prefetch (concurrent_blob_count={}, scope={:?})",
-                        prefetch_concurrent_blob_count, prefetch_scope
+                        "started blob prefetch (concurrent_blob_count={}, concurrent_request_count={}, scope={:?})",
+                        prefetch.concurrent_blob_count,
+                        prefetch.concurrent_request_count,
+                        prefetch.scope
                     );
                 }
                 Err(err) => warn!("failed to start blob prefetch: {}", err),
             }
         }
 
-        let result = session.serve();
+        let result = session.serve(sdnotify.as_ref());
 
-        // The filesystem is unmounted: wind down the detached prefetch thread.
-        if let Some(stop) = prefetch_stop {
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        // The filesystem is unmounted: wind down the detached prefetch thread,
+        // then refresh blob GC lock timestamps even if it still holds an
+        // `Arc<BlobCaches>` clone.
+        if let Some(interrupt) = prefetch_interrupt {
+            interrupt.store(true, Ordering::Release);
         }
+
+        reader.blob_caches().refresh_gc_locks();
 
         result
     }

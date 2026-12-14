@@ -10,7 +10,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::protocol::{Request, Response};
-use crate::api_server::{is_control_upgrade, ControlProtocol};
+use crate::api_server::UpgradeProtocol;
 use crate::continuity::peer::{authenticate_peer, PeerProcess};
 use crate::continuity::wire::{
     connect_until, read_frame_until, write_frame_until, DeadlineStream, ProtocolDeadline, Transfer,
@@ -95,7 +95,7 @@ fn interrupted_transport(err: &Error) -> bool {
 
 pub(crate) fn upgrade_control_client(
     mut stream: UnixStream,
-    protocol: ControlProtocol,
+    protocol: UpgradeProtocol,
     deadline: ProtocolDeadline,
 ) -> Result<UnixStream> {
     let mut connection = DeadlineStream {
@@ -105,7 +105,7 @@ pub(crate) fn upgrade_control_client(
     write!(
         connection,
         "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: {}\r\n\r\n",
-        protocol.path, protocol.token,
+        protocol.path, protocol.name,
     )?;
     // Stop at the terminator: subsequent descriptor-bearing bytes require recvmsg.
     let mut header = Vec::new();
@@ -122,24 +122,34 @@ pub(crate) fn upgrade_control_client(
     let parsed = reply
         .parse(&header)
         .map_err(|err| Error::Protocol(format!("invalid control HTTP response: {err}")))?;
+    let has_connection = reply.headers.iter().any(|header| {
+        header.name.eq_ignore_ascii_case("connection")
+            && std::str::from_utf8(header.value).is_ok_and(|value| {
+                value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
+            })
+    });
+    let has_protocol = reply.headers.iter().any(|header| {
+        header.name.eq_ignore_ascii_case("upgrade")
+            && header.value.eq_ignore_ascii_case(protocol.name.as_bytes())
+    });
     if !parsed.is_complete()
         || reply.version != Some(1)
         || reply.code != Some(101)
-        || !is_control_upgrade(
-            reply.headers.iter().map(|h| (h.name, h.value)),
-            protocol.token,
-        )
+        || !has_connection
+        || !has_protocol
     {
         return Err(Error::Protocol(format!(
             "control HTTP upgrade rejected: status {:?}, expected 101 {}",
-            reply.code, protocol.token
+            reply.code, protocol.name
         )));
     }
     Ok(stream)
 }
 
 impl ControlClient {
-    fn connect(path: &Path, protocol: ControlProtocol, deadline: ProtocolDeadline) -> Result<Self> {
+    fn connect(path: &Path, protocol: UpgradeProtocol, deadline: ProtocolDeadline) -> Result<Self> {
         let stream = connect_until(path, deadline)
             .with_context(|| format!("failed to connect control socket {}", path.display()))?;
         let peer_pid = authenticate_peer(&stream)
@@ -337,12 +347,14 @@ mod tests {
     fn discovery_does_not_treat_http_rejection_as_an_absent_predecessor() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("api.sock");
-        let _server = crate::api_server::ApiServer::start(
+        let mut server = crate::api_server::ApiServer::new(
             &format!("unix://{}", path.display()),
             metrics(),
             ondemand(),
+            None,
         )
         .unwrap();
+        server.serve().unwrap();
         let error = probe(&path, &LiveInfo::new()).err().unwrap();
         assert!(error.report().to_string().contains("404"));
         assert!(!interrupted_transport(&error));
@@ -426,6 +438,7 @@ mod tests {
             session.clone(),
             metrics(),
             ondemand(),
+            None,
         )
         .unwrap();
         let handoff = probe(&path, &info).unwrap().unwrap().begin(&info).unwrap();

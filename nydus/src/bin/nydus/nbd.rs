@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tokio::runtime::Runtime;
 use tracing::{debug, error, info, warn, Level};
 
-use super::*;
+use super::{default_log_dir, default_parallelism, NAME};
 
 /// How long to wait for the kernel to commit the NBD device geometry after
 /// `NBD_DO_IT` starts before giving up on the mount; the commit normally

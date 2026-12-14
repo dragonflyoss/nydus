@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tokio::runtime::Runtime;
 use tracing::{error, info, warn, Level};
 
-use super::*;
+use super::{default_log_dir, default_parallelism, NAME};
 
 /// Default worker-thread cap for the export. The kernel drives cold reads
 /// through EROFS's async pipeline, so a handful of threads keeps concurrent
@@ -216,11 +216,16 @@ impl FileioCommand {
 
         // Non-fatal like the fuse service: the export keeps serving without metrics.
         let api_server = match self.apiserver.as_deref() {
-            Some(address) => match crate::api_server::ApiServer::start(
+            Some(address) => match crate::api_server::ApiServer::new(
                 address,
                 flat.core().metrics().clone(),
                 flat.core().ondemand_recorder().clone(),
-            ) {
+                Some(flat.core().backend().clone()),
+            )
+            .and_then(|mut server| {
+                server.serve()?;
+                Ok(server)
+            }) {
                 Ok(server) => Some(server),
                 Err(err) => {
                     warn!("failed to start metrics apiserver: {}", err.report());
@@ -240,7 +245,7 @@ impl FileioCommand {
 
         service.shutdown();
         if let Some(server) = api_server {
-            server.stop();
+            server.shutdown();
         }
         signal_thread.shutdown()?;
         Ok(())

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tokio::runtime::Runtime;
 use tracing::{error, info, warn, Level};
 
-use super::*;
+use super::{default_log_dir, default_parallelism, NAME};
 
 /// The subcommand of fanotify.
 #[derive(Debug, Clone, Parser)]

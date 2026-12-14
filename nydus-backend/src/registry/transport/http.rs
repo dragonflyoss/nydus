@@ -84,11 +84,9 @@ impl Http {
             builder = builder.danger_accept_invalid_certs(true);
         }
 
-        if let Some(certs) = tls.load_ca_cert_der().map_err(io::Error::other)? {
-            for cert in certs {
-                builder = builder
-                    .add_root_certificate(Certificate::from_der(&cert).map_err(io::Error::other)?);
-            }
+        for cert in tls.load_ca_certs_der().map_err(io::Error::other)? {
+            builder = builder
+                .add_root_certificate(Certificate::from_der(&cert).map_err(io::Error::other)?);
         }
 
         let client = builder.build().map_err(io::Error::other)?;
@@ -263,14 +261,15 @@ mod tests {
         fs::write(&ca_cert, cert.cert.pem()).unwrap();
         fs::write(&wrong_ca_cert, wrong_cert.cert.pem()).unwrap();
         let test_cases = vec![
-            (false, Some(ca_cert), true),
-            (false, Some(wrong_ca_cert), false),
-            (false, None, false),
-            (true, None, true),
+            (false, vec![ca_cert.clone()], true),
+            (false, vec![wrong_ca_cert.clone(), ca_cert], true),
+            (false, vec![wrong_ca_cert], false),
+            (false, Vec::new(), false),
+            (true, Vec::new(), true),
         ];
 
         let url = start_https_server(cert).await.parse().unwrap();
-        for (skip_verify, ca_cert, expected) in test_cases {
+        for (skip_verify, ca_certs, expected) in test_cases {
             let http = Http::new(
                 Duration::from_secs(5),
                 Duration::from_secs(5),
@@ -278,7 +277,7 @@ mod tests {
                 None,
                 &TlsConfig {
                     skip_verify,
-                    ca_cert,
+                    ca_certs,
                 },
                 None,
             )

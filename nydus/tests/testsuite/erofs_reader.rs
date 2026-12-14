@@ -1195,7 +1195,7 @@ fn optimize_preserves_dense_files_and_refuses_native_layers() {
 
 #[test]
 fn optimize_accepts_layers_with_different_chunk_and_group_sizes() {
-    use nydus::build::merge::{merge_sources_to_bootstrap_bytes, WhiteoutSpec};
+    use nydus::build::merge::{merge_image, WhiteoutSpec};
     use nydus::optimize::{build_ondemand_blob, ChunkGroupRef};
 
     let directory = tempdir().unwrap();
@@ -1238,9 +1238,10 @@ fn optimize_accepts_layers_with_different_chunk_and_group_sizes() {
         sources.push(path);
     }
     let parent = directory.path().join("parent");
-    fs::write(
-        &parent,
-        merge_sources_to_bootstrap_bytes(&sources, WhiteoutSpec::Oci).unwrap(),
+    merge_image(
+        &sources,
+        WhiteoutSpec::Oci,
+        &mut fs::File::create(&parent).unwrap(),
     )
     .unwrap();
     for order in [[1, 2], [2, 1]] {
@@ -1324,7 +1325,12 @@ fn optimize_accepts_layers_with_different_chunk_and_group_sizes() {
         .unwrap();
         reader
             .blob_caches()
-            .prefetch_blob(3, 2, std::time::Duration::from_secs(10))
+            .prefetch_blob(
+                3,
+                2,
+                std::time::Duration::from_secs(10),
+                &AtomicBool::new(false),
+            )
             .unwrap();
         backend.fail_next.store(true, Ordering::Relaxed);
         for (name, content) in &files {
