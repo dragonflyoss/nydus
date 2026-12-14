@@ -27,7 +27,7 @@ struct Origin {
 }
 
 impl Origin {
-    fn serve(target: String, blob: Vec<u8>, retry_succeeds: bool) -> Origin {
+    fn serve(blobs: Vec<(String, Vec<u8>)>, retry_succeeds: bool) -> Origin {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -51,10 +51,12 @@ impl Origin {
                 };
                 let request = read_request(&mut stream);
                 requests += 1;
-                assert_eq!(request.split_whitespace().nth(1).unwrap(), target);
+                let path = request.split_whitespace().nth(1).unwrap();
+                let (target, blob) = blobs.iter().find(|(target, _)| target == path).unwrap();
 
                 let (start, end) = parse_range(&request, blob.len());
                 let unavailable = if start == 0 {
+                    assert_eq!(target, &blobs[0].0);
                     data_requests += 1;
                     assert!(data_requests <= 2);
                     if data_requests == 2 {
@@ -158,10 +160,19 @@ fn drop_during_a_prefetch_retry_releases_the_image_without_starting_another_blob
         let reader = ErofsReader::open_metadata_only(&bootstrap).unwrap();
         let blobs = reader.blob_infos().unwrap();
         assert_eq!(blobs.len(), 2);
+        let lower_blob_id = hex::encode(blobs[0].blob_id);
         let upper_blob_id = hex::encode(blobs[1].blob_id);
         let origin = Origin::serve(
-            format!("/v2/test/image/blobs/sha256:{upper_blob_id}"),
-            fs::read(output.join(&upper_blob_id)).unwrap(),
+            vec![
+                (
+                    format!("/v2/test/image/blobs/sha256:{lower_blob_id}"),
+                    fs::read(image.blob_path()).unwrap(),
+                ),
+                (
+                    format!("/v2/test/image/blobs/sha256:{upper_blob_id}"),
+                    fs::read(output.join(&upper_blob_id)).unwrap(),
+                ),
+            ],
             retry_succeeds,
         );
         let config = serde_yaml::from_str::<Config>(&format!(
@@ -192,6 +203,6 @@ fn drop_during_a_prefetch_retry_releases_the_image_without_starting_another_blob
             assert!(Instant::now() < deadline, "{retry_succeeds}");
             thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(origin.shutdown(), 4, "{retry_succeeds}");
+        assert_eq!(origin.shutdown(), 10, "{retry_succeeds}");
     }
 }

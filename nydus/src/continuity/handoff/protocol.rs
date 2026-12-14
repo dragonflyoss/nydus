@@ -4,7 +4,7 @@
 //! absent `session_id`) is frozen: another nydus version parses it, and the
 //! Go E2E harness implements it independently. Frontend-specific additions go
 //! into the identity `I`, not here; an envelope change requires a new
-//! `ControlProtocol` token.
+//! `UpgradeProtocol` name.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

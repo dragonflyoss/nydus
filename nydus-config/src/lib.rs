@@ -80,7 +80,14 @@ fn default_registry_http_max_retries() -> u32 {
 /// Returns the default number of concurrently prefetched blobs.
 #[inline]
 pub fn default_prefetch_concurrent_blob_count() -> usize {
-    10
+    4
+}
+
+/// Returns the default number of concurrent backend read requests per blob
+/// during prefetch.
+#[inline]
+pub fn default_prefetch_concurrent_request_count() -> usize {
+    4
 }
 
 /// Returns the default timeout of prefetching one blob. Generous, because a
@@ -237,14 +244,15 @@ pub struct RegistryConfig {
     /// The image repository (no tag or digest), e.g. `library/ubuntu`.
     pub repository: String,
 
-    /// The optional credentials: base64-encoded `username:password` for HTTP
-    /// Basic auth (the value sent verbatim after `Basic `).
+    /// The optional basic credentials, base64 of `username:password` as the
+    /// `auth` of a docker config.json. They answer a registry challenge,
+    /// directly or by fetching a bearer token the daemon renews on its own.
     #[serde(default)]
     pub auth: Option<RedactedString>,
 
-    /// The optional bearer token (the value sent verbatim after `Bearer `),
-    /// sent before any challenge until the registry answers `401`. Keep
-    /// `auth` to fetch a replacement once the token expires.
+    /// The optional bearer token, as the `registrytoken` of a docker
+    /// config.json, sent before any challenge. The daemon cannot renew it:
+    /// after a `401` it is dropped and `auth`, when set, answers.
     #[serde(default)]
     pub registry_token: Option<RedactedString>,
 
@@ -364,39 +372,43 @@ pub struct TlsConfig {
     #[serde(default)]
     pub skip_verify: bool,
 
-    /// The PEM CA certificate path trusted besides the built-in roots, which
-    /// may bundle several certificates.
+    /// The PEM CA certificate paths trusted besides the built-in roots; each
+    /// file may bundle several certificates.
     #[serde(default)]
-    pub ca_cert: Option<PathBuf>,
+    pub ca_certs: Vec<PathBuf>,
 }
 
 /// Implement TlsConfig.
 impl TlsConfig {
-    /// Load the CA certificates in DER format from [`Self::ca_cert`]; the PEM
-    /// file may bundle multiple certificates. Returns `None` when no path is
-    /// configured.
-    pub fn load_ca_cert_der(&self) -> Result<Option<Vec<CertificateDer<'static>>>> {
-        let Some(path) = &self.ca_cert else {
-            return Ok(None);
-        };
+    /// Load the CA certificates in DER format from [`Self::ca_certs`]; each PEM
+    /// file may bundle multiple certificates. Returns an empty vector when no
+    /// paths are configured.
+    pub fn load_ca_certs_der(&self) -> Result<Vec<CertificateDer<'static>>> {
+        let mut all_certs = Vec::new();
+        for path in &self.ca_certs {
+            let certs = CertificateDer::pem_file_iter(path)
+                .map_err(|err| {
+                    Error::InvalidConfig(format!(
+                        "failed to read CA cert {}: {err}",
+                        path.display()
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|err| {
+                    Error::InvalidConfig(format!("invalid CA cert {}: {err}", path.display()))
+                })?;
 
-        let certs = CertificateDer::pem_file_iter(path)
-            .map_err(|err| {
-                Error::InvalidConfig(format!("failed to read CA cert {}: {err}", path.display()))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|err| {
-                Error::InvalidConfig(format!("invalid CA cert {}: {err}", path.display()))
-            })?;
+            if certs.is_empty() {
+                return Err(Error::InvalidConfig(format!(
+                    "CA cert {} contains no certificates",
+                    path.display()
+                )));
+            }
 
-        if certs.is_empty() {
-            return Err(Error::InvalidConfig(format!(
-                "CA cert {} contains no certificates",
-                path.display()
-            )));
+            all_certs.extend(certs);
         }
 
-        Ok(Some(certs))
+        Ok(all_certs)
     }
 }
 
@@ -607,6 +619,12 @@ pub struct PrefetchConfig {
     #[validate(range(min = 1))]
     pub concurrent_blob_count: usize,
 
+    /// The number of concurrent backend read requests per blob during
+    /// prefetch.
+    #[serde(default = "default_prefetch_concurrent_request_count")]
+    #[validate(range(min = 1))]
+    pub concurrent_request_count: usize,
+
     /// The timeout of prefetching one whole blob, e.g. `1h`, greater than
     /// zero, while `http.request_timeout` bounds each chunk group request
     /// within it.
@@ -677,6 +695,7 @@ impl Default for PrefetchConfig {
     fn default() -> Self {
         Self {
             concurrent_blob_count: default_prefetch_concurrent_blob_count(),
+            concurrent_request_count: default_prefetch_concurrent_request_count(),
             request_timeout: default_prefetch_request_timeout(),
             retry_interval: default_prefetch_retry_interval(),
             scope: PrefetchScope::default(),
@@ -832,8 +851,8 @@ mod tests {
         );
         assert!(registry.http.tls.skip_verify);
         assert_eq!(
-            registry.http.tls.ca_cert.as_deref(),
-            Some(Path::new("/etc/nydus/certs/registry-ca.pem"))
+            registry.http.tls.ca_certs,
+            vec![PathBuf::from("/etc/nydus/certs/registry-ca.pem")]
         );
         let dragonfly = registry.dragonfly.as_ref().unwrap();
         assert_eq!(
@@ -858,6 +877,7 @@ mod tests {
         assert!(config.storage.skip_verify_checksums);
 
         assert_eq!(config.prefetch.concurrent_blob_count, 4);
+        assert_eq!(config.prefetch.concurrent_request_count, 6);
         assert_eq!(config.prefetch.request_timeout, Duration::from_secs(120));
         assert_eq!(config.prefetch.scope, PrefetchScope::All);
 
@@ -894,7 +914,9 @@ config:
     max_retries: 5
     tls:
       skip_verify: true
-      ca_cert: /etc/nydus/certs/registry-ca.pem
+      ca_certs:
+        - /etc/nydus/certs/registry-ca.pem
+        - /etc/nydus/certs/extra-ca.pem
   dragonfly:
     scheduler_endpoint: http://127.0.0.1:8002
 "#;
@@ -918,8 +940,11 @@ config:
         assert_eq!(registry.http.max_retries, 5);
         assert!(registry.http.tls.skip_verify);
         assert_eq!(
-            registry.http.tls.ca_cert.as_deref(),
-            Some(Path::new("/etc/nydus/certs/registry-ca.pem"))
+            registry.http.tls.ca_certs,
+            vec![
+                PathBuf::from("/etc/nydus/certs/registry-ca.pem"),
+                PathBuf::from("/etc/nydus/certs/extra-ca.pem"),
+            ]
         );
         assert_eq!(
             registry
@@ -1021,7 +1046,7 @@ config:
             default_registry_fallback_rate_limit()
         );
         assert!(!registry.http.tls.skip_verify);
-        assert!(registry.http.tls.ca_cert.is_none());
+        assert!(registry.http.tls.ca_certs.is_empty());
         assert!(registry.auth.is_none());
         assert!(registry.registry_token.is_none());
         assert!(registry.dragonfly.is_none());
@@ -1112,12 +1137,14 @@ backend:
     fn deserialize_prefetch_correctly() {
         let yaml = r#"
 concurrent_blob_count: 8
+concurrent_request_count: 6
 request_timeout: 2m
 scope: all
 "#;
 
         let prefetch: PrefetchConfig = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(prefetch.concurrent_blob_count, 8);
+        assert_eq!(prefetch.concurrent_request_count, 6);
         assert_eq!(prefetch.request_timeout, Duration::from_secs(120));
         assert_eq!(prefetch.scope, PrefetchScope::All);
     }
@@ -1128,6 +1155,10 @@ scope: all
         assert_eq!(
             prefetch.concurrent_blob_count,
             default_prefetch_concurrent_blob_count()
+        );
+        assert_eq!(
+            prefetch.concurrent_request_count,
+            default_prefetch_concurrent_request_count()
         );
         assert_eq!(prefetch.request_timeout, default_prefetch_request_timeout());
         assert_eq!(prefetch.scope, PrefetchScope::Auto);
@@ -1190,6 +1221,10 @@ scope: all
             prefetch.concurrent_blob_count,
             default_prefetch_concurrent_blob_count()
         );
+        assert_eq!(
+            prefetch.concurrent_request_count,
+            default_prefetch_concurrent_request_count()
+        );
     }
 
     #[test]
@@ -1237,6 +1272,10 @@ storage:
         assert_eq!(
             config.prefetch.concurrent_blob_count,
             default_prefetch_concurrent_blob_count()
+        );
+        assert_eq!(
+            config.prefetch.concurrent_request_count,
+            default_prefetch_concurrent_request_count()
         );
         assert_eq!(config.prefetch.scope, PrefetchScope::Auto);
     }
@@ -1304,13 +1343,27 @@ storage:
                         concurrent_blob_count: 0,
                         ..Default::default()
                     },
-                    ..config
+                    ..config.clone()
                 }),
                 |result| {
                     let err = result.unwrap_err().to_string();
                     assert!(
                         err.starts_with("prefetch.concurrent_blob_count: Validation error: range")
                     );
+                },
+            ),
+            (
+                Box::new(Config {
+                    prefetch: PrefetchConfig {
+                        concurrent_request_count: 0,
+                        ..Default::default()
+                    },
+                    ..config
+                }),
+                |result| {
+                    let err = result.unwrap_err().to_string();
+                    assert!(err
+                        .starts_with("prefetch.concurrent_request_count: Validation error: range"));
                 },
             ),
         ];
@@ -1468,7 +1521,6 @@ junk: 1
         assert!(serde_yaml::from_str::<Config>(yaml).is_err());
     }
 
-    /// A throwaway self-signed test CA (CN=nydus-test-ca, 1-day validity).
     const TEST_CA_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
 MIIBhjCCASugAwIBAgIUMNliJgii9SrYpkxqWpnEufwCqJkwCgYIKoZIzj0EAwIw
 GDEWMBQGA1UEAwwNbnlkdXMtdGVzdC1jYTAeFw0yNjA4MTQwNTI1MTJaFw0yNjA4
@@ -1482,41 +1534,48 @@ Y+f+/xlWpHEkSQ==
 -----END CERTIFICATE-----
 ";
 
-    fn tls_config(ca_cert: Option<PathBuf>) -> TlsConfig {
+    fn tls_config(ca_certs: Vec<PathBuf>) -> TlsConfig {
         TlsConfig {
-            ca_cert,
+            ca_certs,
             ..Default::default()
         }
     }
 
     #[test]
-    fn load_ca_cert_der_returns_none_when_not_configured() {
-        assert!(tls_config(None).load_ca_cert_der().unwrap().is_none());
-    }
-
-    #[test]
-    fn load_ca_cert_der_loads_a_pem_bundle() {
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        // Two concatenated certificates parse as a bundle.
-        write!(file, "{TEST_CA_CERT_PEM}{TEST_CA_CERT_PEM}").unwrap();
-
-        let certs = tls_config(Some(file.path().to_path_buf()))
-            .load_ca_cert_der()
+    fn load_ca_certs_der_returns_empty_when_not_configured() {
+        assert!(tls_config(Vec::new())
+            .load_ca_certs_der()
             .unwrap()
-            .unwrap();
-        assert_eq!(certs.len(), 2);
+            .is_empty());
     }
 
     #[test]
-    fn load_ca_cert_der_rejects_a_missing_or_empty_file() {
-        let err = tls_config(Some(PathBuf::from("/nonexistent/ca.pem")))
-            .load_ca_cert_der()
+    fn load_ca_certs_der_loads_multiple_files_and_bundles() {
+        let mut bundle = tempfile::NamedTempFile::new().unwrap();
+        write!(bundle, "{TEST_CA_CERT_PEM}{TEST_CA_CERT_PEM}").unwrap();
+
+        let mut extra = tempfile::NamedTempFile::new().unwrap();
+        write!(extra, "{TEST_CA_CERT_PEM}").unwrap();
+
+        let certs = tls_config(vec![
+            bundle.path().to_path_buf(),
+            extra.path().to_path_buf(),
+        ])
+        .load_ca_certs_der()
+        .unwrap();
+        assert_eq!(certs.len(), 3);
+    }
+
+    #[test]
+    fn load_ca_certs_der_rejects_a_missing_or_empty_file() {
+        let err = tls_config(vec![PathBuf::from("/nonexistent/ca.pem")])
+            .load_ca_certs_der()
             .unwrap_err();
         assert!(err.to_string().contains("failed to read CA cert"));
 
         let file = tempfile::NamedTempFile::new().unwrap();
-        let err = tls_config(Some(file.path().to_path_buf()))
-            .load_ca_cert_der()
+        let err = tls_config(vec![file.path().to_path_buf()])
+            .load_ca_certs_der()
             .unwrap_err();
         assert!(err.to_string().contains("contains no certificates"));
     }

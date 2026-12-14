@@ -29,6 +29,9 @@ pub mod mount;
 #[cfg(feature = "nbd")]
 pub mod nbd;
 pub mod optimize;
+pub mod preheat;
+#[cfg(feature = "fuse")]
+pub mod sdnotify;
 #[cfg(any(
     feature = "fanotify",
     feature = "fileio",
@@ -57,11 +60,13 @@ pub fn parse_unix_address(address: &str) -> Result<PathBuf> {
     let path = address.strip_prefix("unix://").ok_or_else(|| {
         Error::InvalidParameter(format!("address must start with unix:// (got {address})"))
     })?;
+
     if path.is_empty() {
         return Err(Error::InvalidParameter(
             "unix socket path is empty".to_string(),
         ));
     }
+
     Ok(PathBuf::from(path))
 }
 

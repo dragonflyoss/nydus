@@ -277,7 +277,7 @@ core builds unless explicitly enabled.
 
 ## Constraints
 
-- The chunk group (a lone chunk of at most one chunk size, 2 MiB by
+- The chunk group (a large chunk of at most one chunk size, 2 MiB by
   default, or a pack of small ones spanning one to four times
   `--chunk-group-minimum-size`, 2 MiB by default, with a possibly smaller
   final group) is the

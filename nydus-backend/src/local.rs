@@ -175,7 +175,12 @@ impl Backend for Local {
         &self,
         blob_id: &[u8; SHA256_DIGEST_SIZE],
     ) -> io::Result<[u8; SHA256_DIGEST_SIZE]> {
-        Ok(self.full_blob(blob_id)?.id)
+        Ok(self
+            .full_blobs
+            .read()
+            .unwrap()
+            .get(blob_id)
+            .map_or(*blob_id, |full_blob| full_blob.id))
     }
 
     /// Returns the footer's `RAW_DEVICE` flag.

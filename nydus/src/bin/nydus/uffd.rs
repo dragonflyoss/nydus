@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::runtime::Runtime;
 use tracing::{error, Level};
 
-use super::*;
+use super::{default_log_dir, NAME};
 
 /// The subcommand of uffd.
 #[derive(Debug, Clone, Parser)]

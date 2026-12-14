@@ -6,10 +6,12 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -105,4 +107,53 @@ func (a *Auth) Counts() (issued, denied int) {
 	defer a.mu.Unlock()
 
 	return a.issued, a.denied
+}
+
+// BasicAuth puts a registry behind HTTP Basic authentication.
+type BasicAuth struct {
+	// Host is host:port of the authenticating proxy.
+	Host string
+
+	challenges atomic.Int32
+	credential atomic.Value
+}
+
+// StartBasicAuth starts an HTTP Basic auth proxy in front of upstream, a base
+// URL, and closes it when the test ends.
+func StartBasicAuth(t testing.TB, upstream, username, password string) *BasicAuth {
+	t.Helper()
+	target, err := url.Parse(upstream)
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.ErrorLog = log.New(io.Discard, "", 0)
+
+	auth := &BasicAuth{}
+	auth.SetCredentials(username, password)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if u, p, ok := r.BasicAuth(); !ok || u+":"+p != auth.credential.Load() {
+			auth.challenges.Add(1)
+			w.Header().Set("WWW-Authenticate", `Basic realm="e2e"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	auth.Host = strings.TrimPrefix(srv.URL, "http://")
+
+	return auth
+}
+
+// SetCredentials updates the username and password accepted by the proxy.
+func (b *BasicAuth) SetCredentials(username, password string) {
+	b.credential.Store(username + ":" + password)
+}
+
+// Challenges returns how many unauthenticated requests were rejected with 401.
+func (b *BasicAuth) Challenges() int32 {
+	return b.challenges.Load()
 }

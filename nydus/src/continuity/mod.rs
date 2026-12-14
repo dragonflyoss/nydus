@@ -94,7 +94,7 @@ pub enum Mode {
 pub trait Identity:
     Clone + std::fmt::Debug + Serialize + DeserializeOwned + Send + Sync + 'static
 {
-    const CONTROL: crate::api_server::ControlProtocol;
+    const CONTROL: crate::api_server::UpgradeProtocol;
     const MODE: Mode;
 
     fn pid(&self) -> u32;

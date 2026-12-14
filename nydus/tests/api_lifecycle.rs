@@ -14,16 +14,18 @@ fn stop_immediately_after_start_never_loses_the_shutdown_notification() {
     let path = dir.path().join("api.sock");
 
     for _ in 0..32 {
-        let server = ApiServer::start(
+        let mut server = ApiServer::new(
             &format!("unix://{}", path.display()),
             Arc::new(Metrics::new()),
             Arc::new(OndemandRecorder::default()),
+            None,
         )
         .unwrap();
+        server.serve().unwrap();
         let (tx, rx) = mpsc::channel();
 
         thread::spawn(move || {
-            server.stop();
+            server.shutdown();
             tx.send(()).unwrap();
         });
 

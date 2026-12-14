@@ -55,8 +55,8 @@ impl FlatImage {
     ///
     /// Pass [`BLOCK_SIZE`] for transports that address in EROFS blocks; a
     /// larger alignment (a ublk logical block, a uffd region) rounds up and
-    /// the padding reads as zeros. No blob meta is downloaded and no cache
-    /// file is created here, so this returns quickly even for large images.
+    /// the padding reads as zeros. No blob meta is downloaded and no blob data
+    /// cache is opened here, so this returns quickly even for large images.
     pub fn open(
         bootstrap: &Path,
         config: Config,

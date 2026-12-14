@@ -44,8 +44,8 @@ type HTTPConfig struct {
 
 // TLSConfig is the registry backend's TLS trust config.
 type TLSConfig struct {
-	SkipVerify bool   `json:"skip_verify,omitempty"`
-	CACert     string `json:"ca_cert,omitempty"`
+	SkipVerify bool     `json:"skip_verify,omitempty"`
+	CACerts    []string `json:"ca_certs,omitempty"`
 }
 
 // ProxyConfig is an HTTP forward proxy.

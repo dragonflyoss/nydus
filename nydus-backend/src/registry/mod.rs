@@ -244,6 +244,12 @@ impl Backend for Registry {
         &self.metrics
     }
 
+    /// Replaces the config's `auth`: the next challenge is answered with
+    /// `username` and `password`.
+    fn set_basic_auth(&self, username: &str, password: &str) -> io::Result<()> {
+        self.client.authorizer.set_basic(username, password)
+    }
+
     /// Reads the blob's metadata for an on-demand read.
     ///
     /// ```text
@@ -1664,7 +1670,7 @@ mod tests {
         let runtime_dir = tempdir().unwrap();
         let origin = OriginStub::serve(&["206 Partial Content"], b"abcd".to_vec());
         let config: Config = serde_yaml::from_str(&format!(
-            "runtime_dir: {}\nbackend:\n  type: registry\n  config:\n    addr: http://{}\n    repository: library/ubuntu\n    dragonfly:\n      scheduler_endpoint: http://127.0.0.1:1\nprefetch:\n  request_timeout: 100ms\n",
+            "runtime_dir: {}\nbackend:\n  type: registry\n  config:\n    addr: http://{}\n    repository: library/ubuntu\n    dragonfly:\n      scheduler_endpoint: http://127.0.0.1:1\n      request_read_timeout: 100ms\n",
             runtime_dir.path().display(),
             origin.addr
         ))
@@ -2063,7 +2069,7 @@ backend:
                     (
                         dir.to_path_buf(),
                         format!(
-                            "    http:\n      tls:\n        ca_cert: {}\n",
+                            "    http:\n      tls:\n        ca_certs:\n          - {}\n",
                             dir.join("missing.pem").display()
                         ),
                     )
@@ -2407,6 +2413,44 @@ backend:
                 assert_eq!(headers[1].get(AUTHORIZATION), None);
                 assert_eq!(headers[2][AUTHORIZATION], expected);
             }
+        }
+    }
+
+    #[test]
+    fn replaced_credentials_are_sent_with_the_next_read() {
+        for kind in [ReadKind::Ondemand, ReadKind::Prefetch] {
+            let body = b"authorized".to_vec();
+            let origin = OriginStub::serve(&["206 Partial Content"], b"unused".to_vec());
+            let transport = ScriptedTransport::new(vec![Scripted::Body(body.clone())]);
+            let config: Config = serde_yaml::from_str(&format!(
+                "backend:\n  type: registry\n  config:\n    addr: http://{}\n    repository: library/ubuntu\n    auth: YWxpY2U6c2VjcmV0\n    registry_token: xyz\nprefetch:\n  retry_interval: 1ms\n",
+                origin.addr
+            ))
+            .unwrap();
+            let BackendConfig::Registry(registry_config) = &config.backend else {
+                unreachable!()
+            };
+            let mut registry =
+                Registry::new(&config, registry_config, Arc::new(Metrics::new()), None).unwrap();
+            Arc::get_mut(&mut registry.client).unwrap().transport = Transport::Direct {
+                fetcher: Box::new(transport.clone()),
+            };
+
+            let password = origin.addr.to_string();
+            registry.set_basic_auth("bob", &password).unwrap();
+            let mut buf = vec![0u8; body.len()];
+            match kind {
+                ReadKind::Ondemand => registry.get(&TEST_BLOB_ID, 0, buf.len()),
+                ReadKind::Prefetch => registry.prefetch(&TEST_BLOB_ID, 0, buf.len()),
+            }
+            .and_then(|mut reader| reader.read_exact(&mut buf))
+            .unwrap();
+
+            assert_eq!(buf, body);
+            assert_eq!(origin.hits(), 0);
+            let headers = transport.headers();
+            assert_eq!(headers.len(), 1);
+            assert_eq!(headers[0][AUTHORIZATION], "Bearer xyz");
         }
     }
 
