@@ -287,12 +287,6 @@ func (g *metricsGatherer) aggregate(scrapes []daemonScrape) []*dto.MetricFamily 
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	if g.families == nil {
-		g.families = make(map[string]*dto.MetricFamily)
-		g.totals = make(map[seriesKey]*dto.Metric)
-		g.last = make(map[daemonID]map[seriesKey]*dto.Metric)
-	}
-
 	active := make(map[daemonID]struct{}, len(scrapes))
 	for _, scrape := range scrapes {
 		active[scrape.id] = struct{}{}

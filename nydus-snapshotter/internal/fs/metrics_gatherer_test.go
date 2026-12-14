@@ -714,13 +714,13 @@ func TestMetricsGatherer_aggregate(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var g metricsGatherer
+			g := newMetricsGatherer(nil, nil, nil, nil)
 			results := make([][]*dto.MetricFamily, 0, len(tc.rounds))
 			for _, round := range tc.rounds {
 				results = append(results, g.aggregate(round))
 			}
 
-			tc.expect(t, &g, results)
+			tc.expect(t, g, results)
 		})
 	}
 }

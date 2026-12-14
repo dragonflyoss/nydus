@@ -12,7 +12,7 @@ use nydus_telemetry::metrics::{CacheMetrics, Metrics, WriteFailureReason, WriteK
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::MetricFamily;
 use prometheus::{IntGaugeVec, Opts};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -271,10 +271,10 @@ impl BlobCaches {
             // never acquire two fds or re-open local blobs.
             let mut lockable: BTreeMap<[u8; SHA256_DIGEST_SIZE], Vec<[u8; SHA256_DIGEST_SIZE]>> =
                 BTreeMap::new();
-            let mut checked: HashMap<[u8; SHA256_DIGEST_SIZE], bool> =
-                HashMap::with_capacity(entries.len());
+            let mut checked: HashSet<[u8; SHA256_DIGEST_SIZE]> =
+                HashSet::with_capacity(entries.len());
             for &(_, blob_id) in &entries {
-                if checked.contains_key(&blob_id) {
+                if !checked.insert(blob_id) {
                     continue;
                 }
                 let is_raw = match backend.is_raw_device(&blob_id) {
@@ -286,7 +286,6 @@ impl BlobCaches {
                         false
                     }
                 };
-                checked.insert(blob_id, is_raw);
                 if !is_raw {
                     if let Ok(full_id) = backend.full_blob_id(&blob_id) {
                         lockable.entry(full_id).or_default().push(blob_id);

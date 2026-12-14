@@ -154,12 +154,7 @@ impl LocalBlobCache {
             Some(lock) => Some(lock),
             None => match GcLock::acquire(cache_dir, &hex) {
                 Ok(lock) => Some(Arc::new(lock)),
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
-                    ) =>
-                {
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                     warn!(
                         "cache dir {} is not writable for gc lock {hex}, continuing unlocked: {err}",
                         cache_dir.display()

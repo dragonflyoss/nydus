@@ -350,7 +350,7 @@ func TestInstaller_syncNodeLabel(t *testing.T) {
 				t.FailNow()
 			}
 
-			i.nodeName, i.kubeClient = mockNodeName, kube.NewWithClientset(client)
+			i.nodeName, i.kubeClient = mockNodeName, &kube.Client{Clientset: client}
 			tc.mock(t, i, client, snapshotter, containerd)
 			client.ClearActions()
 
@@ -685,7 +685,7 @@ func TestInstaller_Run_nodeLabel(t *testing.T) {
 			}
 
 			cfg.Installer.NodeLabel.Enable = tc.nodeLabel
-			i.nodeName, i.kubeClient = mockNodeName, kube.NewWithClientset(client)
+			i.nodeName, i.kubeClient = mockNodeName, &kube.Client{Clientset: client}
 
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()

@@ -101,8 +101,7 @@ func (k *keyring) lookup(target registryKey) []credential {
 
 	var creds []credential
 	for _, keyParts := range k.index {
-		// A malformed glob pattern simply does not match.
-		if matched, _ := keyParts.matches(targetParts); matched {
+		if keyParts.matches(targetParts) {
 			creds = append(creds, k.credentials[keyParts.key]...)
 		}
 	}
@@ -216,25 +215,20 @@ type registryKeyParts struct {
 // matches reports whether target matches the key, which may have wildcards in
 // host name parts: *.docker.io matches blah.docker.io but not not.right.io.
 // Ports must be equal and the key's path a prefix of the target's.
-func (r registryKeyParts) matches(target registryKeyParts) (bool, error) {
+func (r registryKeyParts) matches(target registryKeyParts) bool {
 	if r.port != target.port || len(r.hostParts) != len(target.hostParts) {
-		return false, nil
+		return false
 	}
 
 	if r.path != "" && target.path != r.path && !strings.HasPrefix(target.path, r.path+"/") {
-		return false, nil
+		return false
 	}
 
 	for i, part := range r.hostParts {
-		matched, err := filepath.Match(part, target.hostParts[i])
-		if err != nil {
-			return false, err
-		}
-
-		if !matched {
-			return false, nil
+		if matched, err := filepath.Match(part, target.hostParts[i]); err != nil || !matched {
+			return false
 		}
 	}
 
-	return true, nil
+	return true
 }

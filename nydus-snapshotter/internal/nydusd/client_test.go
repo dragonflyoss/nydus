@@ -74,18 +74,6 @@ func TestClient_UpdateBasicAuth(t *testing.T) {
 			},
 		},
 		{
-			name: "peer uid mismatch",
-			auth: "dXNlcjpwYXNz",
-			handler: func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(http.StatusForbidden)
-			},
-			expect: func(t *testing.T, err error) {
-				assert := assert.New(t)
-				assert.ErrorIs(err, errdefs.ErrPermissionDenied)
-				assert.NotContains(err.Error(), "403 Forbidden: :")
-			},
-		},
-		{
 			name: "password holding a colon",
 			auth: "dXNlcjpwYTpzcw==",
 			handler: func(w http.ResponseWriter, r *http.Request) {
@@ -121,17 +109,6 @@ func TestClient_UpdateBasicAuth(t *testing.T) {
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
-			},
-		},
-		{
-			name: "credential too large",
-			auth: "dXNlcjpwYXNz",
-			handler: func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(http.StatusRequestEntityTooLarge)
-			},
-			expect: func(t *testing.T, err error) {
-				assert := assert.New(t)
-				assert.ErrorIs(err, errdefs.ErrInvalidArgument)
 			},
 		},
 		{

@@ -127,15 +127,12 @@ func TestCredentialSyncer_syncDaemon(t *testing.T) {
 			},
 		},
 		{
-			name: "forget daemon with missing config",
+			name: "skip daemon with missing config",
 			mock: func(k *keychainmocks.MockKeychainMockRecorder, c *nydusdmocks.MockClientMockRecorder) {
 			},
 			expect: func(t *testing.T, p *credentialSyncer) {
 				assert := assert.New(t)
-				p.daemons[daemonID(mockID)] = daemonSyncState{digest: sha256.Sum256([]byte(mockCredential))}
 				assert.NoError(p.syncDaemon(t.Context(), daemonID(mockID)))
-				_, ok := p.daemons[daemonID(mockID)]
-				assert.False(ok)
 			},
 		},
 		{

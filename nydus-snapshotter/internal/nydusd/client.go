@@ -236,10 +236,8 @@ func (c *client) do(ctx context.Context, method, path string, body io.Reader) (*
 	switch resp.StatusCode {
 	case http.StatusNotFound:
 		return nil, fmt.Errorf("%w: %w", err, errdefs.ErrNotImplemented)
-	case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
+	case http.StatusBadRequest:
 		return nil, fmt.Errorf("%w: %w", err, errdefs.ErrInvalidArgument)
-	case http.StatusForbidden:
-		return nil, fmt.Errorf("%w: %w", err, errdefs.ErrPermissionDenied)
 	default:
 		return nil, err
 	}

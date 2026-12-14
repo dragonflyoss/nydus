@@ -264,86 +264,70 @@ func TestRegistryKeyParts_matches(t *testing.T) {
 		name   string
 		key    registryKey
 		target registryKey
-		expect func(t *testing.T, matched bool, err error)
+		expect func(t *testing.T, matched bool)
 	}{
 		{
 			name:   "host and path prefix",
 			key:    "registry.example.com/team",
 			target: "registry.example.com/team/app",
-			expect: func(t *testing.T, matched bool, err error) {
-				assert := assert.New(t)
-				assert.NoError(err)
-				assert.True(matched)
+			expect: func(t *testing.T, matched bool) {
+				assert.True(t, matched)
 			},
 		},
 		{
 			name:   "exact path match",
 			key:    "registry.example.com/team",
 			target: "registry.example.com/team",
-			expect: func(t *testing.T, matched bool, err error) {
-				assert := assert.New(t)
-				assert.NoError(err)
-				assert.True(matched)
+			expect: func(t *testing.T, matched bool) {
+				assert.True(t, matched)
 			},
 		},
 		{
 			name:   "path prefix does not match sibling prefix",
 			key:    "registry.example.com/team",
 			target: "registry.example.com/team2/app",
-			expect: func(t *testing.T, matched bool, err error) {
-				assert := assert.New(t)
-				assert.NoError(err)
-				assert.False(matched)
+			expect: func(t *testing.T, matched bool) {
+				assert.False(t, matched)
 			},
 		},
 		{
 			name:   "another port",
 			key:    "registry.example.com:5000",
 			target: "registry.example.com:5001/app",
-			expect: func(t *testing.T, matched bool, err error) {
-				assert := assert.New(t)
-				assert.NoError(err)
-				assert.False(matched)
+			expect: func(t *testing.T, matched bool) {
+				assert.False(t, matched)
 			},
 		},
 		{
 			name:   "same port",
 			key:    "registry.example.com:5000",
 			target: "registry.example.com:5000/app",
-			expect: func(t *testing.T, matched bool, err error) {
-				assert := assert.New(t)
-				assert.NoError(err)
-				assert.True(matched)
+			expect: func(t *testing.T, matched bool) {
+				assert.True(t, matched)
 			},
 		},
 		{
 			name:   "ipv6 host",
 			key:    "[fd00::1]",
 			target: "[fd00::1]/team/app",
-			expect: func(t *testing.T, matched bool, err error) {
-				assert := assert.New(t)
-				assert.NoError(err)
-				assert.True(matched)
+			expect: func(t *testing.T, matched bool) {
+				assert.True(t, matched)
 			},
 		},
 		{
 			name:   "ipv6 host with the same port",
 			key:    "[fd00::1]:5000",
 			target: "[fd00::1]:5000/app",
-			expect: func(t *testing.T, matched bool, err error) {
-				assert := assert.New(t)
-				assert.NoError(err)
-				assert.True(matched)
+			expect: func(t *testing.T, matched bool) {
+				assert.True(t, matched)
 			},
 		},
 		{
 			name:   "ipv6 host without the port",
 			key:    "[fd00::1]:5000",
 			target: "[fd00::1]/app",
-			expect: func(t *testing.T, matched bool, err error) {
-				assert := assert.New(t)
-				assert.NoError(err)
-				assert.False(matched)
+			expect: func(t *testing.T, matched bool) {
+				assert.False(t, matched)
 			},
 		},
 	}
@@ -354,8 +338,7 @@ func TestRegistryKeyParts_matches(t *testing.T) {
 			assert.NoError(t, err)
 			targetParts, err := tc.target.split()
 			assert.NoError(t, err)
-			matched, err := keyParts.matches(targetParts)
-			tc.expect(t, matched, err)
+			tc.expect(t, keyParts.matches(targetParts))
 		})
 	}
 }

@@ -261,7 +261,7 @@ func (c *credentialSyncer) syncDaemon(ctx context.Context, id daemonID) error {
 		logger.WithError(err).Error("daemon does not support credential updates")
 		c.storeDaemonDigest(id, digest)
 		return nil
-	case errdefs.IsInvalidArgument(err), errdefs.IsPermissionDenied(err):
+	case errdefs.IsInvalidArgument(err):
 		// A retry sends the same credential and fails the same way.
 		metrics.DaemonCredentialSyncCount.Inc()
 		metrics.DaemonCredentialSyncFailureCount.Inc()
@@ -296,7 +296,6 @@ func (c *credentialSyncer) loadDaemon(logger *log.Entry, cfg *config.Config, id 
 	var nydusConfig config.NydusConfig
 	err := nydusConfig.Load(configPath)
 	if errors.Is(err, os.ErrNotExist) {
-		c.deleteDaemon(id)
 		return daemonSyncState{}, false
 	}
 

@@ -179,7 +179,7 @@ func TestClient_NodeLabel(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			client := NewWithClientset(fake.NewClientset(tc.nodes...))
+			client := &Client{Clientset: fake.NewClientset(tc.nodes...)}
 			value, labeled, err := client.NodeLabel(t.Context(), mockNodeName, mockLabelKey)
 			tc.expect(t, value, labeled, err)
 		})
@@ -227,7 +227,7 @@ func TestClient_AddNodeLabel(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			clientset := fake.NewClientset(tc.nodes...)
-			client := NewWithClientset(clientset)
+			client := &Client{Clientset: clientset}
 
 			tc.expect(t, clientset, client.AddNodeLabel(t.Context(), mockNodeName, mockLabelKey, "true"))
 		})
@@ -275,7 +275,7 @@ func TestClient_RemoveNodeLabel(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			clientset := fake.NewClientset(tc.nodes...)
-			client := NewWithClientset(clientset)
+			client := &Client{Clientset: clientset}
 
 			tc.expect(t, clientset, client.RemoveNodeLabel(t.Context(), mockNodeName, mockLabelKey))
 		})
@@ -346,7 +346,7 @@ func TestClient_WalkLabeledNodes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			clientset := fake.NewClientset(tc.nodes...)
 			tc.mock(clientset)
-			client := NewWithClientset(clientset)
+			client := &Client{Clientset: clientset}
 
 			var visited []string
 			err := client.WalkLabeledNodes(t.Context(), mockLabelKey, tc.fn(&visited))

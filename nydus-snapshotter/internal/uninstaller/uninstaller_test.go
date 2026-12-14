@@ -170,7 +170,7 @@ func TestUninstaller_Run(t *testing.T) {
 			client := fake.NewClientset(tc.nodes...)
 			tc.mock(client)
 
-			u := &Uninstaller{kubeClient: kube.NewWithClientset(client)}
+			u := &Uninstaller{kubeClient: &kube.Client{Clientset: client}}
 			err := u.Run(t.Context())
 			var verbs []string
 			for _, action := range client.Actions() {

@@ -47,8 +47,8 @@ const (
 
 // Client talks to the Kubernetes API server for node label management.
 type Client struct {
-	// clientset is the underlying Kubernetes clientset.
-	clientset kubernetes.Interface
+	// Clientset is the underlying Kubernetes clientset.
+	Clientset kubernetes.Interface
 }
 
 // New returns a Client for the Pod's service account, whose token and CA are
@@ -72,12 +72,7 @@ func New(serviceAccountPath string) (*Client, error) {
 		return nil, err
 	}
 
-	return NewWithClientset(clientset), nil
-}
-
-// NewWithClientset returns a Client backed by clientset.
-func NewWithClientset(clientset kubernetes.Interface) *Client {
-	return &Client{clientset: clientset}
+	return &Client{Clientset: clientset}, nil
 }
 
 // APIServer returns the address of the API server a Pod is given.
@@ -94,7 +89,7 @@ func APIServer() (string, error) {
 // it. A read at resource version 0 is answered from the API server's watch
 // cache; a stale answer costs one patch that changes nothing.
 func (c *Client) NodeLabel(ctx context.Context, name, key string) (string, bool, error) {
-	node, err := c.clientset.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{ResourceVersion: "0"})
+	node, err := c.Clientset.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{ResourceVersion: "0"})
 	if err != nil {
 		return "", false, fmt.Errorf("get node %s: %w", name, err)
 	}
@@ -119,7 +114,7 @@ func (c *Client) RemoveNodeLabel(ctx context.Context, name, key string) error {
 // pages so a large cluster's nodes are never held in memory at once.
 func (c *Client) WalkLabeledNodes(ctx context.Context, labelSelector string, fn func(name string) error) error {
 	nodes := pager.New(func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
-		return c.clientset.CoreV1().Nodes().List(ctx, opts)
+		return c.Clientset.CoreV1().Nodes().List(ctx, opts)
 	})
 
 	if err := nodes.EachListItem(ctx, metav1.ListOptions{LabelSelector: labelSelector}, func(obj runtime.Object) error {
@@ -141,7 +136,7 @@ func (c *Client) WalkLabeledNodes(ctx context.Context, labelSelector string, fn 
 func (c *Client) patchNodeLabel(ctx context.Context, name, key string, value any) error {
 	// A map of strings and string/nil always marshals.
 	patch, _ := json.Marshal(map[string]any{"metadata": map[string]any{"labels": map[string]any{key: value}}})
-	if _, err := c.clientset.CoreV1().Nodes().Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+	if _, err := c.Clientset.CoreV1().Nodes().Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
 		return fmt.Errorf("patch node %s: %w", name, err)
 	}
 

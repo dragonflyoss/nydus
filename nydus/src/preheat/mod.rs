@@ -29,7 +29,7 @@ use nydus_error::{Context, Error, Result};
 use nydus_format::utils::SHA256_DIGEST_SIZE;
 use nydus_storage::cache::BlobCaches;
 use nydus_storage::prefetch::BlobPrefetcher;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
@@ -234,7 +234,8 @@ enum Event {
 }
 
 /// The state of a preheat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 #[serde(rename_all = "snake_case")]
 enum State {
     /// The blobs are being downloaded.
@@ -248,7 +249,8 @@ enum State {
 }
 
 /// The progress of one blob of the image.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 struct Blob {
     /// The digest of the blob, as the registry names it.
     digest: String,
@@ -277,7 +279,8 @@ impl Blob {
 }
 
 /// The progress of a preheat, persisted as the state file document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 pub struct Progress {
     /// The state of the preheat.
     state: State,
