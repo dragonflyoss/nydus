@@ -71,10 +71,10 @@ jobs:
           FUZZ_TIME: ${{ github.event_name == 'schedule' && '10m' || '150s' }}
           TEST_TIMEOUT: ${{ github.event_name == 'schedule' && '12m' || '4m' }}
         run: |
-          make e2e-run PKG=./tar/ E2E_RUN='^$$' E2E_PARALLEL=4 \
+          make e2e-run E2E_PKG=./tar/ E2E_RUN='^$$' E2E_PARALLEL=4 \
             E2E_TIMEOUT="$TEST_TIMEOUT" E2E_GO_TEST_ARGS="-fuzz ^FuzzTarConversion -fuzztime $FUZZ_TIME" &
           tar_pid=$!
-          make e2e-run PKG=./build/ E2E_RUN='^$$' E2E_PARALLEL=4 \
+          make e2e-run E2E_PKG=./build/ E2E_RUN='^$$' E2E_PARALLEL=4 \
             E2E_TIMEOUT="$TEST_TIMEOUT" E2E_GO_TEST_ARGS="-fuzz ^FuzzBlobFormat -fuzztime $FUZZ_TIME" &
           blob_pid=$!
           status=0
