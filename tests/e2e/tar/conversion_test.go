@@ -745,7 +745,7 @@ func TestPAXSparseHeaderOnlyTypes(t *testing.T) {
 						t.FailNow()
 					}
 					img := buildMergedImage(t, env.WorkDir(t), fixture.MustLayout(t, "erofs-lz4"), [][]byte{layer})
-					verifyMergedTree(t, img, ref, exempt, true, true)
+					verifyMergedTree(t, img, ref, exempt, true)
 				}
 				return
 			}

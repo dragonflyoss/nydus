@@ -536,7 +536,7 @@ func TestMergeMatchesOverlaySnapshotter(t *testing.T) {
 				t.FailNow()
 			}
 			img := buildMergedImage(t, filepath.Join(work, "nydus"), layout, tc.layers)
-			verifyMergedTree(t, img, ovl, exempt, true, true)
+			verifyMergedTree(t, img, ovl, exempt, true)
 		})
 	}
 }
@@ -741,7 +741,7 @@ func TestLayer0WhiteoutOrderMatchesContainerd(t *testing.T) {
 					case "SingleBind_WhThenItem":
 						keepDigest = filepath.Base(img.Blobs[0])
 					}
-					verifyMergedTree(t, img, origRoot, origExempt, true, true)
+					verifyMergedTree(t, img, origRoot, origExempt, true)
 
 					if tc.checkMatrixDel {
 						// Verify deterministic mtime 1700000123 on dir_part in
@@ -1069,7 +1069,7 @@ func TestHardlinkOriginACLInheritanceMatchesContainerd(t *testing.T) {
 					tc.check(t, origRoot, true)
 
 					img := buildMergedImage(t, filepath.Join(work, "nydus"), layout, tc.layers)
-					verifyMergedTree(t, img, origRoot, origExempt, true, tc.checkNlink)
+					verifyMergedTree(t, img, origRoot, origExempt, tc.checkNlink)
 					for _, backend := range mergedMountBackends {
 						t.Run("ACL_"+backend.name, func(t *testing.T) {
 							mnt := mountMerged(t, backend.adapter, img)
@@ -1138,7 +1138,7 @@ func TestCharZeroWhiteoutByLayerRoleMatchesContainerd(t *testing.T) {
 					}
 					img := buildMergedImage(t, filepath.Join(env.WorkDir(t), "nydus"), lay, tc.layers)
 					if tc.fullScan {
-						verifyMergedTree(t, img, origRoot, origExempt, true, true)
+						verifyMergedTree(t, img, origRoot, origExempt, true)
 					}
 					check := func(root string, checkReaddir bool) {
 						_, zerr := os.Lstat(filepath.Join(root, "dev/zero"))
@@ -1336,7 +1336,7 @@ func TestWhiteoutEdgeCasesAndContainerdSequencesMatchesOracle(t *testing.T) {
 			for _, lay := range layouts {
 				t.Run(lay.Name, func(t *testing.T) {
 					img := buildMergedImage(t, filepath.Join(work, lay.Name), lay, tc.layers)
-					verifyMergedTree(t, img, ref, exempt, true, false)
+					verifyMergedTree(t, img, ref, exempt, false)
 				})
 			}
 		})
@@ -1345,12 +1345,14 @@ func TestWhiteoutEdgeCasesAndContainerdSequencesMatchesOracle(t *testing.T) {
 
 // TestImplicitDirMergePerformance guards against O(dirs * layers * depth^2 * entries)
 // regressions in mkparent_copy_up when an upper layer creates many implicit
-// directory chains above a deep multi-layer stack.
+// directory chains above a deep multi-layer stack. At this scale the uncached
+// lookup took ~30s and the cached one ~0.3s; it runs serially so parallel
+// tests do not skew the wall-clock bound.
 func TestImplicitDirMergePerformance(t *testing.T) {
-	t.Parallel()
 	const (
-		numLayers = 32
-		newChains = 600
+		numLayers     = 64
+		filesPerLayer = 200
+		newChains     = 3000
 	)
 	layout := randomMergeLayouts[2] // tar-zstd
 	work := env.WorkDir(t)
@@ -1361,9 +1363,9 @@ func TestImplicitDirMergePerformance(t *testing.T) {
 
 	blobs := make([]string, 0, numLayers)
 	for i := range numLayers {
-		entries := make([]tarEntry, 0, 40+newChains)
-		for j := range 40 {
-			entries = append(entries, oracleReg(fmt.Sprintf("usr/lib/a/b/c/pkg%02d_%02d", i, j), "x"))
+		entries := make([]tarEntry, 0, filesPerLayer+newChains)
+		for j := range filesPerLayer {
+			entries = append(entries, oracleReg(fmt.Sprintf("usr/lib/a/b/c/pkg%02d_%03d", i, j), "x"))
 		}
 		if i == numLayers-1 {
 			for k := range newChains {
@@ -1394,5 +1396,5 @@ func TestImplicitDirMergePerformance(t *testing.T) {
 	start := time.Now()
 	env.Run(t, env.Nydus(t), append([]string{"merge", "--bootstrap", merged}, blobs...)...)
 	elapsed := time.Since(start)
-	assert.Less(t, elapsed, 5*time.Second, "merging %d layers with %d implicit dir chains took too long: %v", numLayers, newChains, elapsed)
+	assert.Less(t, elapsed, 10*time.Second, "merging %d layers with %d implicit dir chains took too long: %v", numLayers, newChains, elapsed)
 }

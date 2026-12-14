@@ -143,7 +143,6 @@ func TestMultiLayerTarMerge(t *testing.T) {
 		name         string
 		layers       [][]byte
 		expectReject bool
-		checkXattrs  bool
 		checkNlink   bool
 	}{
 		{
@@ -311,7 +310,6 @@ func TestMultiLayerTarMerge(t *testing.T) {
 				),
 				tarEntries(t, reg("d1/upper.txt", "hi", 0o644)),
 			},
-			checkXattrs: true,
 		},
 		{
 			// OverlayFS keeps the read-only lower layer's st_nlink when an upper
@@ -353,7 +351,6 @@ func TestMultiLayerTarMerge(t *testing.T) {
 					{hdr: tar.Header{Name: "caf\xe9-hi", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2, ModTime: mtime, Format: tar.FormatGNU}, body: []byte("hi")},
 				}, upperBigDir...)...),
 			},
-			checkXattrs: true,
 		},
 		{
 			name:       "SandwichDuplicateLayersWithWhiteoutAndHardlinks",
@@ -379,8 +376,7 @@ func TestMultiLayerTarMerge(t *testing.T) {
 					tarEntry{hdr: tar.Header{Name: "t/upper", Typeflag: tar.TypeReg, Mode: 0o640, Uid: 65536, Gid: 4294967294, Size: 1, ModTime: time.Unix(5000000001, 1), Format: tar.FormatPAX}, body: []byte("u")},
 				),
 			},
-			checkXattrs: true,
-			checkNlink:  true,
+			checkNlink: true,
 		},
 		{
 			// Directory mtimes set by a header (and untouched since) must
@@ -399,7 +395,6 @@ func TestMultiLayerTarMerge(t *testing.T) {
 					reg("d/g", "g", 0o644),
 				),
 			},
-			checkXattrs: true,
 		},
 		{
 			// Same-layer late setgid parent header: d/sub created before d/ header
@@ -412,7 +407,6 @@ func TestMultiLayerTarMerge(t *testing.T) {
 					tarEntry{hdr: tar.Header{Name: "d/", Typeflag: tar.TypeDir, Mode: 0o2755, Gid: 2000, ModTime: mtime}},
 				),
 			},
-			checkXattrs: true,
 		},
 		{
 			// Reversed order: d/ header arrives before d/sub/file, so both d and
@@ -425,7 +419,6 @@ func TestMultiLayerTarMerge(t *testing.T) {
 					reg("d/sub/file", "early", 0o644),
 				),
 			},
-			checkXattrs: true,
 		},
 	}
 
@@ -485,7 +478,7 @@ func TestMultiLayerTarMerge(t *testing.T) {
 				Blobs:     blobs,
 				Merged:    true,
 			}
-			verifyMergedTree(t, img, ref, exempt, tc.checkXattrs, tc.checkNlink)
+			verifyMergedTree(t, img, ref, exempt, tc.checkNlink)
 		})
 	}
 }
@@ -550,7 +543,7 @@ func TestDeepLayerStackMerge(t *testing.T) {
 		Blobs:     blobs,
 		Merged:    true,
 	}
-	verifyMergedTree(t, img, ref, exempt, false, false)
+	verifyMergedTree(t, img, ref, exempt, false)
 }
 
 func TestLargeFileMerged(t *testing.T) {
@@ -822,7 +815,7 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 			Blobs:     []string{b0, b2},
 			Merged:    true,
 		}
-		verifyMergedTree(t, img, ref, exempt, false, false)
+		verifyMergedTree(t, img, ref, exempt, false)
 	})
 
 	t.Run("AllEmptyZLayersMountAndOverlay", func(t *testing.T) {
@@ -883,7 +876,7 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 			Blobs:     nil,
 			Merged:    true,
 		}
-		verifyMergedTree(t, img, ref, exempt, false, false)
+		verifyMergedTree(t, img, ref, exempt, false)
 
 		forEachMergedMount(t, img, func(t *testing.T, mnt string) {
 			ov := mount.Overlay(t, mnt)
@@ -1252,7 +1245,7 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 			Blobs:     []string{b0, b1},
 			Merged:    true,
 		}
-		verifyMergedTree(t, img, ref, exempt, false, false)
+		verifyMergedTree(t, img, ref, exempt, false)
 	})
 
 	t.Run("LargeSparseFileMerged", func(t *testing.T) {
@@ -1399,7 +1392,7 @@ func forEachMergedMount(t *testing.T, img fixture.Image, verify func(t *testing.
 	}
 }
 
-func verifyMergedTree(t *testing.T, img fixture.Image, ref string, exemptMtimes map[fstest.Bytes]bool, checkXattrs, checkNlink bool) {
+func verifyMergedTree(t *testing.T, img fixture.Image, ref string, exemptMtimes map[fstest.Bytes]bool, checkNlink bool) {
 	t.Helper()
 	wantTree := fstest.ScanSource(t, ref)
 	wantTree = zeroDirMtimesIn(wantTree, exemptMtimes)

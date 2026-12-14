@@ -137,7 +137,7 @@ func TestRandomMultiLayerMerge(t *testing.T) {
 					// when an upper layer deletes or replaces one link of a
 					// lower hardlink group, while CompareTree still verifies
 					// hardlink inode identity (Link) on every surviving group.
-					verifyMergedTree(t, img, ref, exempt, true, false)
+					verifyMergedTree(t, img, ref, exempt, false)
 				})
 			}
 		})
