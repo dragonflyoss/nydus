@@ -15,10 +15,26 @@ func Nydus(t testing.TB) string {
 	return bin(t, "nydus", "NYDUS_BIN")
 }
 
+func StaticNydus(t testing.TB) string {
+	t.Helper()
+	p := os.Getenv("NYDUS_STATIC_BIN")
+	if st, err := os.Stat(p); !isExecutable(st, err) {
+		Skipf(t, "NYDUS_STATIC_BIN=%q is not an executable file, build it with make build-static", p)
+	}
+
+	return p
+}
+
 // Nydusify returns the nydusify binary under test.
 func Nydusify(t testing.TB) string {
 	t.Helper()
 	return bin(t, "nydusify", "NYDUSIFY_BIN")
+}
+
+// Snapshotter returns the nydus-snapshotter binary under test.
+func Snapshotter(t testing.TB) string {
+	t.Helper()
+	return bin(t, "nydus-snapshotter", "NYDUS_SNAPSHOTTER_BIN")
 }
 
 // Writer returns the nydus-core writer-fixture example.
@@ -30,8 +46,8 @@ func Writer(t testing.TB) string {
 // bin resolves a binary under test and fails the test when it is missing: the
 // binary under test is never an optional precondition. An explicit key wins;
 // otherwise the newest in-tree build among target/ci, target/release and
-// target/debug (or nydusify/) is used, so a stale profile never shadows a
-// fresh one; PATH is the last resort.
+// target/debug (or nydusify/, nydus-snapshotter/bin/) is used, so a stale
+// profile never shadows a fresh one; PATH is the last resort.
 func bin(t testing.TB, name, key string) string {
 	t.Helper()
 	if p := os.Getenv(key); p != "" {
@@ -46,7 +62,7 @@ func bin(t testing.TB, name, key string) string {
 		var newest string
 		var newestMtime time.Time
 
-		for _, dir := range []string{"target/ci", "target/release", "target/debug", "nydusify"} {
+		for _, dir := range []string{"target/ci", "target/release", "target/debug", "nydusify", "nydus-snapshotter/bin"} {
 			p := filepath.Join(root, dir, name)
 			st, err := os.Stat(p)
 			if !isExecutable(st, err) {
@@ -65,7 +81,7 @@ func bin(t testing.TB, name, key string) string {
 
 	p, err := exec.LookPath(name)
 	if err != nil {
-		t.Fatalf("%s not found in target/{ci,release,debug}, nydusify/ or on PATH", name)
+		t.Fatalf("%s not found in target/{ci,release,debug}, nydusify/, nydus-snapshotter/bin/ or on PATH", name)
 	}
 
 	return p

@@ -7,12 +7,14 @@ import (
 )
 
 // The suffixes, after the blob id, of the files the blob cache keeps in a
-// cache directory: decoded data, chunk-group map, blob meta and prefetch lock.
+// cache directory: decoded data, chunk-group map, blob meta, prefetch lock and
+// GC lock.
 const (
 	CacheDataSuffix    = ".blob.data"
 	CacheMapSuffix     = ".group.map"
 	CacheMetaSuffix    = ".blob.meta"
 	PrefetchLockSuffix = ".prefetch.lock"
+	GCLockSuffix       = ".gc.lock"
 )
 
 // CacheFiles returns the decoded blob data files under dir.

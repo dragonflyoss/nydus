@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -26,6 +27,8 @@ type Registry struct {
 	URL string
 	// Faults is applied to every request.
 	Faults *Faults
+
+	handler http.Handler
 }
 
 // Start starts a registry that lives until the test ends.
@@ -48,10 +51,18 @@ func Start(t testing.TB) *Registry {
 	t.Cleanup(srv.Close)
 
 	return &Registry{
-		Host:   strings.TrimPrefix(srv.URL, "http://"),
-		URL:    srv.URL,
-		Faults: faults,
+		Host:    strings.TrimPrefix(srv.URL, "http://"),
+		URL:     srv.URL,
+		Faults:  faults,
+		handler: srv.Config.Handler,
 	}
+}
+
+func (r *Registry) Serve(t testing.TB, l net.Listener) {
+	t.Helper()
+	srv := &httptest.Server{Listener: l, Config: &http.Server{Handler: r.handler}}
+	srv.Start()
+	t.Cleanup(srv.Close)
 }
 
 // suffixRanges rewrites a suffix byte range of a blob GET into an explicit
