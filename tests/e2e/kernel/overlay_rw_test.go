@@ -568,45 +568,11 @@ func runOverlayReadWrite(t *testing.T, lower overlayLower) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				buf := fstest.AlignedBuffer(t, 16*1024)
-				p := filepath.Join(ov.merged, tc.name)
-				fd, err := unix.Open(p, unix.O_RDONLY|unix.O_DIRECT|unix.O_CLOEXEC, 0)
-				if isKernelEROFS && errors.Is(err, unix.EINVAL) {
-					// Kernel z_erofs rejects O_DIRECT on compressed inodes; verify
-					// the lower mount returns EINVAL and no copy-up happened.
-					probeFD, perr := unix.Open(filepath.Join(lowerDir, tc.name), unix.O_RDONLY|unix.O_DIRECT|unix.O_CLOEXEC, 0)
-					if probeFD >= 0 {
-						_ = unix.Close(probeFD)
-					}
-					assert.ErrorIs(t, perr, unix.EINVAL)
-					_, statErr := os.Lstat(filepath.Join(ov.upper, tc.name))
-					assert.ErrorIs(t, statErr, os.ErrNotExist, "%s should remain uncopied in lowerdir", tc.name)
-					return
-				}
-				if !assert.NoError(t, err) {
-					t.FailNow()
-				}
-
-				for _, pass := range []string{"warm", "after-drop-caches"} {
-					if pass == "after-drop-caches" {
-						fstest.DropCaches(t, "3")
-					}
-					// Read across multiple 64 KiB big-pcluster boundaries.
-					for _, off := range []int{0, 4096, 60 * 1024, 64 * 1024, 124 * 1024, len(tc.want) - len(buf)} {
-						n, rerr := unix.Pread(fd, buf, int64(off))
-						if !assert.NoError(t, rerr, "%s (%s) at off %d", tc.name, pass, off) ||
-							!assert.Equal(t, len(buf), n) {
-							_ = unix.Close(fd)
-							t.FailNow()
-						}
-						assert.True(t, bytes.Equal(tc.want[off:off+n], buf[:n]), "%s (%s) mismatch at off %d", tc.name, pass, off)
-					}
-				}
-				assert.NoError(t, unix.Close(fd))
-
-				// O_RDONLY | O_DIRECT must NOT trigger copy-up into upperdir.
-				_, statErr := os.Lstat(filepath.Join(ov.upper, tc.name))
-				assert.ErrorIs(t, statErr, os.ErrNotExist, "%s should remain uncopied in lowerdir", tc.name)
+				assertOverlayReadOnlyDirectIO(
+					t, ov, lowerDir, tc.name, tc.want,
+					[]int{0, 4096, 60 * 1024, 64 * 1024, 124 * 1024, len(tc.want) - 16*1024},
+					isKernelEROFS,
+				)
 			})
 		}
 	})
@@ -625,27 +591,11 @@ func runOverlayReadWrite(t *testing.T, lower overlayLower) {
 		uncompLower := lower.mount(t, img)
 		ov := mountOverlayWith(t, []string{uncompLower}, "ext4", "index=off")
 
-		buf := fstest.AlignedBuffer(t, 16*1024)
-		fd, err := unix.Open(filepath.Join(ov.merged, "dio_plain.bin"), unix.O_RDONLY|unix.O_DIRECT|unix.O_CLOEXEC, 0)
-		if !assert.NoError(t, err) {
-			t.FailNow()
-		}
-		defer func() { _ = unix.Close(fd) }()
-
-		for _, pass := range []string{"warm", "after-drop-caches"} {
-			if pass == "after-drop-caches" {
-				fstest.DropCaches(t, "3")
-			}
-			for _, off := range []int{0, 4096, 64 * 1024, len(randBig) - len(buf)} {
-				n, rerr := unix.Pread(fd, buf, int64(off))
-				if !assert.NoError(t, rerr, "%s at off %d", pass, off) || !assert.Equal(t, len(buf), n) {
-					t.FailNow()
-				}
-				assert.True(t, bytes.Equal(randBig[off:off+n], buf[:n]), "%s mismatch at off %d", pass, off)
-			}
-		}
-		_, statErr := os.Lstat(filepath.Join(ov.upper, "dio_plain.bin"))
-		assert.ErrorIs(t, statErr, os.ErrNotExist, "O_RDONLY|O_DIRECT on uncompressed lower must not copy up")
+		assertOverlayReadOnlyDirectIO(
+			t, ov, uncompLower, "dio_plain.bin", randBig,
+			[]int{0, 4096, 64 * 1024, len(randBig) - 16*1024},
+			false,
+		)
 	})
 
 	t.Run("ZeroCopyFromCompressedLowerToUpper", func(t *testing.T) {

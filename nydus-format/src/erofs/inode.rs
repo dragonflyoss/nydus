@@ -699,6 +699,28 @@ impl XattrEntry {
         }
     }
 
+    /// Sorts xattr entries into canonical EROFS order `(name_index, suffix)`
+    /// for deterministic bootstraps.
+    pub fn sort_entries(entries: &mut [Self]) {
+        entries.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
+    }
+
+    /// Creates a POSIX ACL xattr entry (`EROFS_XATTR_INDEX_POSIX_ACL_ACCESS`
+    /// or `EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT`).
+    pub fn posix_acl(name_index: u8, value: Vec<u8>) -> Self {
+        Self {
+            name_index,
+            suffix: Vec::new(),
+            value,
+        }
+    }
+
+    /// Whether the entry is the exact POSIX ACL xattr with `name_index`
+    /// (`EROFS_XATTR_INDEX_POSIX_ACL_ACCESS` or `DEFAULT`, empty suffix).
+    pub fn is_posix_acl(&self, name_index: u8) -> bool {
+        self.name_index == name_index && self.suffix.is_empty()
+    }
+
     /// Creates a nydus internal xattr (`trusted.nydus.<key>`) with `value`.
     pub fn new_nydus(key: &[u8], value: impl Into<Vec<u8>>) -> Self {
         Self {
@@ -762,10 +784,30 @@ impl XattrEntry {
         self.nydus_key() == Some(NYDUS_XATTR_TAR_ORDER)
     }
 
+    /// If the entry is the per-layer tar arrival order marker
+    /// (`trusted.nydus.tar.order`), returns its 32-bit little-endian order.
+    pub fn nydus_tar_order(&self) -> Option<u32> {
+        self.is_nydus_tar_order()
+            .then(|| {
+                self.value
+                    .as_slice()
+                    .try_into()
+                    .ok()
+                    .map(u32::from_le_bytes)
+            })
+            .flatten()
+    }
+
     /// Whether the entry is the cross-directory hardlink creation parent
     /// marker (`trusted.nydus.link.origin`).
     pub fn is_nydus_link_origin(&self) -> bool {
         self.nydus_key() == Some(NYDUS_XATTR_LINK_ORIGIN)
+    }
+
+    /// If the entry is the cross-directory hardlink creation parent marker
+    /// (`trusted.nydus.link.origin`), returns the encoded parent path bytes.
+    pub fn nydus_link_origin(&self) -> Option<&[u8]> {
+        self.is_nydus_link_origin().then_some(self.value.as_slice())
     }
 
     /// If the entry is the explicit POSIX ACL clear marker

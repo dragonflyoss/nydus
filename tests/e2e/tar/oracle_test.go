@@ -100,9 +100,9 @@ func overlayOracle(t *testing.T, work string, layers [][]byte) (string, map[fste
 	return mnt, exempt, nil
 }
 
-// buildMergedImage builds every layer with layout into its own directory,
-// collects the blobs into one store and merges them in order.
-func buildMergedImage(t *testing.T, work string, layout fixture.Layout, layers [][]byte) fixture.Image {
+// buildLayerBlobs builds every tar layer with layout into its own directory
+// and collects the resulting blobs (and `.blob.meta` sidecars) into one store.
+func buildLayerBlobs(t *testing.T, work string, layout fixture.Layout, layers [][]byte) (string, []string) {
 	t.Helper()
 	blobDir := filepath.Join(work, "blobs")
 	if !assert.NoError(t, os.MkdirAll(blobDir, 0o755)) {
@@ -125,6 +125,14 @@ func buildMergedImage(t *testing.T, work string, layout fixture.Layout, layers [
 		}
 		blobs = append(blobs, dst)
 	}
+	return blobDir, blobs
+}
+
+// buildMergedImage builds every layer with layout into its own directory,
+// collects the blobs into one store and merges them in order.
+func buildMergedImage(t *testing.T, work string, layout fixture.Layout, layers [][]byte) fixture.Image {
+	t.Helper()
+	blobDir, blobs := buildLayerBlobs(t, work, layout, layers)
 	merged := filepath.Join(work, "merged.boot")
 	env.Run(t, env.Nydus(t), append([]string{"merge", "--bootstrap", merged}, blobs...)...)
 	return fixture.Image{Layout: layout, Bootstrap: merged, BlobDir: blobDir, Blobs: blobs, Merged: true}

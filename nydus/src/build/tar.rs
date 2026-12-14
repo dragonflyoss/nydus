@@ -54,7 +54,7 @@ impl CompactXattrs {
         let vec = self.0.get_or_insert_with(Box::default);
         vec.retain(|e| (e.name_index, &e.suffix) != (entry.name_index, &entry.suffix));
         vec.push(entry);
-        vec.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
+        XattrEntry::sort_entries(vec);
     }
 }
 
@@ -214,6 +214,17 @@ fn default_acl_of(node: &TarNode) -> Option<&[u8]> {
     norm::find_acl(node.xattrs.as_slice(), EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT)
 }
 
+fn set_acl_inherited_mask(xattrs: &mut Vec<XattrEntry>, inherited: u8) {
+    if inherited != 0 {
+        xattrs.retain(|e| e.nydus_acl_inherited_mask().is_none());
+        xattrs.push(XattrEntry::new_nydus(
+            NYDUS_XATTR_ACL_INHERITED,
+            [inherited],
+        ));
+    }
+    XattrEntry::sort_entries(xattrs);
+}
+
 /// Applies Linux default ACL inheritance from `parent_default_acl` onto a
 /// newly created node's `xattrs`, recording which ACLs were synthesized in
 /// `trusted.nydus.acl.inherited` so `nydus merge` recomputes multi-layer
@@ -233,14 +244,7 @@ fn apply_inherited_acls_tar(
         .find_map(XattrEntry::nydus_acl_inherited_mask)
         .unwrap_or(0);
     inherited |= norm::apply_inherited_acls(xattrs, parent_default_acl, mode, is_dir, acl_clear);
-    if inherited != 0 {
-        xattrs.retain(|e| e.nydus_acl_inherited_mask().is_none());
-        xattrs.push(XattrEntry::new_nydus(
-            NYDUS_XATTR_ACL_INHERITED,
-            [inherited],
-        ));
-    }
-    xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
+    set_acl_inherited_mask(xattrs, inherited);
 }
 
 /// Preserves previously inherited POSIX ACLs when an existing same-layer
@@ -268,11 +272,10 @@ fn preserve_inherited_dir_acls_tar(xattrs: &mut Vec<XattrEntry>, prev: &[XattrEn
         && norm::find_acl(xattrs, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT).is_none()
     {
         if let Some(val) = norm::find_acl(prev, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT) {
-            xattrs.push(XattrEntry {
-                name_index: EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT,
-                suffix: Vec::new(),
-                value: val.to_vec(),
-            });
+            xattrs.push(XattrEntry::posix_acl(
+                EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT,
+                val.to_vec(),
+            ));
             inherited |= NYDUS_ACL_INHERITED_DEFAULT;
         }
     }
@@ -283,23 +286,15 @@ fn preserve_inherited_dir_acls_tar(xattrs: &mut Vec<XattrEntry>, prev: &[XattrEn
         if let Some(val) = norm::find_acl(prev, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS) {
             if let norm::PosixAccessAcl::Extended(updated) = norm::chmod_posix_access_acl(val, mode)
             {
-                xattrs.push(XattrEntry {
-                    name_index: EROFS_XATTR_INDEX_POSIX_ACL_ACCESS,
-                    suffix: Vec::new(),
-                    value: updated,
-                });
+                xattrs.push(XattrEntry::posix_acl(
+                    EROFS_XATTR_INDEX_POSIX_ACL_ACCESS,
+                    updated,
+                ));
                 inherited |= NYDUS_ACL_INHERITED_ACCESS;
             }
         }
     }
-    if inherited != 0 {
-        xattrs.retain(|e| e.nydus_acl_inherited_mask().is_none());
-        xattrs.push(XattrEntry::new_nydus(
-            NYDUS_XATTR_ACL_INHERITED,
-            [inherited],
-        ));
-    }
-    xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
+    set_acl_inherited_mask(xattrs, inherited);
 }
 
 /// Walks (creating implicit directories) down to the directory that will
@@ -406,7 +401,7 @@ fn erofs_xattrs(xattrs: norm::Xattrs, mode: u16) -> Vec<XattrEntry> {
     if acl_clear != 0 {
         entries.push(XattrEntry::new_nydus(NYDUS_XATTR_ACL_CLEAR, [acl_clear]));
     }
-    entries.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
+    XattrEntry::sort_entries(&mut entries);
     entries
 }
 
@@ -772,7 +767,7 @@ fn apply_member<W: Write>(
             added = true;
         }
         if added {
-            xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
+            XattrEntry::sort_entries(&mut xattrs);
         }
     }
     let (name, parent_comps) = path
@@ -884,7 +879,6 @@ fn apply_member<W: Write>(
             }
             if is_implicit {
                 xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, b"1"));
-                xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
                 order_tracker.record_implicit(&path, seq);
             } else if was_implicit_or_promoted {
                 let implicit_seq = order_tracker.record_promoted(&path, seq);
@@ -892,13 +886,11 @@ fn apply_member<W: Write>(
                     NYDUS_XATTR_DIR_PROMOTED,
                     implicit_seq.to_le_bytes(),
                 ));
-                xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
             } else {
-                if preserve_whiteout {
-                    xattrs
-                        .sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
-                }
                 order_tracker.record(&path, seq);
+            }
+            if preserve_whiteout || is_implicit || was_implicit_or_promoted {
+                XattrEntry::sort_entries(&mut xattrs);
             }
             dir.xattrs = xattrs.into();
             return Ok(());
@@ -981,7 +973,7 @@ fn apply_member<W: Write>(
                 .unwrap_or(0);
             let new_has_access_acl = xattrs
                 .iter()
-                .any(|e| e.name_index == EROFS_XATTR_INDEX_POSIX_ACL_ACCESS && e.suffix.is_empty());
+                .any(|e| e.is_posix_acl(EROFS_XATTR_INDEX_POSIX_ACL_ACCESS));
             let mut merged_acl_clear = target_xattrs
                 .iter()
                 .find_map(XattrEntry::nydus_acl_clear_mask)
@@ -1005,7 +997,7 @@ fn apply_member<W: Write>(
                     && x.nydus_acl_inherited_mask().is_none()
                     && !x.is_nydus_gid_inherit()
                     && !(new_acl_clear & NYDUS_ACL_CLEAR_ACCESS != 0
-                        && key == (EROFS_XATTR_INDEX_POSIX_ACL_ACCESS, &[][..]))
+                        && x.is_posix_acl(EROFS_XATTR_INDEX_POSIX_ACL_ACCESS))
                     && !xattrs
                         .iter()
                         .any(|new| key == (new.name_index, new.suffix.as_slice()))
@@ -1037,13 +1029,7 @@ fn apply_member<W: Write>(
                     [merged_acl_clear],
                 ));
             }
-            if merged_acl_inherited != 0 {
-                target_xattrs.push(XattrEntry::new_nydus(
-                    NYDUS_XATTR_ACL_INHERITED,
-                    [merged_acl_inherited],
-                ));
-            }
-            target_xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
+            set_acl_inherited_mask(&mut target_xattrs, merged_acl_inherited);
             groups.meta.insert(
                 group,
                 LinkMeta {

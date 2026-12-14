@@ -30,9 +30,9 @@ func WriteBootstrapTar(tw *tar.Writer, bootstrapData []byte, blobMetas []BlobMet
 	return WriteBootstrapTarFromReader(tw, bytes.NewReader(bootstrapData), int64(len(bootstrapData)), blobMetas, appendFiles)
 }
 
-// WriteBootstrapTarFromReader streams exactly size bootstrap bytes into the
-// same archive layout. The caller owns the reader and tar writer.
-func WriteBootstrapTarFromReader(tw *tar.Writer, bootstrap io.Reader, size int64, blobMetas []BlobMetaFile, appendFiles []AppendFile) error {
+// validateBootstrapTarEntries validates entry names, rejects colliding paths,
+// and deduplicates identical blob meta entries while rejecting conflicts.
+func validateBootstrapTarEntries(blobMetas []BlobMetaFile, appendFiles []AppendFile) ([]BlobMetaFile, error) {
 	usedPaths := map[string]struct{}{
 		"image":                  {},
 		BootstrapFileNameInLayer: {},
@@ -41,17 +41,17 @@ func WriteBootstrapTarFromReader(tw *tar.Writer, bootstrap io.Reader, size int64
 	uniqueMetas := make([]BlobMetaFile, 0, len(blobMetas))
 	for _, meta := range blobMetas {
 		if err := validateBootstrapEntryName(meta.Name); err != nil {
-			return err
+			return nil, err
 		}
 		if prev, exists := seenMetas[meta.Name]; exists {
 			if !bytes.Equal(prev, meta.Data) {
-				return errors.Errorf("conflicting duplicate blob meta %s", meta.Name)
+				return nil, errors.Errorf("conflicting duplicate blob meta %s", meta.Name)
 			}
 			continue
 		}
 		entryPath := BlobMetaDirInLayer + "/" + meta.Name
 		if _, exists := usedPaths[entryPath]; exists {
-			return errors.Errorf("duplicate bootstrap tar entry %s", entryPath)
+			return nil, errors.Errorf("duplicate bootstrap tar entry %s", entryPath)
 		}
 		usedPaths[entryPath] = struct{}{}
 		seenMetas[meta.Name] = meta.Data
@@ -59,13 +59,23 @@ func WriteBootstrapTarFromReader(tw *tar.Writer, bootstrap io.Reader, size int64
 	}
 	for _, f := range appendFiles {
 		if err := validateBootstrapEntryName(f.Name); err != nil {
-			return err
+			return nil, err
 		}
 		entryPath := "image/" + f.Name
 		if _, exists := usedPaths[entryPath]; exists {
-			return errors.Errorf("duplicate bootstrap tar entry %s", entryPath)
+			return nil, errors.Errorf("duplicate bootstrap tar entry %s", entryPath)
 		}
 		usedPaths[entryPath] = struct{}{}
+	}
+	return uniqueMetas, nil
+}
+
+// WriteBootstrapTarFromReader streams exactly size bootstrap bytes into the
+// same archive layout. The caller owns the reader and tar writer.
+func WriteBootstrapTarFromReader(tw *tar.Writer, bootstrap io.Reader, size int64, blobMetas []BlobMetaFile, appendFiles []AppendFile) error {
+	uniqueMetas, err := validateBootstrapTarEntries(blobMetas, appendFiles)
+	if err != nil {
+		return err
 	}
 
 	if err := tw.WriteHeader(&tar.Header{

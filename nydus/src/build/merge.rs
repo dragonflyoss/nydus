@@ -154,6 +154,27 @@ struct MkparentCopyUp {
 }
 
 impl MergeLayer {
+    fn new(
+        layer_id: u32,
+        reader: ErofsReader,
+        local_to_global: HashMap<u16, u16>,
+        deduplicated_chunks: HashMap<u64, ErofsChunkAddr>,
+        z: Option<ZRelocation>,
+    ) -> Self {
+        let epoch = reader.superblock().epoch();
+        let fixed_nsec = reader.superblock().fixed_nsec();
+        Self {
+            layer_id,
+            reader,
+            epoch,
+            fixed_nsec,
+            local_to_global,
+            deduplicated_chunks,
+            z,
+            mkparent_dir_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
     fn read_inode(&self, nid: u64) -> Result<ErofsInode<'_>> {
         self.reader
             .inode(nid)
@@ -190,6 +211,24 @@ impl MergeLayer {
             .read_xattrs(nid, &inode)?
             .iter()
             .any(XattrEntry::is_nydus_dir_whiteout))
+    }
+
+    /// If `entry` is an implicit whiteout-named directory carrying
+    /// `trusted.nydus.dir.whiteout` (meaning the layer contained both a
+    /// whiteout/opaque event and children under that name), returns the
+    /// whiteout/opaque event it represents alongside the visible directory.
+    fn dir_whiteout_event<'a>(
+        &self,
+        entry: &'a RawDirEntry,
+        spec: WhiteoutSpec,
+    ) -> Result<Option<DirEntryKind<'a>>> {
+        if entry.file_type == EROFS_FT_DIR
+            && spec.has_whiteout_prefix(&entry.name)
+            && self.is_dir_whiteout(entry.nid)?
+        {
+            return Ok(Some(spec.classify(entry, true)));
+        }
+        Ok(None)
     }
 
     /// Classifies one directory entry from this layer. Explicit empty
@@ -242,14 +281,9 @@ impl MergeLayer {
         let mut entries = HashMap::with_capacity(raw.len());
         let mut whiteouts = HashSet::new();
         for entry in raw.iter().filter(|e| is_named_dir_entry(e)) {
-            if entry.file_type == EROFS_FT_DIR
-                && spec.has_whiteout_prefix(&entry.name)
-                && self.is_dir_whiteout(entry.nid)?
-            {
-                if entry.name != OCI_OPAQUE_MARKER {
-                    if let Some(target) = entry.name.strip_prefix(OCI_WHITEOUT_PREFIX) {
-                        whiteouts.insert(target.into());
-                    }
+            if let Some(event) = self.dir_whiteout_event(entry, spec)? {
+                if let DirEntryKind::Whiteout(target) = event {
+                    whiteouts.insert(target.into());
                 }
                 entries.insert(entry.name.as_slice().into(), (entry.file_type, entry.nid));
                 continue;
@@ -493,24 +527,46 @@ struct DirInheritancePoint {
 #[derive(Clone, Default)]
 struct DirInheritanceTimeline(std::rc::Rc<[DirInheritancePoint]>);
 
+/// Per-layer internal merge hints decoded in a single pass from an inode's
+/// `trusted.nydus.*` xattrs.
+#[derive(Default)]
+struct MergeXattrHints {
+    tar_order: Option<u32>,
+    is_implicit: bool,
+    promoted_order: Option<u32>,
+    acl_clear: u8,
+    inherit_uid: bool,
+    inherit_gid: bool,
+    link_origin: Option<Vec<u8>>,
+}
+
+impl MergeXattrHints {
+    fn from_xattrs(xattrs: &[XattrEntry]) -> Self {
+        let mut hints = Self::default();
+        for entry in xattrs {
+            if let Some(order) = entry.nydus_tar_order() {
+                hints.tar_order = Some(order);
+            } else if entry.is_nydus_dir_implicit() {
+                hints.is_implicit = true;
+            } else if let Some(order) = entry.nydus_dir_promoted_order() {
+                hints.promoted_order = Some(order);
+            } else if let Some(mask) = entry.nydus_acl_clear_mask() {
+                hints.acl_clear = mask;
+            } else if entry.is_nydus_uid_inherit() {
+                hints.inherit_uid = true;
+            } else if entry.is_nydus_gid_inherit() {
+                hints.inherit_gid = true;
+            } else if let Some(origin) = entry.nydus_link_origin() {
+                hints.link_origin = Some(origin.to_vec());
+            }
+        }
+        hints
+    }
+}
+
 impl DirInheritanceTimeline {
     fn from_points(points: Vec<DirInheritancePoint>) -> Self {
         Self(std::rc::Rc::from(points))
-    }
-
-    fn xattr_tar_order(xattrs: &[XattrEntry]) -> Option<u32> {
-        xattrs
-            .iter()
-            .find(|entry| entry.is_nydus_tar_order())
-            .and_then(|entry| entry.value.as_slice().try_into().ok())
-            .map(u32::from_le_bytes)
-    }
-
-    fn xattr_link_origin(xattrs: &[XattrEntry]) -> Option<&[u8]> {
-        xattrs
-            .iter()
-            .find(|entry| entry.is_nydus_link_origin())
-            .map(|entry| entry.value.as_slice())
     }
 
     fn at(&self, layer_index: usize, order: Option<u32>) -> Option<&DirInheritancePoint> {
@@ -592,11 +648,9 @@ impl<'a> KWayNode<'a> {
         if inherited != 0 {
             xattrs.retain(|e| {
                 let drop_access = inherited & NYDUS_ACL_INHERITED_ACCESS != 0
-                    && e.name_index == EROFS_XATTR_INDEX_POSIX_ACL_ACCESS
-                    && e.suffix.is_empty();
+                    && e.is_posix_acl(EROFS_XATTR_INDEX_POSIX_ACL_ACCESS);
                 let drop_default = inherited & NYDUS_ACL_INHERITED_DEFAULT != 0
-                    && e.name_index == EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT
-                    && e.suffix.is_empty();
+                    && e.is_posix_acl(EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT);
                 !(drop_access || drop_default)
             });
         }
@@ -694,14 +748,13 @@ impl<'a> KWayNode<'a> {
         let mut merged: Vec<XattrEntry> = base_xattrs
             .into_iter()
             .filter(|entry| {
-                !entry.is_nydus_merge_internal()
-                    && entry.name_index != EROFS_XATTR_INDEX_TRUSTED
-                    && !(acl_clear & NYDUS_ACL_CLEAR_ACCESS != 0
-                        && entry.name_index == EROFS_XATTR_INDEX_POSIX_ACL_ACCESS
-                        && entry.suffix.is_empty())
-                    && !(acl_clear & NYDUS_ACL_CLEAR_DEFAULT != 0
-                        && entry.name_index == EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT
-                        && entry.suffix.is_empty())
+                let drop = entry.is_nydus_merge_internal()
+                    || entry.name_index == EROFS_XATTR_INDEX_TRUSTED
+                    || (acl_clear & NYDUS_ACL_CLEAR_ACCESS != 0
+                        && entry.is_posix_acl(EROFS_XATTR_INDEX_POSIX_ACL_ACCESS))
+                    || (acl_clear & NYDUS_ACL_CLEAR_DEFAULT != 0
+                        && entry.is_posix_acl(EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT));
+                !drop
             })
             .collect();
         for entry in header_xattrs {
@@ -836,7 +889,7 @@ impl<'a> KWayNode<'a> {
         //   surviving POSIX access ACL.
         let mut chosen: Option<(usize, &'a MergeLayer, ErofsInode<'a>)> = None;
         let mut fallback: Option<(usize, &'a MergeLayer, ErofsInode<'a>)> = None;
-        let mut copy_up_meta: Option<(u16, u32, u32)> = None;
+        let mut has_copy_up = false;
         let mut cur_xattrs: Vec<XattrEntry> = Vec::new();
         let mut cur_mode: u16 = 0o040755;
         let mut cur_uid: u32 = 0;
@@ -847,27 +900,22 @@ impl<'a> KWayNode<'a> {
 
         for (pos, &(layer_index, nid)) in variants.iter().enumerate() {
             let (layer, inode, xattrs) = self.read_variant(layer_index, nid)?;
-            let order = DirInheritanceTimeline::xattr_tar_order(&xattrs);
-            let is_implicit = xattrs.iter().any(XattrEntry::is_nydus_dir_implicit);
-            let promoted_order = xattrs.iter().find_map(XattrEntry::nydus_dir_promoted_order);
-            let acl_clear = xattrs
-                .iter()
-                .find_map(XattrEntry::nydus_acl_clear_mask)
-                .unwrap_or(0);
-            let inherit_uid = xattrs.iter().any(XattrEntry::is_nydus_uid_inherit);
-            let inherit_gid = xattrs.iter().any(XattrEntry::is_nydus_gid_inherit);
+            let hints = MergeXattrHints::from_xattrs(&xattrs);
+            let order = hints.tar_order;
+            let promoted_order = hints.promoted_order;
+            let acl_clear = hints.acl_clear;
             if pos == 0 {
                 creating_order = promoted_order.or(order);
                 cur_mode = inode.mode();
                 cur_uid = inode.uid();
                 cur_gid = inode.gid();
-                if creating_layer > 0 && (is_implicit || promoted_order.is_some()) {
+                if creating_layer > 0 && (hints.is_implicit || promoted_order.is_some()) {
                     if let Some(cu) = self.mkparent_copy_up(&self.path, creating_layer)? {
                         cur_mode = cu.mode;
                         cur_uid = cu.uid;
                         cur_gid = cu.gid;
                         cur_xattrs = cu.xattrs;
-                        copy_up_meta = Some((cu.mode, cu.uid, cu.gid));
+                        has_copy_up = true;
                         let default_acl =
                             find_acl(&cur_xattrs, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT)
                                 .map(Vec::from);
@@ -882,8 +930,8 @@ impl<'a> KWayNode<'a> {
                     }
                 }
             }
-            if is_implicit {
-                if pos == 0 && copy_up_meta.is_none() && cur_gid == 0 {
+            if hints.is_implicit {
+                if pos == 0 && !has_copy_up && cur_gid == 0 {
                     if let Some(inherited_gid) = self
                         .parent_inheritance
                         .setgid_gid_at(creating_layer, creating_order)
@@ -913,11 +961,12 @@ impl<'a> KWayNode<'a> {
             } else {
                 cur_mode = inode.mode();
                 let mkdir_order = promoted_order.or(order);
+                let promoted_over_lower = promoted_order.is_some() && (pos > 0 || has_copy_up);
                 let header_xattrs: Vec<XattrEntry> = xattrs
                     .into_iter()
                     .filter(|entry| !entry.is_nydus_merge_internal())
                     .collect();
-                if promoted_order.is_some() && (pos > 0 || copy_up_meta.is_some()) {
+                if promoted_over_lower {
                     // Earlier descendant in this layer ran mkparent at
                     // `mkdir_order`, then the late explicit header applied
                     // lsetxattr + lchmod onto the upper dir.
@@ -962,16 +1011,13 @@ impl<'a> KWayNode<'a> {
                     // ACLs are folded into mode bits).
                     chmod_access_acl_xattrs(&mut cur_xattrs, cur_mode);
                 }
-                cur_uid = if inherit_uid
-                    && promoted_order.is_some()
-                    && (pos > 0 || copy_up_meta.is_some())
-                {
+                cur_uid = if hints.inherit_uid && promoted_over_lower {
                     cur_uid
                 } else {
                     inode.uid()
                 };
-                cur_gid = if inherit_gid {
-                    if promoted_order.is_some() && (pos > 0 || copy_up_meta.is_some()) {
+                cur_gid = if hints.inherit_gid {
+                    if promoted_over_lower {
                         cur_gid
                     } else {
                         self.parent_inheritance
@@ -993,29 +1039,19 @@ impl<'a> KWayNode<'a> {
             }
         }
 
-        let is_all_implicit = chosen.is_none();
         let (_chosen_layer, layer, inode) = match chosen {
             Some(chosen) => chosen,
             None => fallback.expect("a non-empty directory variant list always resolves an inode"),
         };
-        let (mode, uid, gid) = if is_all_implicit {
-            if let Some((cu_mode, cu_uid, cu_gid)) = copy_up_meta {
-                (cu_mode, cu_uid, cu_gid)
-            } else {
-                (cur_mode, cur_uid, cur_gid)
-            }
-        } else {
-            (cur_mode, cur_uid, cur_gid)
-        };
         self.resolved_inheritance = Some(DirInheritanceTimeline::from_points(timeline));
 
         cur_xattrs.retain(|entry| !entry.is_nydus_merge_internal());
-        cur_xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
+        XattrEntry::sort_entries(&mut cur_xattrs);
 
         Ok(NodeAttrs {
-            mode,
-            uid,
-            gid,
+            mode: cur_mode,
+            uid: cur_uid,
+            gid: cur_gid,
             size: inode.size(),
             mtime: inode.mtime(layer.epoch),
             mtime_nsec: inode.mtime_nsec(layer.fixed_nsec),
@@ -1035,12 +1071,11 @@ impl TreeNode<()> for KWayNode<'_> {
         let (layer_index, nid) = self.variants.top();
         let (layer, inode, mut xattrs) = self.read_variant_raw(layer_index, nid)?;
         let mode = inode.mode();
-        let order = DirInheritanceTimeline::xattr_tar_order(&xattrs);
-        let acl_clear = xattrs
-            .iter()
-            .find_map(XattrEntry::nydus_acl_clear_mask)
-            .unwrap_or(0);
-        let inherit_gid = xattrs.iter().any(XattrEntry::is_nydus_gid_inherit);
+        let hints = MergeXattrHints::from_xattrs(&xattrs);
+        let order = hints.tar_order;
+        let acl_clear = hints.acl_clear;
+        let inherit_gid = hints.inherit_gid;
+        let link_origin = hints.link_origin;
 
         // On layer 0 there are no lower layers, so `tar_normalize` and `tar`
         // already resolved each non-directory inode's creation-time `setgid`
@@ -1049,9 +1084,7 @@ impl TreeNode<()> for KWayNode<'_> {
         if layer_index == 0 {
             if inode.file_type() != EROFS_FT_SYMLINK {
                 if acl_clear & NYDUS_ACL_CLEAR_ACCESS != 0 {
-                    xattrs.retain(|e| {
-                        !(e.name_index == EROFS_XATTR_INDEX_POSIX_ACL_ACCESS && e.suffix.is_empty())
-                    });
+                    xattrs.retain(|e| !e.is_posix_acl(EROFS_XATTR_INDEX_POSIX_ACL_ACCESS));
                 } else {
                     chmod_access_acl_xattrs(&mut xattrs, mode);
                 }
@@ -1063,7 +1096,7 @@ impl TreeNode<()> for KWayNode<'_> {
                     && acl_clear & NYDUS_ACL_CLEAR_ACCESS == 0
                     && find_acl(&xattrs, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS).is_none())
             {
-                if let Some(origin) = DirInheritanceTimeline::xattr_link_origin(&xattrs) {
+                if let Some(origin) = link_origin {
                     let comps: Vec<Vec<u8>> = origin
                         .split(|&b| b == b'/')
                         .filter(|c| !c.is_empty())
@@ -1087,9 +1120,7 @@ impl TreeNode<()> for KWayNode<'_> {
             }
             if inode.file_type() != EROFS_FT_SYMLINK {
                 if acl_clear & NYDUS_ACL_CLEAR_ACCESS != 0 {
-                    xattrs.retain(|e| {
-                        !(e.name_index == EROFS_XATTR_INDEX_POSIX_ACL_ACCESS && e.suffix.is_empty())
-                    });
+                    xattrs.retain(|e| !e.is_posix_acl(EROFS_XATTR_INDEX_POSIX_ACL_ACCESS));
                 } else if find_acl(&xattrs, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS).is_none() {
                     let parent_default_acl: Option<Vec<u8>> = match &origin_inheritance {
                         Some(origin) => origin.as_ref().and_then(|p| p.default_acl.clone()),
@@ -1107,7 +1138,7 @@ impl TreeNode<()> for KWayNode<'_> {
             }
         }
         xattrs.retain(|entry| !entry.is_nydus_merge_internal());
-        xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
+        XattrEntry::sort_entries(&mut xattrs);
         Ok(NodeAttrs {
             mode,
             uid: inode.uid(),
@@ -1293,17 +1324,13 @@ impl MergedDir {
         let mut regular = Vec::with_capacity(entries.len());
 
         for entry in entries.into_iter().filter(is_named_dir_entry) {
-            // An implicit whiteout-named directory carrying
-            // `trusted.nydus.dir.whiteout` represents BOTH a whiteout/opaque
-            // event AND a real directory (e.g. `.wh.foo/` + `.wh.foo/x`).
-            if entry.file_type == EROFS_FT_DIR
-                && spec.has_whiteout_prefix(&entry.name)
-                && layer.is_dir_whiteout(entry.nid)?
-            {
-                if entry.name == OCI_OPAQUE_MARKER {
-                    opaque = true;
-                } else if let Some(target) = entry.name.strip_prefix(OCI_WHITEOUT_PREFIX) {
-                    whited_out.insert(target.to_vec());
+            if let Some(event) = layer.dir_whiteout_event(&entry, spec)? {
+                match event {
+                    DirEntryKind::Opaque => opaque = true,
+                    DirEntryKind::Whiteout(target) => {
+                        whited_out.insert(target.to_vec());
+                    }
+                    DirEntryKind::Dot | DirEntryKind::Entry => {}
                 }
                 regular.push(entry);
                 continue;
@@ -1507,17 +1534,13 @@ pub fn merge_image(
             };
             (local_to_global, deduplicated_chunks)
         };
-
-        layers.push(MergeLayer {
-            layer_id: layer_id as u32,
-            epoch: reader.superblock().epoch(),
-            fixed_nsec: reader.superblock().fixed_nsec(),
-            deduplicated_chunks,
-            local_to_global,
+        layers.push(MergeLayer::new(
+            layer_id as u32,
             reader,
-            z: None,
-            mkparent_dir_cache: RefCell::new(HashMap::new()),
-        });
+            local_to_global,
+            deduplicated_chunks,
+            None,
+        ));
     }
 
     let root = KWayNode::root(&layers, whiteout_spec);
@@ -1710,16 +1733,13 @@ fn merge_z_image(
             new_mapped_blkaddr,
             packed_base,
         };
-        layers.push(MergeLayer {
-            layer_id: layer_id as u32,
-            epoch: reader.superblock().epoch(),
-            fixed_nsec: reader.superblock().fixed_nsec(),
-            deduplicated_chunks: HashMap::new(),
-            local_to_global: HashMap::new(),
+        layers.push(MergeLayer::new(
+            layer_id as u32,
             reader,
-            z: Some(z),
-            mkparent_dir_cache: RefCell::new(HashMap::new()),
-        });
+            HashMap::new(),
+            HashMap::new(),
+            Some(z),
+        ));
     }
 
     let root = KWayNode::root(&layers, whiteout_spec);
@@ -1789,20 +1809,17 @@ pub(crate) fn rewrite_bootstrap_with_ondemand_blob(
         .map(|info| (info.blob_index, info.blob_index))
         .collect();
     let z_cfgs = reader.z_compr_cfgs()?;
-    let layers = [MergeLayer {
-        layer_id: 0,
-        epoch: reader.superblock().epoch(),
-        fixed_nsec: reader.superblock().fixed_nsec(),
-        deduplicated_chunks: HashMap::new(),
-        local_to_global: identity,
+    let layers = [MergeLayer::new(
+        0,
         reader,
-        z: z_cfgs.map(|_| ZRelocation {
+        identity,
+        HashMap::new(),
+        z_cfgs.map(|_| ZRelocation {
             old_mapped_blkaddr: 0,
             new_mapped_blkaddr: 0,
             packed_base: 0,
         }),
-        mkparent_dir_cache: RefCell::new(HashMap::new()),
-    }];
+    )];
     let root = KWayNode::root_for_rewrite(&layers);
 
     // `flatten_tree` always yields at least the root inode; children are
@@ -3000,18 +3017,13 @@ mod tests {
             &mut blob_indexes,
         )
         .unwrap();
-        let epoch = reader.superblock().epoch();
-        let fixed_nsec = reader.superblock().fixed_nsec();
-        let layers = [MergeLayer {
-            layer_id: 0,
-            epoch,
-            fixed_nsec,
-            deduplicated_chunks: HashMap::new(),
-            local_to_global,
+        let layers = [MergeLayer::new(
+            0,
             reader,
-            z: None,
-            mkparent_dir_cache: RefCell::new(HashMap::new()),
-        }];
+            local_to_global,
+            HashMap::new(),
+            None,
+        )];
         let root = KWayNode::root_for_rewrite(&layers);
         let mut merged = flatten_tree(root, &mut ()).unwrap();
 
@@ -3159,16 +3171,13 @@ mod tests {
         )
         .unwrap();
         let optimized = ErofsReader::open_metadata_only(&optimized_path).unwrap();
-        let optimized_layer = [MergeLayer {
-            layer_id: 0,
-            epoch: optimized.superblock().epoch(),
-            fixed_nsec: optimized.superblock().fixed_nsec(),
-            deduplicated_chunks: HashMap::new(),
-            local_to_global: [(1, 1), (2, 2)].into_iter().collect(),
-            reader: optimized,
-            z: None,
-            mkparent_dir_cache: RefCell::new(HashMap::new()),
-        }];
+        let optimized_layer = [MergeLayer::new(
+            0,
+            optimized,
+            [(1, 1), (2, 2)].into_iter().collect(),
+            HashMap::new(),
+            None,
+        )];
         let optimized_root = KWayNode::root(&optimized_layer, WhiteoutSpec::Oci);
         let optimized_inodes = flatten_tree(optimized_root, &mut ()).unwrap();
         assert_eq!(built.len(), optimized_inodes.len());
@@ -3245,16 +3254,13 @@ mod tests {
                 &mut blob_indexes,
             )
             .unwrap();
-            layers.push(MergeLayer {
-                layer_id: layer_id as u32,
-                epoch: reader.superblock().epoch(),
-                fixed_nsec: reader.superblock().fixed_nsec(),
-                deduplicated_chunks: HashMap::new(),
-                local_to_global,
+            layers.push(MergeLayer::new(
+                layer_id as u32,
                 reader,
-                z: None,
-                mkparent_dir_cache: RefCell::new(HashMap::new()),
-            });
+                local_to_global,
+                HashMap::new(),
+                None,
+            ));
         }
         let root = KWayNode::root_for_rewrite(&layers);
         let inodes = flatten_tree(root, &mut ()).unwrap();
@@ -3983,14 +3989,17 @@ mod tests {
             .collect()
     }
 
-    fn merge_to_bootstrap_bytes(sources: &[PathBuf], whiteout_spec: WhiteoutSpec) -> Result<Vec<u8>> {
+    fn merge_to_bootstrap_bytes(
+        sources: &[PathBuf],
+        whiteout_spec: WhiteoutSpec,
+    ) -> Result<Vec<u8>> {
         let mut bootstrap = Vec::new();
         merge_image(sources, whiteout_spec, &mut bootstrap)?;
         Ok(bootstrap)
     }
 
     fn open_merged(blob_dir: &Path, bootstrap: &Path, cache_name: &str) -> ErofsReader {
-        use nydus_backend::local::Local;
+        use nydus_backend::Local;
         use std::sync::Arc;
 
         ErofsReader::open_bootstrap(
@@ -4500,7 +4509,13 @@ mod tests {
             ],
         );
 
-        let (bootstrap, _) = merge_chunk_layers(dir.path(), &[l0, l1], ChunkDedup::Off, "whdir");
+        let bootstrap = dir.path().join("whdir.bootstrap");
+        merge_image(
+            &[l0, l1],
+            WhiteoutSpec::Oci,
+            &mut fs::File::create(&bootstrap).unwrap(),
+        )
+        .unwrap();
         let reader = open_merged(dir.path(), &bootstrap, "cache-whdir");
 
         assert!(lookup_path(&reader, &[b"foo"]).is_none());

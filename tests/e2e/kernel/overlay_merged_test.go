@@ -152,35 +152,11 @@ func TestMergedMultiLayerOverlay(t *testing.T) {
 				{name: "big_rand.bin", want: randBig},
 			} {
 				t.Run("DirectIO/"+tc.name, func(t *testing.T) {
-					buf := fstest.AlignedBuffer(t, 16*1024)
-					fd, oerr := unix.Open(filepath.Join(ov.merged, tc.name), unix.O_RDONLY|unix.O_DIRECT|unix.O_CLOEXEC, 0)
-					if isKernelEROFS && errors.Is(oerr, unix.EINVAL) {
-						// Kernel z_erofs has no a_ops->direct_IO on compressed inodes;
-						// assert the lower mount itself rejects O_DIRECT with EINVAL and
-						// that opening via overlay did not trigger a copy-up.
-						probeFD, perr := unix.Open(filepath.Join(lowerDir, tc.name), unix.O_RDONLY|unix.O_DIRECT|unix.O_CLOEXEC, 0)
-						if probeFD >= 0 {
-							_ = unix.Close(probeFD)
-						}
-						assert.ErrorIs(t, perr, unix.EINVAL)
-						_, stErr := os.Lstat(filepath.Join(ov.upper, tc.name))
-						assert.ErrorIs(t, stErr, os.ErrNotExist)
-						return
-					}
-					if !assert.NoError(t, oerr) {
-						t.FailNow()
-					}
-					fstest.DropCaches(t, "3")
-					for _, off := range []int{0, 60 * 1024, 64 * 1024, 128 * 1024} {
-						n, rerr := unix.Pread(fd, buf, int64(off))
-						if assert.NoError(t, rerr) && assert.Equal(t, len(buf), n) {
-							assert.True(t, bytes.Equal(tc.want[off:off+n], buf[:n]))
-						}
-					}
-					assert.NoError(t, unix.Close(fd))
-
-					_, stErr := os.Lstat(filepath.Join(ov.upper, tc.name))
-					assert.ErrorIs(t, stErr, os.ErrNotExist, "O_RDONLY|O_DIRECT must not copy up %s", tc.name)
+					assertOverlayReadOnlyDirectIO(
+						t, ov, lowerDir, tc.name, tc.want,
+						[]int{0, 60 * 1024, 64 * 1024, 128 * 1024},
+						isKernelEROFS,
+					)
 				})
 			}
 

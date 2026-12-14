@@ -13,7 +13,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
-	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
 )
 
@@ -1356,12 +1355,8 @@ func TestImplicitDirMergePerformance(t *testing.T) {
 	)
 	layout := randomMergeLayouts[2] // tar-zstd
 	work := env.WorkDir(t)
-	blobDir := filepath.Join(work, "blobs")
-	if !assert.NoError(t, os.MkdirAll(blobDir, 0o755)) {
-		t.FailNow()
-	}
 
-	blobs := make([]string, 0, numLayers)
+	layers := make([][]byte, 0, numLayers)
 	for i := range numLayers {
 		entries := make([]tarEntry, 0, filesPerLayer+newChains)
 		for j := range filesPerLayer {
@@ -1372,25 +1367,9 @@ func TestImplicitDirMergePerformance(t *testing.T) {
 				entries = append(entries, oracleReg(fmt.Sprintf("usr/lib/a/b/c/new%04d/d/e/f", k), "y"))
 			}
 		}
-		layerBytes := oracleLayer(t, entries...)
-		layerDir := filepath.Join(work, fmt.Sprintf("l%02d", i))
-		if !assert.NoError(t, os.MkdirAll(layerDir, 0o755)) {
-			t.FailNow()
-		}
-		b, _ := fixture.BuildTar(t, layerDir, filepath.Join(work, fmt.Sprintf("l%02d.boot", i)), strings.NewReader(string(layerBytes)), layout)
-		dst := filepath.Join(blobDir, filepath.Base(b))
-		if _, err := os.Stat(dst); os.IsNotExist(err) {
-			if !assert.NoError(t, os.Link(b, dst)) {
-				t.FailNow()
-			}
-			if fileExists(b + ".blob.meta") {
-				if !assert.NoError(t, os.Link(b+".blob.meta", dst+".blob.meta")) {
-					t.FailNow()
-				}
-			}
-		}
-		blobs = append(blobs, dst)
+		layers = append(layers, oracleLayer(t, entries...))
 	}
+	_, blobs := buildLayerBlobs(t, work, layout, layers)
 
 	merged := filepath.Join(work, "merged.boot")
 	start := time.Now()

@@ -1,6 +1,8 @@
 package kernel
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -219,6 +221,56 @@ func assertDirentInos(t *testing.T, dir string) {
 
 		assert.Equal(t, st.Ino, entry.Ino)
 	}
+}
+
+// assertOverlayReadOnlyDirectIO verifies O_RDONLY|O_DIRECT reads through an
+// OverlayFS mount against want at offsets (both warm and after drop_caches),
+// asserting that no copy-up occurs into ov.upper. When allowCompressedEINVAL
+// is true (kernel z_erofs compressed lower), EINVAL is accepted only if the
+// lower mount itself returns EINVAL and no copy-up happened.
+func assertOverlayReadOnlyDirectIO(
+	t *testing.T,
+	ov *overlayMount,
+	lowerDir string,
+	relPath string,
+	want []byte,
+	offsets []int,
+	allowCompressedEINVAL bool,
+) {
+	t.Helper()
+	buf := fstest.AlignedBuffer(t, 16*1024)
+	fd, err := unix.Open(filepath.Join(ov.merged, relPath), unix.O_RDONLY|unix.O_DIRECT|unix.O_CLOEXEC, 0)
+	if allowCompressedEINVAL && errors.Is(err, unix.EINVAL) {
+		probeFD, perr := unix.Open(filepath.Join(lowerDir, relPath), unix.O_RDONLY|unix.O_DIRECT|unix.O_CLOEXEC, 0)
+		if probeFD >= 0 {
+			_ = unix.Close(probeFD)
+		}
+		assert.ErrorIs(t, perr, unix.EINVAL)
+		_, stErr := os.Lstat(filepath.Join(ov.upper, relPath))
+		assert.ErrorIs(t, stErr, os.ErrNotExist, "%s should remain uncopied in lowerdir", relPath)
+		return
+	}
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+	defer func() { assert.NoError(t, unix.Close(fd)) }()
+
+	for _, pass := range []string{"warm", "after-drop-caches"} {
+		if pass == "after-drop-caches" {
+			fstest.DropCaches(t, "3")
+		}
+		for _, off := range offsets {
+			n, rerr := unix.Pread(fd, buf, int64(off))
+			if !assert.NoError(t, rerr, "%s (%s) at off %d", relPath, pass, off) ||
+				!assert.Equal(t, len(buf), n) {
+				t.FailNow()
+			}
+			assert.True(t, bytes.Equal(want[off:off+n], buf[:n]), "%s (%s) mismatch at off %d", relPath, pass, off)
+		}
+	}
+
+	_, stErr := os.Lstat(filepath.Join(ov.upper, relPath))
+	assert.ErrorIs(t, stErr, os.ErrNotExist, "O_RDONLY|O_DIRECT must not copy up %s", relPath)
 }
 
 func TestOverlayUpperReuse(t *testing.T) {

@@ -1406,7 +1406,7 @@ pub(super) fn resolve_root_path(
 pub(super) fn find_acl(xattrs: &[XattrEntry], name_index: u8) -> Option<&[u8]> {
     xattrs
         .iter()
-        .find(|e| e.name_index == name_index && e.suffix.is_empty())
+        .find(|e| e.is_posix_acl(name_index))
         .map(|e| e.value.as_slice())
 }
 
@@ -1416,7 +1416,7 @@ pub(super) fn find_acl(xattrs: &[XattrEntry], name_index: u8) -> Option<&[u8]> {
 pub(super) fn chmod_access_acl_xattrs(xattrs: &mut Vec<XattrEntry>, mode: u16) -> bool {
     let Some(idx) = xattrs
         .iter()
-        .position(|e| e.name_index == EROFS_XATTR_INDEX_POSIX_ACL_ACCESS && e.suffix.is_empty())
+        .position(|e| e.is_posix_acl(EROFS_XATTR_INDEX_POSIX_ACL_ACCESS))
     else {
         return false;
     };
@@ -1448,11 +1448,10 @@ pub(super) fn apply_inherited_acls(
         && acl_clear & NYDUS_ACL_CLEAR_DEFAULT == 0
         && find_acl(xattrs, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT).is_none()
     {
-        xattrs.push(XattrEntry {
-            name_index: EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT,
-            suffix: Vec::new(),
-            value: parent_default_acl.to_vec(),
-        });
+        xattrs.push(XattrEntry::posix_acl(
+            EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT,
+            parent_default_acl.to_vec(),
+        ));
         synthesized |= NYDUS_ACL_INHERITED_DEFAULT;
     }
     if acl_clear & NYDUS_ACL_CLEAR_ACCESS == 0
@@ -1461,11 +1460,10 @@ pub(super) fn apply_inherited_acls(
         if let PosixAccessAcl::Extended(access_acl) =
             chmod_posix_access_acl(parent_default_acl, mode)
         {
-            xattrs.push(XattrEntry {
-                name_index: EROFS_XATTR_INDEX_POSIX_ACL_ACCESS,
-                suffix: Vec::new(),
-                value: access_acl,
-            });
+            xattrs.push(XattrEntry::posix_acl(
+                EROFS_XATTR_INDEX_POSIX_ACL_ACCESS,
+                access_acl,
+            ));
             synthesized |= NYDUS_ACL_INHERITED_ACCESS;
         }
     }
