@@ -847,7 +847,9 @@ mod tests {
             ),
         ];
 
-        for ((username, password), initial, err, header, basic) in test_cases {
+        for (case, ((username, password), initial, err, header, basic)) in
+            test_cases.into_iter().enumerate()
+        {
             let authorizer = Authorizer::new(Some("YWxpY2U6c2VjcmV0"), None).unwrap();
             authorizer.state.write().authorization = Some(initial());
 
@@ -857,19 +859,19 @@ mod tests {
                     .err()
                     .map(|err| err.kind()),
                 err,
-                "{username}"
+                "case {case}"
             );
             let mut headers = HeaderMap::new();
             authorizer.authorize(&mut headers);
             assert_eq!(
                 headers.get(AUTHORIZATION),
                 header.map(HeaderValue::from_static).as_ref(),
-                "{username}"
+                "case {case}"
             );
             assert_eq!(
                 authorizer.state.read().basic_credentials.as_ref().unwrap(),
                 basic,
-                "{username}"
+                "case {case}"
             );
         }
     }

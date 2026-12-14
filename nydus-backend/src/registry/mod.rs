@@ -2436,7 +2436,8 @@ backend:
                 fetcher: Box::new(transport.clone()),
             };
 
-            registry.set_basic_auth("bob", "hunter2").unwrap();
+            let password = origin.addr.to_string();
+            registry.set_basic_auth("bob", &password).unwrap();
             let mut buf = vec![0u8; body.len()];
             match kind {
                 ReadKind::Ondemand => registry.get(&TEST_BLOB_ID, 0, buf.len()),
