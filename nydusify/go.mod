@@ -1,6 +1,6 @@
 module github.com/dragonflyoss/nydus/nydusify
 
-go 1.25.0
+go 1.26.0
 
 require (
 	d7y.io/api/v2 v2.3.15
@@ -21,7 +21,7 @@ require (
 	github.com/urfave/cli/v2 v2.27.7
 	golang.org/x/net v0.57.0
 	golang.org/x/sync v0.22.0
-	golang.org/x/sys v0.47.0
+	golang.org/x/sys v0.51.0
 	google.golang.org/grpc v1.84.0
 	gopkg.in/yaml.v3 v3.0.1
 )
