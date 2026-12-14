@@ -62,17 +62,7 @@ func metadata(t *testing.T, m *mounted) {
 			t.FailNow()
 		}
 
-		want := uint32(0o755)
-		if m.isKernelEROFS() {
-			var src unix.Stat_t
-			if !assert.NoError(t, unix.Stat(m.Image.Source, &src)) {
-				t.FailNow()
-			}
-
-			want = src.Mode & 0o7777
-		}
-
-		assert.Equal(t, want, st.Mode&0o7777)
+		assert.Equal(t, uint32(0o755), st.Mode&0o7777)
 	})
 
 	t.Run("RootMtimeIsDropped", func(t *testing.T) {

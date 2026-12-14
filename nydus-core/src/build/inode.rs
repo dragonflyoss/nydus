@@ -408,11 +408,13 @@ pub fn build_tree<W: Write>(
     let mut inodes = flatten_tree(FsTreeNode::new(source.to_path_buf())?, &mut ctx)?;
 
     // The root directory is created by whatever staged the layer, so its mtime
-    // is the moment of the build rather than anything about the content. Left
-    // alone it makes the bootstrap, and with it the layer digest, differ
-    // between two builds of the same source. nydus v2 drops it for the same
-    // reason.
+    // is the moment of the build and its mode is that tool's umask (e.g. 0700
+    // from `mktemp -d`), which would break reproducibility and lock non-root
+    // container users out of `/` on read-only kernel EROFS mounts. Normalize
+    // both to match `nydus build --source-type tar`, FUSE, and containerd's
+    // overlayfs snapshotter (`0755`, epoch mtime).
     if let Some(root) = inodes.first_mut() {
+        root.mode = 0o040755;
         root.mtime = 0;
         root.mtime_nsec = 0;
     }
@@ -1650,5 +1652,22 @@ mod tests {
         assert_eq!(icount(xattrs(last)).unwrap(), u16::MAX);
         let err = icount(xattrs(last + 1)).unwrap_err();
         assert!(err.to_string().contains("inline body"), "{err}");
+    }
+
+    #[test]
+    fn build_tree_normalizes_root_mode_to_0755() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("restricted-root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"ok").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut writer = BlobWriter::plain(Vec::new(), EROFS_BLOCK_SIZE);
+        let inodes = build_tree(&root, &mut writer, EROFS_BLOCK_SIZE, &HashSet::new()).unwrap();
+        assert_eq!(inodes[0].mode, 0o040755);
+        assert_eq!(inodes[0].mtime, 0);
+        assert_eq!(inodes[0].mtime_nsec, 0);
     }
 }
