@@ -113,6 +113,11 @@ pub(super) enum Kind {
     Restamp,
     /// Delete an earlier physical entry, not an entry in a lower snapshot.
     Remove,
+    /// Inert OCI whiteout or opaque marker (`.wh.*`) intercepted before file
+    /// creation, matching containerd's `convertWhiteout`. Carries no payload,
+    /// link target, xattrs, or directory restamp, and never enters the
+    /// normalizer's path-resolution tree.
+    Whiteout,
 }
 
 struct DirRestamp {
@@ -927,17 +932,6 @@ impl Tree {
     /// emit for it, none for one Apply ignores: the member itself, after
     /// any implicit directory `nydus build` would not create as Apply does.
     fn apply(&mut self, hdr: &Header) -> Result<Vec<Member>> {
-        let typeflag = match hdr.typeflag {
-            REG | DIR | SYMLINK | LINK | CHAR | BLOCK_DEV | FIFO | XGLOBAL => hdr.typeflag,
-            CONT | GNU_SPARSE => REG,
-            GNU_DUMPDIR => DIR,
-            other => {
-                return Err(Error::Unsupported(format!(
-                    "unsupported tar entry type {:?}",
-                    other as char
-                )))
-            }
-        };
         let name = clean(&hdr.name);
         let (parent_path, base) = split(&name);
         let parent_path = self.root_path(parent_path)?;
@@ -952,7 +946,7 @@ impl Tree {
         if rel.split(|&c| c == b'/').any(|c| c.len() > NAME_MAX) {
             return Err(invalid("name component too long"));
         }
-        let global = typeflag == XGLOBAL;
+        let global = hdr.typeflag == XGLOBAL;
         let (parent, mut out) = self.mkparent(&parent_path, global)?;
         validate_whiteout(&target)?;
 
@@ -978,31 +972,60 @@ impl Tree {
             }
             return Ok(out);
         }
-        // A direct `.wh.<victim>` whiteout arriving after an earlier same-layer
-        // `<victim>` removes `<victim>` from this layer's tree in memory while
-        // still retaining the whiteout marker for lower layers.
-        if let Some(victim_name) = name
-            .strip_prefix(b".wh.")
-            .filter(|&v| name.as_slice() != b".wh..wh..opq" && !v.starts_with(b".wh."))
-        {
-            if parent.borrow_mut().children.remove(victim_name).is_some() {
-                let victim_path = join(&[&parent_path, victim_name]);
-                out.push(Member {
-                    path: components(&victim_path[1..]),
-                    kind: Kind::Remove,
-                    mode: 0,
-                    uid: 0,
-                    gid: 0,
-                    inherit_uid: false,
-                    inherit_gid: false,
-                    mtime: 0,
-                    mtime_nsec: 0,
-                    xattrs: Xattrs::new(),
-                });
+        if name.starts_with(b".wh.") {
+            // Mirror containerd's `convertWhiteout`: any entry whose
+            // normalized basename starts with `.wh.` is intercepted before
+            // `createTarFile` (and its typeflag switch), regardless of
+            // typeflag, linkname, payload, or xattrs. A direct `.wh.<victim>`
+            // whiteout arriving after an earlier same-layer `<victim>` removes
+            // `<victim>` from this layer's tree in memory while still recording
+            // an inert marker for `nydus merge`.
+            if let Some(victim_name) = name
+                .strip_prefix(b".wh.")
+                .filter(|&v| name.as_slice() != b".wh..wh..opq" && !v.starts_with(b".wh."))
+            {
+                if parent.borrow_mut().children.remove(victim_name).is_some() {
+                    let victim_path = join(&[&parent_path, victim_name]);
+                    out.push(Member {
+                        path: components(&victim_path[1..]),
+                        kind: Kind::Remove,
+                        mode: 0,
+                        uid: 0,
+                        gid: 0,
+                        inherit_uid: false,
+                        inherit_gid: false,
+                        mtime: 0,
+                        mtime_nsec: 0,
+                        xattrs: Xattrs::new(),
+                    });
+                }
             }
+            let mtime = bound_time(hdr.mtime);
+            out.push(Member {
+                path: components(rel),
+                kind: Kind::Whiteout,
+                mode: 0o644,
+                uid: apply_id(hdr.uid, 0),
+                gid: apply_id(hdr.gid, 0),
+                inherit_uid: false,
+                inherit_gid: false,
+                mtime: mtime.0,
+                mtime_nsec: mtime.1,
+                xattrs: Xattrs::new(),
+            });
+            return Ok(out);
         }
-        // Preserve a global header named like a whiteout as a marker.
-        let typeflag = if global { REG } else { typeflag };
+        let typeflag = match hdr.typeflag {
+            REG | DIR | SYMLINK | LINK | CHAR | BLOCK_DEV | FIFO | XGLOBAL => hdr.typeflag,
+            CONT | GNU_SPARSE => REG,
+            GNU_DUMPDIR => DIR,
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "unsupported tar entry type {:?}",
+                    other as char
+                )))
+            }
+        };
         let existing = match existing {
             Some(e) if typeflag == DIR && e.borrow().typeflag == DIR => Some(e),
             Some(_) => {
@@ -1757,6 +1780,7 @@ mod tests {
             Kind::Fifo => ('6', String::new()),
             Kind::Restamp => ('R', m.mtime.to_string()),
             Kind::Remove => ('-', String::new()),
+            Kind::Whiteout => ('W', String::new()),
         };
         format!("{} {kind} {extra}", path(&m.path))
             .trim_end()
@@ -1858,7 +1882,39 @@ mod tests {
             (
                 "whiteouts kept",
                 t().reg(".wh.gone").reg("d/.wh..wh..opq").finish(),
-                ".wh.gone 0|d/.wh..wh..opq 0",
+                ".wh.gone W|d/.wh..wh..opq W",
+            ),
+            (
+                "symlink whiteout does not redirect later members",
+                t().dir("etc/")
+                    .reg("etc/passwd")
+                    .sym(".wh.x", "/etc")
+                    .reg(".wh.x/passwd")
+                    .finish(),
+                "etc 5|etc/passwd 0|.wh.x W|.wh.x/passwd 0",
+            ),
+            (
+                "hardlink whiteout does not validate or mutate target",
+                t().reg("bin/ping")
+                    .link("bin/.wh.old", "bin/ping")
+                    .link(".wh.missing", "does/not/exist")
+                    .finish(),
+                "bin/ping 0|bin/.wh.old W|.wh.missing W",
+            ),
+            (
+                "whiteout does not replace existing whiteout-named dir or fail on empty symlink",
+                t().reg(".wh.x/child")
+                    .reg(".wh.x")
+                    .sym(".wh.empty", "")
+                    .reg(".wh.y")
+                    .reg(".wh.y/child")
+                    .finish(),
+                ".wh.x/child 0|.wh.x W|.wh.empty W|.wh.y W|.wh.y/child 0",
+            ),
+            (
+                "dir-typed whiteout does not emit dir or restamp",
+                t().dir(".wh.a/").reg(".wh.a/inner").finish(),
+                ".wh.a W|.wh.a/inner 0",
             ),
             (
                 "empty symlink",

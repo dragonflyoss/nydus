@@ -59,8 +59,8 @@ type MergeOption struct {
 // Each layer is staged as a sparse file that materializes only the metadata
 // tail (bootstrap + blob meta + footer); the data region is never read.
 //
-// It returns the blob digests referenced by the merged bootstrap, in layer
-// order.
+// It returns the deduplicated blob digests referenced by the merged bootstrap,
+// in device table order.
 func Merge(ctx context.Context, layers []Layer, dest io.Writer, opt MergeOption) ([]digest.Digest, error) {
 	bootstrapData, blobMetas, err := MergeBootstrap(ctx, layers, opt)
 	if err != nil {

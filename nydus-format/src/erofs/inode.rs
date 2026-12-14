@@ -8,9 +8,10 @@ use crate::erofs::{
     EROFS_XATTR_IBODY_HEADER_SIZE, EROFS_XATTR_INDEX_LUSTRE, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS,
     EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT, EROFS_XATTR_INDEX_SECURITY, EROFS_XATTR_INDEX_TRUSTED,
     EROFS_XATTR_INDEX_USER, NYDUS_XATTR_ACL_CLEAR, NYDUS_XATTR_ACL_INHERITED,
-    NYDUS_XATTR_DIR_IMPLICIT, NYDUS_XATTR_GID_INHERIT, NYDUS_XATTR_LINK_ORIGIN,
-    NYDUS_XATTR_NO_XATTR, NYDUS_XATTR_PREFETCH_BLOBS, NYDUS_XATTR_SUFFIX_PREFIX,
-    NYDUS_XATTR_TAR_ORDER, NYDUS_XATTR_UID_INHERIT,
+    NYDUS_XATTR_DIR_IMPLICIT, NYDUS_XATTR_DIR_PROMOTED, NYDUS_XATTR_DIR_WHITEOUT,
+    NYDUS_XATTR_GID_INHERIT, NYDUS_XATTR_LINK_ORIGIN, NYDUS_XATTR_NO_XATTR,
+    NYDUS_XATTR_PREFETCH_BLOBS, NYDUS_XATTR_SUFFIX_PREFIX, NYDUS_XATTR_TAR_ORDER,
+    NYDUS_XATTR_UID_INHERIT,
 };
 use crate::error::{Error, Result};
 use crate::utils::bytes::{
@@ -732,25 +733,27 @@ impl XattrEntry {
     }
 
     /// Whether the entry is the implicit-directory marker
-    /// (`trusted.nydus.dir.implicit` without a promoted-order payload).
+    /// (`trusted.nydus.dir.implicit`).
     pub fn is_nydus_dir_implicit(&self) -> bool {
         self.nydus_key() == Some(NYDUS_XATTR_DIR_IMPLICIT)
-            && self.nydus_dir_promoted_order().is_none()
     }
 
     /// If the entry marks an explicit directory promoted from an implicit
-    /// directory created earlier in the same layer (`trusted.nydus.dir.implicit`
-    /// = `'p'` + 4-byte LE implicit creation order), returns that implicit
-    /// creation order.
+    /// directory created earlier in the same layer (`trusted.nydus.dir.promoted`
+    /// = 4-byte LE implicit creation order), returns that implicit creation
+    /// order.
     pub fn nydus_dir_promoted_order(&self) -> Option<u32> {
-        if self.nydus_key() == Some(NYDUS_XATTR_DIR_IMPLICIT)
-            && self.value.len() == 5
-            && self.value[0] == b'p'
-        {
-            Some(u32::from_le_bytes(self.value[1..5].try_into().ok()?))
+        if self.nydus_key() == Some(NYDUS_XATTR_DIR_PROMOTED) && self.value.len() == 4 {
+            Some(u32::from_le_bytes(self.value[0..4].try_into().ok()?))
         } else {
             None
         }
+    }
+
+    /// Whether the entry marks a whiteout-named implicit directory that also
+    /// carries an OCI whiteout/opaque event (`trusted.nydus.dir.whiteout`).
+    pub fn is_nydus_dir_whiteout(&self) -> bool {
+        self.nydus_key() == Some(NYDUS_XATTR_DIR_WHITEOUT)
     }
 
     /// Whether the entry is the per-layer tar arrival order marker
@@ -797,6 +800,8 @@ impl XattrEntry {
     /// `nydus build --source-type tar` and stripped by `nydus merge`.
     pub fn is_nydus_merge_internal(&self) -> bool {
         self.nydus_key() == Some(NYDUS_XATTR_DIR_IMPLICIT)
+            || self.nydus_key() == Some(NYDUS_XATTR_DIR_PROMOTED)
+            || self.is_nydus_dir_whiteout()
             || self.is_nydus_tar_order()
             || self.is_nydus_link_origin()
             || self.nydus_key() == Some(NYDUS_XATTR_ACL_CLEAR)
@@ -1141,6 +1146,19 @@ mod tests {
         assert!(marker.is_nydus_merge_internal());
         assert_eq!(marker.name(), b"trusted.nydus.dir.implicit");
         assert_eq!(marker.value, b"1");
+
+        let promoted = XattrEntry::new_nydus(NYDUS_XATTR_DIR_PROMOTED, 9u32.to_le_bytes());
+        assert!(promoted.is_nydus());
+        assert!(!promoted.is_nydus_dir_implicit());
+        assert_eq!(promoted.nydus_dir_promoted_order(), Some(9));
+        assert!(promoted.is_nydus_merge_internal());
+        assert_eq!(promoted.name(), b"trusted.nydus.dir.promoted");
+
+        let dir_wh = XattrEntry::new_nydus(NYDUS_XATTR_DIR_WHITEOUT, b"1");
+        assert!(dir_wh.is_nydus());
+        assert!(dir_wh.is_nydus_dir_whiteout());
+        assert!(dir_wh.is_nydus_merge_internal());
+        assert_eq!(dir_wh.name(), b"trusted.nydus.dir.whiteout");
 
         let order = XattrEntry::new_nydus(NYDUS_XATTR_TAR_ORDER, 7u32.to_le_bytes());
         assert!(order.is_nydus());

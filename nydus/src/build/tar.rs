@@ -21,8 +21,8 @@ use nydus_format::erofs::{
     EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT, EROFS_XATTR_INDEX_SECURITY, NYDUS_ACL_CLEAR_ACCESS,
     NYDUS_ACL_CLEAR_DEFAULT, NYDUS_ACL_INHERITED_ACCESS, NYDUS_ACL_INHERITED_DEFAULT,
     NYDUS_XATTR_ACL_CLEAR, NYDUS_XATTR_ACL_INHERITED, NYDUS_XATTR_DIR_IMPLICIT,
-    NYDUS_XATTR_GID_INHERIT, NYDUS_XATTR_LINK_ORIGIN, NYDUS_XATTR_TAR_ORDER,
-    NYDUS_XATTR_UID_INHERIT,
+    NYDUS_XATTR_DIR_PROMOTED, NYDUS_XATTR_DIR_WHITEOUT, NYDUS_XATTR_GID_INHERIT,
+    NYDUS_XATTR_LINK_ORIGIN, NYDUS_XATTR_TAR_ORDER, NYDUS_XATTR_UID_INHERIT,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -353,7 +353,13 @@ fn child_dir<'a>(
     }
     let child = children.get_mut(name).expect("inserted above");
     if !child.is_dir() {
+        let had_whiteout = name.starts_with(b".wh.");
         *child = make_implicit();
+        if had_whiteout {
+            child
+                .xattrs
+                .insert_sorted(XattrEntry::new_nydus(NYDUS_XATTR_DIR_WHITEOUT, b"1"));
+        }
         created = true;
     }
     (child, created)
@@ -799,6 +805,52 @@ fn apply_member<W: Write>(
             }
             return Ok(());
         }
+        Kind::Whiteout => {
+            let parent = ensure_dir(root, parent_comps, seq, order_tracker);
+            let TarNodeData::Dir(children) = &mut parent.data else {
+                unreachable!("ensure_dir returns a directory");
+            };
+            match children.get_mut(name.as_slice()) {
+                Some(existing) if existing.is_dir() => {
+                    if !existing
+                        .xattrs
+                        .as_slice()
+                        .iter()
+                        .any(XattrEntry::is_nydus_dir_whiteout)
+                    {
+                        existing
+                            .xattrs
+                            .insert_sorted(XattrEntry::new_nydus(NYDUS_XATTR_DIR_WHITEOUT, b"1"));
+                    }
+                }
+                _ => {
+                    let data = if blob_writer.z_erofs_enabled() {
+                        TarNodeData::ZFile(blob_writer.write_reader_z(&mut std::io::empty(), 0)?)
+                    } else {
+                        TarNodeData::File(Box::new(ChunkedFile {
+                            chunks: Vec::new(),
+                            chunk_size_bits,
+                        }))
+                    };
+                    children.insert(
+                        name.as_slice().into(),
+                        TarNode {
+                            mode: 0o100644,
+                            uid,
+                            gid,
+                            size: 0,
+                            mtime,
+                            mtime_nsec,
+                            nlink: 1,
+                            xattrs: CompactXattrs::default(),
+                            link_group: None,
+                            data,
+                        },
+                    );
+                }
+            }
+            return Ok(());
+        }
         Kind::Dir | Kind::ImplicitDir => {
             let is_implicit = matches!(kind, Kind::ImplicitDir);
             let parent = ensure_dir(root, parent_comps, seq, order_tracker);
@@ -807,6 +859,11 @@ fn apply_member<W: Write>(
                 unreachable!("ensure_dir returns a directory");
             };
             let (dir, created) = child_dir(children, name, parent_default_acl.as_deref());
+            let preserve_whiteout = dir
+                .xattrs
+                .as_slice()
+                .iter()
+                .any(XattrEntry::is_nydus_dir_whiteout);
             let was_implicit_or_promoted =
                 !created && (dir.is_implicit_dir() || dir.is_promoted_dir());
             let prev_xattrs = (!created).then(|| dir.xattrs.take());
@@ -822,18 +879,25 @@ fn apply_member<W: Write>(
             } else if let Some(prev) = prev_xattrs {
                 preserve_inherited_dir_acls_tar(&mut xattrs, &prev, mode);
             }
+            if preserve_whiteout {
+                xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_DIR_WHITEOUT, b"1"));
+            }
             if is_implicit {
                 xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, b"1"));
                 xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
                 order_tracker.record_implicit(&path, seq);
             } else if was_implicit_or_promoted {
                 let implicit_seq = order_tracker.record_promoted(&path, seq);
-                let mut payload = [0u8; 5];
-                payload[0] = b'p';
-                payload[1..5].copy_from_slice(&implicit_seq.to_le_bytes());
-                xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, payload));
+                xattrs.push(XattrEntry::new_nydus(
+                    NYDUS_XATTR_DIR_PROMOTED,
+                    implicit_seq.to_le_bytes(),
+                ));
                 xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
             } else {
+                if preserve_whiteout {
+                    xattrs
+                        .sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
+                }
                 order_tracker.record(&path, seq);
             }
             dir.xattrs = xattrs.into();
@@ -1859,5 +1923,51 @@ mod tests {
             xattr_of(cleared_child, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS),
             None
         );
+    }
+
+    #[test]
+    fn whiteout_named_dirs_preserve_dir_whiteout_in_both_orders() {
+        let mut builder = tar::Builder::new(Vec::new());
+
+        // Order A: whiteout before child under whiteout-named dir.
+        let mut h = header(tar::EntryType::Directory, ".wh.first/", 0, 0o700);
+        h.set_cksum();
+        builder.append(&h, std::io::empty()).unwrap();
+        let mut h = header(tar::EntryType::Regular, ".wh.first/child", 1, 0o644);
+        h.set_cksum();
+        builder.append(&h, b"a".as_slice()).unwrap();
+
+        // Order B: child under whiteout-named dir before whiteout.
+        let mut h = header(tar::EntryType::Regular, ".wh.second/child", 1, 0o644);
+        h.set_cksum();
+        builder.append(&h, b"b".as_slice()).unwrap();
+        let mut h = header(tar::EntryType::Regular, ".wh.second", 0, 0o644);
+        h.set_cksum();
+        builder.append(&h, std::io::empty()).unwrap();
+
+        // Order C: child under whiteout-named dir with NO whiteout header.
+        let mut h = header(tar::EntryType::Regular, ".wh.onlydir/child", 1, 0o644);
+        h.set_cksum();
+        builder.append(&h, b"c".as_slice()).unwrap();
+
+        let inodes = build(&builder.into_inner().unwrap()).unwrap();
+        for name in [".wh.first", ".wh.second"] {
+            let (entry, inode) = child(&inodes, 0, name);
+            assert_eq!(entry.file_type, EROFS_FT_DIR);
+            assert_eq!(inode.mode & 0o7777, 0o755);
+            assert!(inode.xattrs.iter().any(XattrEntry::is_nydus_dir_implicit));
+            assert!(inode.xattrs.iter().any(XattrEntry::is_nydus_dir_whiteout));
+            let _ = child(&inodes, entry.inode_index, "child");
+        }
+        let (only_ref, only_inode) = child(&inodes, 0, ".wh.onlydir");
+        assert_eq!(only_ref.file_type, EROFS_FT_DIR);
+        assert!(only_inode
+            .xattrs
+            .iter()
+            .any(XattrEntry::is_nydus_dir_implicit));
+        assert!(!only_inode
+            .xattrs
+            .iter()
+            .any(XattrEntry::is_nydus_dir_whiteout));
     }
 }

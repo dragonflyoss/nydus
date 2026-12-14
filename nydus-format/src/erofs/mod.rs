@@ -245,6 +245,21 @@ pub const NYDUS_XATTR_NO_XATTR: &[u8] = b"no_xattr";
 /// a tar layer (`trusted.nydus.dir.implicit`).
 pub const NYDUS_XATTR_DIR_IMPLICIT: &[u8] = b"dir.implicit";
 
+/// Nydus internal xattr key marking an explicit directory promoted from an
+/// implicit directory created earlier in the same tar layer
+/// (`trusted.nydus.dir.promoted`). Payload is the 4-byte little-endian arrival
+/// sequence of the earlier implicit creation. Kept distinct from
+/// [`NYDUS_XATTR_DIR_IMPLICIT`] so older `nydus merge` binaries still treat
+/// promoted directories as explicit directories rather than dropping their
+/// metadata.
+pub const NYDUS_XATTR_DIR_PROMOTED: &[u8] = b"dir.promoted";
+
+/// Nydus internal xattr key marking an implicit directory named like an OCI
+/// whiteout or opaque marker (e.g. `.wh.foo/` or `.wh..wh..opq/`) that also
+/// carries a whiteout/opaque event for that name in the same tar layer
+/// (`trusted.nydus.dir.whiteout`).
+pub const NYDUS_XATTR_DIR_WHITEOUT: &[u8] = b"dir.whiteout";
+
 /// Nydus internal xattr key recording a tar member's 32-bit little-endian
 /// arrival order when needed by `nydus merge` to disambiguate same-layer
 /// symlink alias collisions or late explicit directory headers

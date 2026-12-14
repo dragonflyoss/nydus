@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -103,6 +104,17 @@ struct MergeLayer {
 
     /// Set for z_erofs layers: how their compressed data moves.
     z: Option<ZRelocation>,
+    /// Lazy per-directory index for `lookup_for_mkparent` so upper layers with
+    /// many implicit directories do not re-decode lower directory blocks on
+    /// every prefix probe.
+    mkparent_dir_cache: RefCell<HashMap<u64, CachedDirIndex>>,
+}
+
+/// Pre-classified entries of one directory in a `MergeLayer`, built lazily on
+/// the first `lookup_for_mkparent` query that visits that directory.
+struct CachedDirIndex {
+    entries: HashMap<Box<[u8]>, (u8, u64)>,
+    whiteouts: HashSet<Box<[u8]>>,
 }
 
 /// Single-layer `lstat` outcome used by `lookup_for_mkparent`.
@@ -171,6 +183,15 @@ impl MergeLayer {
             .any(|x| x.is_nydus_dir_implicit() || x.nydus_dir_promoted_order().is_some()))
     }
 
+    fn is_dir_whiteout(&self, nid: u64) -> Result<bool> {
+        let inode = self.read_inode(nid)?;
+        Ok(self
+            .reader
+            .read_xattrs(nid, &inode)?
+            .iter()
+            .any(XattrEntry::is_nydus_dir_whiteout))
+    }
+
     /// Classifies one directory entry from this layer. Explicit empty
     /// directories named like an OCI whiteout/opaque marker are treated as
     /// whiteouts (matching `containerd/archive.Apply`), whereas implicit
@@ -203,28 +224,105 @@ impl MergeLayer {
         Ok(kind)
     }
 
+    /// Looks up `comp` in directory `dir_nid`, populating `mkparent_dir_cache`
+    /// on the first visit to `dir_nid`. Returns `(found_entry, whited_out)`.
+    fn lookup_cached_child(
+        &self,
+        dir_nid: u64,
+        comp: &[u8],
+        spec: WhiteoutSpec,
+    ) -> Result<(Option<(u8, u64)>, bool)> {
+        if let Some(cached) = self.mkparent_dir_cache.borrow().get(&dir_nid) {
+            return Ok((
+                cached.entries.get(comp).copied(),
+                cached.whiteouts.contains(comp),
+            ));
+        }
+        let raw = self.read_dir_entries(dir_nid)?;
+        let mut entries = HashMap::with_capacity(raw.len());
+        let mut whiteouts = HashSet::new();
+        for entry in raw.iter().filter(|e| is_named_dir_entry(e)) {
+            if entry.file_type == EROFS_FT_DIR
+                && spec.has_whiteout_prefix(&entry.name)
+                && self.is_dir_whiteout(entry.nid)?
+            {
+                if entry.name != OCI_OPAQUE_MARKER {
+                    if let Some(target) = entry.name.strip_prefix(OCI_WHITEOUT_PREFIX) {
+                        whiteouts.insert(target.into());
+                    }
+                }
+                entries.insert(entry.name.as_slice().into(), (entry.file_type, entry.nid));
+                continue;
+            }
+            match self.classify_entry(entry, spec, false)? {
+                DirEntryKind::Dot | DirEntryKind::Opaque => continue,
+                DirEntryKind::Whiteout(target) => {
+                    whiteouts.insert(target.into());
+                }
+                DirEntryKind::Entry => {
+                    entries.insert(entry.name.as_slice().into(), (entry.file_type, entry.nid));
+                }
+            }
+        }
+        let res = (entries.get(comp).copied(), whiteouts.contains(comp));
+        self.mkparent_dir_cache
+            .borrow_mut()
+            .insert(dir_nid, CachedDirIndex { entries, whiteouts });
+        Ok(res)
+    }
+
     /// Resolves `path` strictly within this single layer, mirroring
     /// `continuity/fs.RootPath(parent, "/"+path)` + `os.Lstat(ppath)` in
     /// containerd's `archive.mkparent` (lexical `filepath.Join` cleanup of
     /// relative targets and `linksWalked <= 255` symlink budget, treating
     /// OCI `.wh.<name>` markers as non-directory whiteout devices).
     fn lookup_for_mkparent(&self, path: &[Vec<u8>], spec: WhiteoutSpec) -> Result<LayerPathLookup> {
+        let root_nid = self.reader.superblock().root_nid();
         if path.is_empty() {
             return Ok(LayerPathLookup::Dir {
-                nid: self.reader.superblock().root_nid(),
+                nid: root_nid,
                 resolved_path: Vec::new(),
             });
         }
+        // Fast path: walk `path` directly through the cached per-directory
+        // indexes. If no symlink is encountered, the result is exact without
+        // allocating path strings or re-walking prefixes.
+        let mut dir_nid = root_nid;
+        let mut saw_symlink = false;
+        for comp in path {
+            let (found, whited_out) = self.lookup_cached_child(dir_nid, comp, spec)?;
+            match found {
+                Some((EROFS_FT_DIR, entry_nid)) => dir_nid = entry_nid,
+                Some((EROFS_FT_SYMLINK, _)) => {
+                    saw_symlink = true;
+                    break;
+                }
+                Some(_) => return Ok(LayerPathLookup::NonDir),
+                None => {
+                    return Ok(if whited_out && self.layer_id > 0 {
+                        LayerPathLookup::NonDir
+                    } else {
+                        LayerPathLookup::NotFound
+                    });
+                }
+            }
+        }
+        if !saw_symlink {
+            return Ok(LayerPathLookup::Dir {
+                nid: dir_nid,
+                resolved_path: path.to_vec(),
+            });
+        }
+
         let mut cur = Vec::new();
         for comp in path {
             cur.push(b'/');
             cur.extend_from_slice(comp);
         }
         let Some(final_path) = resolve_root_path(&cur, |cleaned| {
-            let comps: Vec<Vec<u8>> = cleaned
+            let comps: Vec<&[u8]> = cleaned
                 .split(|&b| b == b'/')
                 .filter(|c| !c.is_empty())
-                .map(|c| c.to_vec())
                 .collect();
             Ok(match self.lstat_in_layer(&comps, spec)? {
                 LayerLstat::NotFound | LayerLstat::Dir(_) | LayerLstat::Other => {
@@ -237,15 +335,14 @@ impl MergeLayer {
         else {
             return Ok(LayerPathLookup::NonDir);
         };
-        let comps: Vec<Vec<u8>> = final_path
+        let comps: Vec<&[u8]> = final_path
             .split(|&b| b == b'/')
             .filter(|c| !c.is_empty())
-            .map(|c| c.to_vec())
             .collect();
         match self.lstat_in_layer(&comps, spec)? {
             LayerLstat::Dir(nid) => Ok(LayerPathLookup::Dir {
                 nid,
-                resolved_path: comps,
+                resolved_path: comps.into_iter().map(|c| c.to_vec()).collect(),
             }),
             LayerLstat::NotFound => Ok(LayerPathLookup::NotFound),
             LayerLstat::NotDir | LayerLstat::Symlink(_) | LayerLstat::Other => {
@@ -254,32 +351,15 @@ impl MergeLayer {
         }
     }
 
-    fn lstat_in_layer(&self, comps: &[Vec<u8>], spec: WhiteoutSpec) -> Result<LayerLstat> {
+    fn lstat_in_layer(&self, comps: &[&[u8]], spec: WhiteoutSpec) -> Result<LayerLstat> {
         let mut dir_nid = self.reader.superblock().root_nid();
         if comps.is_empty() {
             return Ok(LayerLstat::Dir(dir_nid));
         }
         for (idx, comp) in comps.iter().enumerate() {
-            let mut found = None;
-            let mut whited_out = false;
-            let entries = self.read_dir_entries(dir_nid)?;
-            for entry in entries.iter().filter(|e| is_named_dir_entry(e)) {
-                match self.classify_entry(entry, spec, false)? {
-                    DirEntryKind::Dot | DirEntryKind::Opaque => continue,
-                    DirEntryKind::Whiteout(target) => {
-                        if target == comp.as_slice() {
-                            whited_out = true;
-                        }
-                    }
-                    DirEntryKind::Entry => {
-                        if entry.name == *comp {
-                            found = Some(entry);
-                        }
-                    }
-                }
-            }
+            let (found, whited_out) = self.lookup_cached_child(dir_nid, comp, spec)?;
             let is_last = idx + 1 == comps.len();
-            let Some(entry) = found else {
+            let Some((file_type, entry_nid)) = found else {
                 return Ok(if whited_out && self.layer_id > 0 {
                     if is_last {
                         LayerLstat::Other
@@ -290,7 +370,6 @@ impl MergeLayer {
                     LayerLstat::NotFound
                 });
             };
-            let (file_type, entry_nid) = (entry.file_type, entry.nid);
             if is_last {
                 return Ok(match file_type {
                     EROFS_FT_DIR => LayerLstat::Dir(entry_nid),
@@ -1068,6 +1147,7 @@ impl TreeNode<()> for KWayNode<'_> {
             .clone()
             .expect("resolve_dir_attrs records the inheritance timeline");
         let overlay_whiteouts = self.layers.len() > 1;
+        let is_root = self.path.is_empty();
         let mut merged = MergedDir::default();
         for &(layer_index, nid) in &self.variants.variants {
             let layer = &self.layers[layer_index];
@@ -1077,6 +1157,7 @@ impl TreeNode<()> for KWayNode<'_> {
                 nid,
                 self.whiteout_spec,
                 overlay_whiteouts,
+                is_root,
             )?;
         }
         Ok(Some(
@@ -1204,6 +1285,7 @@ impl MergedDir {
         dir_nid: u64,
         spec: WhiteoutSpec,
         overlay_whiteouts: bool,
+        is_root: bool,
     ) -> Result<()> {
         let entries = layer.read_dir_entries(dir_nid)?;
         let mut opaque = false;
@@ -1211,6 +1293,21 @@ impl MergedDir {
         let mut regular = Vec::with_capacity(entries.len());
 
         for entry in entries.into_iter().filter(is_named_dir_entry) {
+            // An implicit whiteout-named directory carrying
+            // `trusted.nydus.dir.whiteout` represents BOTH a whiteout/opaque
+            // event AND a real directory (e.g. `.wh.foo/` + `.wh.foo/x`).
+            if entry.file_type == EROFS_FT_DIR
+                && spec.has_whiteout_prefix(&entry.name)
+                && layer.is_dir_whiteout(entry.nid)?
+            {
+                if entry.name == OCI_OPAQUE_MARKER {
+                    opaque = true;
+                } else if let Some(target) = entry.name.strip_prefix(OCI_WHITEOUT_PREFIX) {
+                    whited_out.insert(target.to_vec());
+                }
+                regular.push(entry);
+                continue;
+            }
             match layer.classify_entry(&entry, spec, overlay_whiteouts)? {
                 DirEntryKind::Dot => continue,
                 DirEntryKind::Opaque => opaque = true,
@@ -1220,7 +1317,17 @@ impl MergedDir {
                 DirEntryKind::Entry => regular.push(entry),
             }
         }
-        self.apply_partitioned(layer_index, opaque, &whited_out, regular, Some(layer))
+        // Linux OverlayFS ignores `trusted.overlay.opaque` on the layer root
+        // directory, so a root-level `.wh..wh..opq` hides itself without
+        // clearing lower root entries (matching containerd's overlayfs
+        // snapshotter).
+        self.apply_partitioned(
+            layer_index,
+            opaque && !is_root,
+            &whited_out,
+            regular,
+            Some(layer),
+        )
     }
 
     fn apply_partitioned(
@@ -1409,6 +1516,7 @@ pub fn merge_image(
             local_to_global,
             reader,
             z: None,
+            mkparent_dir_cache: RefCell::new(HashMap::new()),
         });
     }
 
@@ -1610,6 +1718,7 @@ fn merge_z_image(
             local_to_global: HashMap::new(),
             reader,
             z: Some(z),
+            mkparent_dir_cache: RefCell::new(HashMap::new()),
         });
     }
 
@@ -1692,6 +1801,7 @@ pub(crate) fn rewrite_bootstrap_with_ondemand_blob(
             new_mapped_blkaddr: 0,
             packed_base: 0,
         }),
+        mkparent_dir_cache: RefCell::new(HashMap::new()),
     }];
     let root = KWayNode::root_for_rewrite(&layers);
 
@@ -2900,6 +3010,7 @@ mod tests {
             local_to_global,
             reader,
             z: None,
+            mkparent_dir_cache: RefCell::new(HashMap::new()),
         }];
         let root = KWayNode::root_for_rewrite(&layers);
         let mut merged = flatten_tree(root, &mut ()).unwrap();
@@ -3056,6 +3167,7 @@ mod tests {
             local_to_global: [(1, 1), (2, 2)].into_iter().collect(),
             reader: optimized,
             z: None,
+            mkparent_dir_cache: RefCell::new(HashMap::new()),
         }];
         let optimized_root = KWayNode::root(&optimized_layer, WhiteoutSpec::Oci);
         let optimized_inodes = flatten_tree(optimized_root, &mut ()).unwrap();
@@ -3141,6 +3253,7 @@ mod tests {
                 local_to_global,
                 reader,
                 z: None,
+                mkparent_dir_cache: RefCell::new(HashMap::new()),
             });
         }
         let root = KWayNode::root_for_rewrite(&layers);
@@ -4326,5 +4439,80 @@ mod tests {
             }),
             "rewriting an already-merged bootstrap must not inject parent default ACLs onto child dirs"
         );
+    }
+
+    #[test]
+    fn merge_handles_nonempty_whiteout_dirs_and_ignores_root_opaque() {
+        use crate::build::{build_image_from_tar_layer, BuildImageOptions};
+        use nydus_format::blob::BlobMetadataCompressor;
+        use std::collections::HashSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let build_tar_layer = |name: &str, entries: &[(&str, tar::EntryType, u32, &[u8])]| {
+            let mut tb = tar::Builder::new(Vec::new());
+            for &(path, kind, mode, body) in entries {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_entry_type(kind);
+                hdr.set_path(path).unwrap();
+                hdr.set_mode(mode);
+                hdr.set_size(body.len() as u64);
+                hdr.set_mtime(1_700_000_000);
+                hdr.set_cksum();
+                tb.append(&hdr, body).unwrap();
+            }
+            let tar_path = dir.path().join(format!("{name}.tar"));
+            fs::write(&tar_path, tb.into_inner().unwrap()).unwrap();
+            let blob_path = dir.path().join(format!("{name}.blob"));
+            let opts = BuildImageOptions::new(
+                tar_path.clone(),
+                EROFS_BLOCK_SIZE,
+                BlobMetadataCompressor::None,
+                HashSet::new(),
+                false,
+            )
+            .unwrap();
+            let image =
+                build_image_from_tar_layer(&opts, &tar_path, fs::File::create(&blob_path).unwrap())
+                    .unwrap();
+            let final_path = dir.path().join(hex::encode(image.full_blob_digest));
+            fs::rename(&blob_path, &final_path).unwrap();
+            final_path
+        };
+
+        let l0 = build_tar_layer(
+            "l0",
+            &[
+                ("foo", tar::EntryType::Regular, 0o644, b"old-foo"),
+                ("keep", tar::EntryType::Regular, 0o644, b"keep-me"),
+                ("d/", tar::EntryType::Directory, 0o755, b""),
+                ("d/a", tar::EntryType::Regular, 0o644, b"old-a"),
+            ],
+        );
+        let l1 = build_tar_layer(
+            "l1",
+            &[
+                (".wh..wh..opq", tar::EntryType::Regular, 0o644, b""),
+                (".wh.foo/", tar::EntryType::Directory, 0o700, b""),
+                (".wh.foo/x", tar::EntryType::Regular, 0o644, b"x"),
+                ("d/.wh..wh..opq/", tar::EntryType::Directory, 0o700, b""),
+                ("d/.wh..wh..opq/y", tar::EntryType::Regular, 0o644, b"y"),
+                ("d/b", tar::EntryType::Regular, 0o644, b"new-b"),
+            ],
+        );
+
+        let (bootstrap, _) = merge_chunk_layers(dir.path(), &[l0, l1], ChunkDedup::Off, "whdir");
+        let reader = open_merged(dir.path(), &bootstrap, "cache-whdir");
+
+        assert!(lookup_path(&reader, &[b"foo"]).is_none());
+        assert!(lookup_path(&reader, &[b"d", b"a"]).is_none());
+        assert!(lookup_path(&reader, &[b".wh..wh..opq"]).is_none());
+        assert!(lookup_path(&reader, &[b"keep"]).is_some());
+        assert!(lookup_path(&reader, &[b"d", b"b"]).is_some());
+        let wh_foo_nid = lookup_path(&reader, &[b".wh.foo"]).unwrap();
+        assert_eq!(reader.inode(wh_foo_nid).unwrap().mode() & 0o7777, 0o755);
+        assert!(lookup_path(&reader, &[b".wh.foo", b"x"]).is_some());
+        let opq_dir_nid = lookup_path(&reader, &[b"d", b".wh..wh..opq"]).unwrap();
+        assert_eq!(reader.inode(opq_dir_nid).unwrap().mode() & 0o7777, 0o755);
+        assert!(lookup_path(&reader, &[b"d", b".wh..wh..opq", b"y"]).is_some());
     }
 }

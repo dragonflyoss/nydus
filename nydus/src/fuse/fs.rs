@@ -15,7 +15,8 @@ use fuser::{
 
 use nydus_format::erofs::{
     ErofsInode, XattrEntry, EROFS_FT_BLKDEV, EROFS_FT_CHRDEV, EROFS_FT_DIR, EROFS_FT_FIFO,
-    EROFS_FT_REG_FILE, EROFS_FT_SOCK, EROFS_FT_SYMLINK, EROFS_UUID_SIZE,
+    EROFS_FT_REG_FILE, EROFS_FT_SOCK, EROFS_FT_SYMLINK, EROFS_INODE_COMPRESSED_FULL,
+    EROFS_UUID_SIZE,
 };
 use nydus_telemetry::metrics;
 
@@ -131,12 +132,19 @@ impl ErofsFs {
         let mtime_secs = inode.mtime(sb.epoch());
         let mtime_nsec = inode.mtime_nsec(sb.fixed_nsec());
         let size = inode.size();
-        // Multiply last so that no `i_size` overflows.
-        let blocks = size.div_ceil(block_size) * (block_size / 512);
-        let time = erofs_time(mtime_secs, mtime_nsec);
-
         let mode = inode.mode() as u32;
         let kind = mode_to_kind(mode);
+        // Multiply last so that no `i_size` overflows. For z_erofs compressed
+        // regular files, match the kernel EROFS driver (`fs/erofs/inode.c`)
+        // which reports compressed block count (`i_u`) scaled to 512B sectors.
+        let blocks = if inode.data_layout() == EROFS_INODE_COMPRESSED_FULL
+            && (mode & libc::S_IFMT) == libc::S_IFREG
+        {
+            u64::from(inode.i_u()) * (block_size / 512)
+        } else {
+            size.div_ceil(block_size) * (block_size / 512)
+        };
+        let time = erofs_time(mtime_secs, mtime_nsec);
         let rdev =
             if (mode & libc::S_IFMT) == libc::S_IFCHR || (mode & libc::S_IFMT) == libc::S_IFBLK {
                 inode.rdev()
