@@ -1,6 +1,7 @@
 package env
 
 import (
+	"debug/elf"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,26 @@ func StaticNydus(t testing.TB) string {
 	p := os.Getenv("NYDUS_STATIC_BIN")
 	if st, err := os.Stat(p); !isExecutable(st, err) {
 		Skipf(t, "NYDUS_STATIC_BIN=%q is not an executable file, build it with make build-static", p)
+	}
+
+	return p
+}
+
+// StaticBusybox returns the path to a statically linked busybox binary, or
+// skips the test when busybox is dynamically linked.
+func StaticBusybox(t testing.TB) string {
+	t.Helper()
+	p := LookPath(t, "busybox")
+	file, err := elf.Open(p)
+	if err != nil {
+		t.Fatalf("open %s: %v", p, err)
+	}
+	defer func() { _ = file.Close() }()
+
+	for _, prog := range file.Progs {
+		if prog.Type == elf.PT_INTERP {
+			Skipf(t, "%s is dynamically linked: install busybox-static", p)
+		}
 	}
 
 	return p

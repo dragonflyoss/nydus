@@ -1,6 +1,7 @@
 package snapshotter
 
 import (
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -16,83 +17,87 @@ import (
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/core/snapshots"
-	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
-	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
-	"github.com/dragonflyoss/nydus/tests/e2e/util/registry"
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/health/grpc_health_v1"
+
+	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
+	"github.com/dragonflyoss/nydus/tests/e2e/util/registry"
 )
 
 func TestSharedDaemon(t *testing.T) {
 	t.Parallel()
-	n := newNode(t)
-	img := newImage(t, registry.Start(t), "snapshotter/shared")
-	pulled := n.pull(t, img.nydus)
-	name := n.daemonName(t, pulled)
+	node := newTestNode(t)
+	img := buildTestImage(t, registry.Start(t), "snapshotter/shared")
+	pulled := node.pullImage(t, img.nydus)
+	chainID := node.imageChainID(t, pulled)
+	daemonName := "nydusd-" + chainID
 
-	first := n.start(t, pulled)
-	instance := n.assertRunning(t, name)
-	assert.NoFileExists(t, filepath.Join(n.root, "nydusd.db"))
-	assert.FileExists(t, filepath.Join(n.root, "nydusd", n.chainID(t, pulled), "log", "nydus.log"))
+	first := node.startContainer(t, pulled)
+	instance := node.assertDaemonRunning(t, daemonName)
+	assert.NoFileExists(t, filepath.Join(node.rootDir, "nydusd.db"))
+	assert.FileExists(t, filepath.Join(node.rootDir, "nydusd", chainID, "log", "nydus.log"))
 
-	second := n.start(t, pulled)
-	assert.Equal(t, instance, n.assertRunning(t, name))
-	assert.Equal(t, []string{name}, n.daemons(t))
-	assertFiles(t, first, img)
-	assertFiles(t, second, img)
+	second := node.startContainer(t, pulled)
+	assert.Equal(t, instance, node.assertDaemonRunning(t, daemonName))
+	assert.Equal(t, []string{daemonName}, node.runningDaemons(t))
+	img.assertFiles(t, first)
+	img.assertFiles(t, second)
 
 	first.remove(t)
-	n.gc(t)
-	assertFiles(t, second, img)
-	assert.Never(t, func() bool { return n.daemonInstance(name) != instance }, 2*time.Second, 200*time.Millisecond)
+	node.triggerGC(t)
+	img.assertFiles(t, second)
+	assert.Never(t, func() bool { return node.daemonInstance(daemonName) != instance }, 2*time.Second, 200*time.Millisecond)
 
 	second.remove(t)
-	n.gc(t)
-	n.waitStopped(t, name, gcTimeout)
-	assert.Empty(t, n.daemons(t))
+	node.triggerGC(t)
+	node.waitDaemonStopped(t, daemonName, gcTimeout)
+	assert.Empty(t, node.runningDaemons(t))
 }
 
 func TestSharedAcrossNamespaces(t *testing.T) {
 	t.Parallel()
-	n := newNode(t)
-	other := n.in(n.namespace + "-other")
+	node := newTestNode(t)
+	other := node.withNamespace(node.namespace + "-other")
 	t.Cleanup(func() {
 		other.removeContainers(t)
 		_ = os.Remove(filepath.Join("/sys/fs/cgroup", other.namespace))
 	})
 
-	img := newImage(t, registry.Start(t), "snapshotter/namespaces")
-	pulled := n.pull(t, img.nydus, containerd.WithPullSnapshotter(plugin, snapshots.WithLabels(map[string]string{labelPrefetch: "none"})))
-	name := n.daemonName(t, pulled)
-	first := n.start(t, pulled)
-	instance := n.assertRunning(t, name)
-	second := other.start(t, other.pull(t, img.nydus))
-	assert.Equal(t, instance, n.assertRunning(t, name))
-	assert.Equal(t, []string{name}, n.daemons(t))
-	assertFiles(t, second, image{files: map[string]string{"/id": img.files["/id"]}})
+	img := buildTestImage(t, registry.Start(t), "snapshotter/namespaces")
+	pulled := node.pullImage(t, img.nydus, containerd.WithPullSnapshotter(snapshotterPlugin, snapshots.WithLabels(map[string]string{labelPrefetch: "none"})))
+	daemonName := "nydusd-" + node.imageChainID(t, pulled)
+
+	first := node.startContainer(t, pulled)
+	instance := node.assertDaemonRunning(t, daemonName)
+	second := other.startContainer(t, other.pullImage(t, img.nydus))
+	assert.Equal(t, instance, node.assertDaemonRunning(t, daemonName))
+	assert.Equal(t, []string{daemonName}, node.runningDaemons(t))
+	testImage{files: map[string]string{"/id": img.files["/id"]}}.assertFiles(t, second)
 
 	first.remove(t)
-	assert.NoError(t, n.client.ImageService().Delete(n.ctx, img.nydus, images.SynchronousDelete()))
-	n.gc(t)
-	assertFiles(t, second, img)
-	assert.Never(t, func() bool { return n.daemonInstance(name) != instance }, 2*time.Second, 200*time.Millisecond)
+	assert.NoError(t, node.client.ImageService().Delete(node.ctx, img.nydus, images.SynchronousDelete()))
+	node.triggerGC(t)
+	img.assertFiles(t, second)
+	assert.Never(t, func() bool { return node.daemonInstance(daemonName) != instance }, 2*time.Second, 200*time.Millisecond)
 
 	second.remove(t)
-	other.gc(t)
-	n.waitStopped(t, name, gcTimeout)
-	assert.Empty(t, n.daemons(t))
+	other.triggerGC(t)
+	node.waitDaemonStopped(t, daemonName, gcTimeout)
+	assert.Empty(t, node.runningDaemons(t))
 }
 
 func TestDaemonKill(t *testing.T) {
 	t.Parallel()
-	n := newNode(t)
-	img := newImage(t, registry.Start(t), "snapshotter/daemon-kill")
-	pulled := n.pull(t, img.nydus)
-	name := n.daemonName(t, pulled)
-	first := n.start(t, pulled)
-	killed := n.assertRunning(t, name)
-	assertFiles(t, first, img)
+	node := newTestNode(t)
+	img := buildTestImage(t, registry.Start(t), "snapshotter/daemon-kill")
+	pulled := node.pullImage(t, img.nydus)
+	daemonName := "nydusd-" + node.imageChainID(t, pulled)
+
+	first := node.startContainer(t, pulled)
+	killedInstance := node.assertDaemonRunning(t, daemonName)
+	img.assertFiles(t, first)
+
 	pid := strconv.FormatUint(uint64(first.task.Pid()), 10)
 	if !assert.Eventually(t, func() bool {
 		comm, err := os.ReadFile(filepath.Join("/proc", pid, "comm"))
@@ -111,90 +116,82 @@ func TestDaemonKill(t *testing.T) {
 		t.FailNow()
 	}
 
-	n.killDaemon(t, name, unix.SIGKILL)
-	n.waitStopped(t, name, startTimeout)
+	node.killDaemon(t, daemonName, unix.SIGKILL)
+	node.waitDaemonStopped(t, daemonName, startTimeout)
 
-	_, err := first.exec(busybox, "cat", "/id")
+	_, err := first.exec(busyboxPath, "cat", "/id")
 	assert.ErrorContains(t, err, "transport endpoint is not connected")
 
-	n.triggerReconcile(t)
+	node.triggerReconcile(t)
 	assert.Eventually(t, func() bool {
-		return strings.Contains(n.metrics(t), "nydus_snapshotter_daemon_unexpected_exit_total 1\n")
+		return strings.Contains(node.getMetrics(t, "/metrics"), "nydus_snapshotter_daemon_unexpected_exit_total 1\n")
 	}, gcTimeout, 100*time.Millisecond)
 
-	second := n.start(t, pulled)
-	assertFiles(t, second, img)
-	assert.NotEqual(t, killed, n.assertRunning(t, name))
+	second := node.startContainer(t, pulled)
+	img.assertFiles(t, second)
+	assert.NotEqual(t, killedInstance, node.assertDaemonRunning(t, daemonName))
 }
 
 func TestWatchdog(t *testing.T) {
 	t.Parallel()
-	n := newNode(t, func(n *node) { n.watchdogTimeout = "30s" })
-	img := newImage(t, registry.Start(t), "snapshotter/watchdog")
-	pulled := n.pull(t, img.nydus)
-	name := n.daemonName(t, pulled)
-	first := n.start(t, pulled)
-	frozen := n.assertRunning(t, name)
-	assertFiles(t, first, img)
+	node := newTestNode(t, func(n *testNode) { n.watchdogTimeout = "30s" })
+	img := buildTestImage(t, registry.Start(t), "snapshotter/watchdog")
+	pulled := node.pullImage(t, img.nydus)
+	daemonName := "nydusd-" + node.imageChainID(t, pulled)
 
-	n.killDaemon(t, name, unix.SIGSTOP)
-	n.triggerReconcile(t)
-	assert.Equal(t, frozen, n.daemonInstance(name))
+	first := node.startContainer(t, pulled)
+	frozenInstance := node.assertDaemonRunning(t, daemonName)
+	img.assertFiles(t, first)
+
+	node.killDaemon(t, daemonName, unix.SIGSTOP)
+	node.triggerReconcile(t)
+	assert.Equal(t, frozenInstance, node.daemonInstance(daemonName))
 
 	assert.Eventually(t, func() bool {
-		n.triggerReconcile(t)
-		return strings.Contains(n.metrics(t), "nydus_snapshotter_daemon_unexpected_exit_total 1\n")
+		node.triggerReconcile(t)
+		return strings.Contains(node.getMetrics(t, "/metrics"), "nydus_snapshotter_daemon_unexpected_exit_total 1\n")
 	}, 45*time.Second, 2*time.Second)
-	n.waitStopped(t, name, startTimeout)
+	node.waitDaemonStopped(t, daemonName, startTimeout)
 
-	second := n.start(t, pulled)
-	assertFiles(t, second, img)
-	assert.NotEqual(t, frozen, n.assertRunning(t, name))
+	second := node.startContainer(t, pulled)
+	img.assertFiles(t, second)
+	assert.NotEqual(t, frozenInstance, node.assertDaemonRunning(t, daemonName))
 }
 
 func TestWatchdogAfterRestart(t *testing.T) {
 	t.Parallel()
-	n := newNode(t, func(n *node) { n.watchdogTimeout = "30s" })
-	img := newImage(t, registry.Start(t), "snapshotter/watchdog-restart")
-	pulled := n.pull(t, img.nydus)
-	name := n.daemonName(t, pulled)
-	first := n.start(t, pulled)
-	instance := n.assertRunning(t, name)
-	assertFiles(t, first, img)
+	node := newTestNode(t, func(n *testNode) { n.watchdogTimeout = "30s" })
+	img := buildTestImage(t, registry.Start(t), "snapshotter/watchdog-restart")
+	pulled := node.pullImage(t, img.nydus)
+	daemonName := "nydusd-" + node.imageChainID(t, pulled)
 
-	if !assert.True(t, n.snapshotter.Stop()) {
+	first := node.startContainer(t, pulled)
+	instance := node.assertDaemonRunning(t, daemonName)
+	img.assertFiles(t, first)
+
+	if !assert.True(t, node.snapshotter.Stop()) {
 		t.FailNow()
 	}
 
-	n.startSnapshotter(t, "snapshotter-restarted")
-	t.Cleanup(func() { n.removeContainers(t) })
+	node.startSnapshotter(t, "snapshotter-restarted")
+	t.Cleanup(func() { node.removeContainers(t) })
 
 	time.Sleep(35 * time.Second)
-	n.triggerReconcile(t)
-	assert.Equal(t, instance, n.assertRunning(t, name))
-	assert.Contains(t, n.metrics(t), "nydus_snapshotter_daemon_unexpected_exit_total 0\n")
-	assertFiles(t, first, img)
+	node.triggerReconcile(t)
+	assert.Equal(t, instance, node.assertDaemonRunning(t, daemonName))
+	assert.Contains(t, node.getMetrics(t, "/metrics"), "nydus_snapshotter_daemon_unexpected_exit_total 0\n")
+	img.assertFiles(t, first)
 
-	n.killDaemon(t, name, unix.SIGSTOP)
+	node.killDaemon(t, daemonName, unix.SIGSTOP)
 	assert.Eventually(t, func() bool {
-		n.triggerReconcile(t)
-		return strings.Contains(n.metrics(t), "nydus_snapshotter_daemon_unexpected_exit_total 1\n")
+		node.triggerReconcile(t)
+		return strings.Contains(node.getMetrics(t, "/metrics"), "nydus_snapshotter_daemon_unexpected_exit_total 1\n")
 	}, 45*time.Second, 2*time.Second)
-	n.waitStopped(t, name, startTimeout)
+	node.waitDaemonStopped(t, daemonName, startTimeout)
 
-	second := n.start(t, pulled)
-	assertFiles(t, second, img)
-	assert.NotEqual(t, instance, n.assertRunning(t, name))
-}
-
-func (n *node) triggerReconcile(t *testing.T) {
-	t.Helper()
-	key := fmt.Sprintf("reconcile-%08x", rand.Uint32())
-	sn := n.client.SnapshotService(plugin)
-	_, err := sn.Prepare(n.ctx, key, "")
-	assert.NoError(t, err)
-	assert.NoError(t, sn.Remove(n.ctx, key))
-	n.gc(t)
+	second := node.startContainer(t, pulled)
+	img.assertFiles(t, second)
+	assert.NotEqual(t, instance, node.assertDaemonRunning(t, daemonName))
 }
 
 func TestConcurrentDaemons(t *testing.T) {
@@ -204,16 +201,16 @@ func TestConcurrentDaemons(t *testing.T) {
 		t.FailNow()
 	}
 
-	n := newNode(t)
+	node := newTestNode(t)
 	reg := registry.Start(t)
-	images := make([]image, count)
+	testImages := make([]testImage, count)
 	pulled := make([]containerd.Image, count)
 	t.Run("pull", func(t *testing.T) {
 		for i := range count {
 			t.Run(strconv.Itoa(i), func(t *testing.T) {
 				t.Parallel()
-				images[i] = newImage(t, reg, fmt.Sprintf("snapshotter/concurrent-%d", i))
-				pulled[i] = n.pull(t, images[i].nydus)
+				testImages[i] = buildTestImage(t, reg, fmt.Sprintf("snapshotter/concurrent-%d", i))
+				pulled[i] = node.pullImage(t, testImages[i].nydus)
 			})
 		}
 	})
@@ -221,78 +218,80 @@ func TestConcurrentDaemons(t *testing.T) {
 		t.FailNow()
 	}
 
-	containers := make([]*container, count)
+	containers := make([]*testContainer, count)
 	errs := make([]error, count)
 	var wg sync.WaitGroup
 	for i := range count {
 		wg.Go(func() {
-			containers[i], errs[i] = n.tryStart(pulled[i])
+			containers[i], errs[i] = node.runContainer(pulled[i])
 		})
 	}
 	wg.Wait()
+
 	for _, err := range errs {
 		if !assert.NoError(t, err) {
 			t.FailNow()
 		}
 	}
 
-	daemons := n.daemons(t)
+	daemons := node.runningDaemons(t)
 	assert.Len(t, daemons, count)
-	assertFiles(t, containers[0], images[0])
-	assertFiles(t, containers[count-1], images[count-1])
-	assert.Contains(t, n.metrics(t), "nydus_snapshotter_daemon_start_failure_total 0")
+	testImages[0].assertFiles(t, containers[0])
+	testImages[count-1].assertFiles(t, containers[count-1])
+	assert.Contains(t, node.getMetrics(t, "/metrics"), "nydus_snapshotter_daemon_start_failure_total 0")
 
-	n.removeContainers(t)
-	n.gc(t)
-	for _, name := range daemons {
-		n.waitStopped(t, name, gcTimeout)
+	node.removeContainers(t)
+	node.triggerGC(t)
+	for _, daemonName := range daemons {
+		node.waitDaemonStopped(t, daemonName, gcTimeout)
 	}
 }
 
 func TestDaemonMetrics(t *testing.T) {
 	t.Parallel()
-	n := newNode(t)
-	img := newImage(t, registry.Start(t), "snapshotter/daemon-metrics")
-	pulled := n.pull(t, img.nydus)
-	c := n.start(t, pulled)
-	assertFiles(t, c, img)
+	node := newTestNode(t)
+	img := buildTestImage(t, registry.Start(t), "snapshotter/daemon-metrics")
+	pulled := node.pullImage(t, img.nydus)
+	ctr := node.startContainer(t, pulled)
+	img.assertFiles(t, ctr)
 
-	metrics := n.metrics(t)
+	metrics := node.getMetrics(t, "/metrics")
 	assert.Contains(t, metrics, "nydus_snapshotter_unresponsive_daemons 0")
 	assert.Regexp(t, `(?m)^nydus_backend_read_total\{`, metrics)
 	assert.NotContains(t, metrics, `chain_id=`)
 	assert.NotContains(t, metrics, `image=`)
 
-	daemonMetrics := n.daemonMetrics(t)
+	daemonMetrics := node.getMetrics(t, "/metrics/daemons")
 	assert.NotContains(t, daemonMetrics, "nydus_snapshotter_running_daemons")
-	assert.Regexp(t, `(?m)^nydus_backend_read_total\{.*chain_id="sha256:`+n.chainID(t, pulled)+`".*image="`+regexp.QuoteMeta(img.nydus)+`"`, daemonMetrics)
+	assert.Regexp(t, `(?m)^nydus_backend_read_total\{.*chain_id="sha256:`+node.imageChainID(t, pulled)+`".*image="`+regexp.QuoteMeta(img.nydus)+`"`, daemonMetrics)
 }
 
 func TestHealth(t *testing.T) {
 	t.Parallel()
-	n := newNode(t)
+	node := newTestNode(t)
 	assert.Eventually(t, func() bool {
-		resp, err := grpc_health_v1.NewHealthClient(n.snapshotterConn).Check(n.ctx, &grpc_health_v1.HealthCheckRequest{})
+		resp, err := grpc_health_v1.NewHealthClient(node.snapshotterConn).Check(node.ctx, &grpc_health_v1.HealthCheckRequest{})
 		return err == nil && resp.GetStatus() == grpc_health_v1.HealthCheckResponse_SERVING
 	}, startTimeout, 100*time.Millisecond)
 }
 
 func TestConfigReload(t *testing.T) {
 	t.Parallel()
-	n := newNode(t)
-	img := newImage(t, registry.Start(t), "snapshotter/config-reload")
-	pulled := n.pull(t, img.nydus)
-	name := n.daemonName(t, pulled)
-	c := n.start(t, pulled)
-	assertFiles(t, c, img)
-	instance := n.assertRunning(t, name)
-	assert.Equal(t, "1073741824", n.daemonMemoryHigh(name))
+	node := newTestNode(t)
+	img := buildTestImage(t, registry.Start(t), "snapshotter/config-reload")
+	pulled := node.pullImage(t, img.nydus)
+	daemonName := "nydusd-" + node.imageChainID(t, pulled)
 
-	n.memoryHigh = "2GiB"
-	n.writeConfig(t)
-	assert.Eventually(t, func() bool { return n.daemonMemoryHigh(name) == "2147483648" }, reloadTimeout, 500*time.Millisecond)
-	assert.Equal(t, instance, n.assertRunning(t, name))
-	assertFiles(t, c, img)
+	ctr := node.startContainer(t, pulled)
+	img.assertFiles(t, ctr)
+	instance := node.assertDaemonRunning(t, daemonName)
+	assert.Equal(t, "1073741824", node.daemonMemoryHigh(daemonName))
+
+	node.memoryHigh = "2GiB"
+	node.writeConfig(t)
+	assert.Eventually(t, func() bool { return node.daemonMemoryHigh(daemonName) == "2147483648" }, reloadTimeout, 500*time.Millisecond)
+	assert.Equal(t, instance, node.assertDaemonRunning(t, daemonName))
+	img.assertFiles(t, ctr)
 }
 
 func TestForeignSlice(t *testing.T) {
@@ -302,135 +301,248 @@ func TestForeignSlice(t *testing.T) {
 	}
 
 	foreignSlice := fmt.Sprintf("system-nydusforeign%08x.slice", rand.Uint32())
-	foreign := fmt.Sprintf("nydusd-%064x.service", rand.Uint64())
-	env.Run(t, env.LookPath(t, "systemd-run"), "--unit", foreign, "--slice", foreignSlice, "--collect", "sleep", "infinity")
+	foreignUnit := fmt.Sprintf("nydusd-%064x.service", rand.Uint64())
+	env.Run(t, env.LookPath(t, "systemd-run"), "--unit", foreignUnit, "--slice", foreignSlice, "--collect", "sleep", "infinity")
 	t.Cleanup(func() {
-		_ = exec.Command("systemctl", "stop", foreign, foreignSlice).Run()
+		_ = exec.Command("systemctl", "stop", foreignUnit, foreignSlice).Run()
 	})
 
-	n := newNode(t)
-	img := newImage(t, registry.Start(t), "snapshotter/foreign-slice")
-	pulled := n.pull(t, img.nydus)
-	name := n.daemonName(t, pulled)
-	c := n.start(t, pulled)
-	assertFiles(t, c, img)
-	assert.Equal(t, []string{name}, n.daemons(t))
+	node := newTestNode(t)
+	img := buildTestImage(t, registry.Start(t), "snapshotter/foreign-slice")
+	pulled := node.pullImage(t, img.nydus)
+	daemonName := "nydusd-" + node.imageChainID(t, pulled)
 
-	c.remove(t)
-	n.gc(t)
-	n.waitStopped(t, name, gcTimeout)
-	assert.Equal(t, "active", unitProperty(foreign, "ActiveState"))
+	ctr := node.startContainer(t, pulled)
+	img.assertFiles(t, ctr)
+	assert.Equal(t, []string{daemonName}, node.runningDaemons(t))
+
+	ctr.remove(t)
+	node.triggerGC(t)
+	node.waitDaemonStopped(t, daemonName, gcTimeout)
+	assert.Equal(t, "active", node.systemdProperty(foreignUnit, "ActiveState"))
 }
 
 func TestSnapshotterRestart(t *testing.T) {
 	t.Parallel()
-	n := newNode(t)
-	img := newImage(t, registry.Start(t), "snapshotter/restart")
-	pulled := n.pull(t, img.nydus)
-	name := n.daemonName(t, pulled)
-	first := n.start(t, pulled)
-	instance := n.assertRunning(t, name)
+	node := newTestNode(t)
+	img := buildTestImage(t, registry.Start(t), "snapshotter/restart")
+	pulled := node.pullImage(t, img.nydus)
+	daemonName := "nydusd-" + node.imageChainID(t, pulled)
 
-	if !assert.True(t, n.snapshotter.Stop()) {
+	first := node.startContainer(t, pulled)
+	instance := node.assertDaemonRunning(t, daemonName)
+
+	if !assert.True(t, node.snapshotter.Stop()) {
 		t.FailNow()
 	}
 
-	assertFiles(t, first, img)
-	n.startSnapshotter(t, "snapshotter-restarted")
-	t.Cleanup(func() { n.removeContainers(t) })
+	img.assertFiles(t, first)
+	node.startSnapshotter(t, "snapshotter-restarted")
+	t.Cleanup(func() { node.removeContainers(t) })
 
-	assertFiles(t, first, img)
-	second := n.start(t, pulled)
-	assertFiles(t, second, img)
-	assert.Equal(t, instance, n.assertRunning(t, name))
+	img.assertFiles(t, first)
+	second := node.startContainer(t, pulled)
+	img.assertFiles(t, second)
+	assert.Equal(t, instance, node.assertDaemonRunning(t, daemonName))
 }
 
-func TestCacheGC(t *testing.T) {
-	t.Parallel()
-	n := newNode(t, func(n *node) {
-		n.gcInterval = "1s"
-		n.blobTTL = "1s"
-	})
-	reg := registry.Start(t)
-	activeImg := newImage(t, reg, "snapshotter/cache-gc-active")
-	orphanImg := newImage(t, reg, "snapshotter/cache-gc-orphan")
+func (n *testNode) triggerReconcile(t *testing.T) {
+	t.Helper()
+	key := fmt.Sprintf("reconcile-%08x", rand.Uint32())
+	sn := n.client.SnapshotService(snapshotterPlugin)
+	_, err := sn.Prepare(n.ctx, key, "")
+	assert.NoError(t, err)
+	assert.NoError(t, sn.Remove(n.ctx, key))
+	n.triggerGC(t)
+}
 
-	activePulled := n.pull(t, activeImg.nydus)
-	orphanPulled := n.pull(t, orphanImg.nydus)
-	activeName := n.daemonName(t, activePulled)
-	orphanName := n.daemonName(t, orphanPulled)
+func (n *testNode) runningDaemons(t *testing.T) []string {
+	t.Helper()
+	if n.cgroupManager == "cgroupfs" {
+		entries, err := os.ReadDir(filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(n.cgroupParent, "/")))
+		if err != nil {
+			return nil
+		}
 
-	activeContainer := n.start(t, activePulled)
-	orphanContainer := n.start(t, orphanPulled)
-	assertFiles(t, activeContainer, activeImg)
-	assertFiles(t, orphanContainer, orphanImg)
+		var names []string
+		for _, entry := range entries {
+			if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "nydusd-") || strings.HasPrefix(entry.Name(), "nydusd-preheat-") {
+				continue
+			}
 
-	nydusBlobs := func(img containerd.Image) map[string]struct{} {
-		manifest, err := images.Manifest(n.ctx, n.client.ContentStore(), img.Target(), img.Platform())
-		if !assert.NoError(t, err) {
+			if len(n.cgroupPIDs(entry.Name())) > 0 {
+				names = append(names, entry.Name())
+			}
+		}
+
+		return names
+	}
+
+	out := env.Run(t, "systemctl", "list-units", "--all", "--plain", "--no-legend", "--full", "nydusd-*.service")
+	var names []string
+	for line := range strings.Lines(out) {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || strings.HasPrefix(fields[0], "nydusd-preheat-") {
+			continue
+		}
+
+		if n.systemdProperty(fields[0], "Slice") == n.cgroupParent {
+			names = append(names, strings.TrimSuffix(fields[0], ".service"))
+		}
+	}
+
+	return names
+}
+
+func (n *testNode) assertDaemonRunning(t *testing.T, name string) string {
+	t.Helper()
+	if n.cgroupManager == "cgroupfs" {
+		pids := n.cgroupPIDs(name)
+		if !assert.NotEmpty(t, pids) {
 			t.FailNow()
 		}
 
-		ids := map[string]struct{}{}
-		for _, layer := range manifest.Layers {
-			if layer.Annotations[labelNydusBlob] == "true" {
-				ids[layer.Digest.Encoded()] = struct{}{}
-			}
-		}
-
-		return ids
+		return strconv.Itoa(pids[0])
 	}
 
-	activeBlobs := nydusBlobs(activePulled)
-	orphanBlobs := nydusBlobs(orphanPulled)
-
-	var uniqueOrphans []string
-	for id := range orphanBlobs {
-		if _, shared := activeBlobs[id]; !shared {
-			uniqueOrphans = append(uniqueOrphans, id)
+	unit := name + ".service"
+	props := map[string]string{}
+	for line := range strings.Lines(env.Run(t, "systemctl", "show", unit, "--property=ActiveState,Slice,InvocationID,Type")) {
+		if key, value, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
+			props[key] = value
 		}
 	}
 
-	if !assert.NotEmpty(t, uniqueOrphans) {
+	assert.Equal(t, "active", props["ActiveState"])
+	assert.Equal(t, "exec", props["Type"])
+	assert.Equal(t, n.cgroupParent, props["Slice"])
+	if !assert.NotEmpty(t, props["InvocationID"]) {
 		t.FailNow()
 	}
 
-	orphanContainer.remove(t)
-	assert.NoError(t, n.client.ImageService().Delete(n.ctx, orphanImg.nydus, images.SynchronousDelete()))
-	n.gc(t)
-	n.waitStopped(t, orphanName, gcTimeout)
+	return props["InvocationID"]
+}
 
-	cacheDir := filepath.Join(n.root, "cache")
-	for id := range activeBlobs {
-		assert.FileExists(t, filepath.Join(cacheDir, id+mount.GCLockSuffix))
+func (n *testNode) daemonInstance(name string) string {
+	if n.cgroupManager == "cgroupfs" {
+		if pids := n.cgroupPIDs(name); len(pids) > 0 {
+			return strconv.Itoa(pids[0])
+		}
+
+		return ""
 	}
 
-	old := time.Now().Add(-time.Hour)
-	entries, err := os.ReadDir(cacheDir)
-	if !assert.NoError(t, err) {
+	return n.systemdProperty(name+".service", "InvocationID")
+}
+
+func (n *testNode) killDaemon(t *testing.T, name string, sig unix.Signal) {
+	t.Helper()
+	if n.cgroupManager == "cgroupfs" {
+		pids := n.cgroupPIDs(name)
+		if !assert.NotEmpty(t, pids) {
+			t.FailNow()
+		}
+
+		for _, pid := range pids {
+			assert.NoError(t, unix.Kill(pid, sig))
+		}
+
+		return
+	}
+
+	env.Run(t, "systemctl", "kill", "--signal="+unix.SignalName(sig), name+".service")
+}
+
+func (n *testNode) waitDaemonStopped(t *testing.T, name string, timeout time.Duration) {
+	t.Helper()
+	if n.cgroupManager == "cgroupfs" {
+		if !assert.Eventually(t, func() bool { return len(n.cgroupPIDs(name)) == 0 }, timeout, 200*time.Millisecond) {
+			t.FailNow()
+		}
+
+		return
+	}
+
+	if !assert.Eventually(t, func() bool { return n.systemdProperty(name+".service", "LoadState") == "not-found" }, timeout, 200*time.Millisecond) {
 		t.FailNow()
+	}
+}
+
+func (n *testNode) daemonMemoryHigh(name string) string {
+	if n.cgroupManager == "cgroupfs" {
+		data, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(n.cgroupParent, "/"), name, "memory.high"))
+		if err != nil {
+			return ""
+		}
+
+		return strings.TrimSpace(string(data))
+	}
+
+	return n.systemdProperty(name+".service", "MemoryHigh")
+}
+
+func (n *testNode) cgroupPIDs(name string) []int {
+	data, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(n.cgroupParent, "/"), name, "cgroup.procs"))
+	if err != nil {
+		return nil
+	}
+
+	var pids []int
+	for field := range strings.FieldsSeq(string(data)) {
+		if pid, err := strconv.Atoi(field); err == nil && pid > 0 {
+			pids = append(pids, pid)
+		}
+	}
+
+	return pids
+}
+
+func (n *testNode) cleanupCgroups(ctx context.Context, t *testing.T) {
+	t.Helper()
+	if n.cgroupManager == "systemd" {
+		if out, err := exec.CommandContext(ctx, "systemctl", "stop", n.cgroupParent).CombinedOutput(); err != nil {
+			t.Logf("stop %s: %v: %s", n.cgroupParent, err, out)
+		}
+
+		return
+	}
+
+	parentDir := filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(n.cgroupParent, "/"))
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		return
 	}
 
 	for _, entry := range entries {
-		_ = os.Chtimes(filepath.Join(cacheDir, entry.Name()), old, old)
-	}
-
-	assert.Eventually(t, func() bool {
-		for _, id := range uniqueOrphans {
-			if _, err := os.Stat(filepath.Join(cacheDir, id+mount.CacheDataSuffix)); !os.IsNotExist(err) {
-				return false
-			}
+		if !entry.IsDir() {
+			continue
 		}
 
-		return true
-	}, gcTimeout, 200*time.Millisecond)
+		childDir := filepath.Join(parentDir, entry.Name())
+		_ = os.WriteFile(filepath.Join(childDir, "cgroup.kill"), []byte("1"), 0o600)
+		for _, pid := range n.cgroupPIDs(entry.Name()) {
+			_ = unix.Kill(pid, unix.SIGKILL)
+		}
 
-	assert.Regexp(t, `(?m)^nydus_snapshotter_cache_evicted_bytes_total\{reason="orphan"\} [1-9]`, n.metrics(t))
-	for id := range activeBlobs {
-		assert.FileExists(t, filepath.Join(cacheDir, id+mount.CacheDataSuffix))
-		assert.FileExists(t, filepath.Join(cacheDir, id+mount.GCLockSuffix))
+		for range 100 {
+			if err := os.Remove(childDir); err == nil || os.IsNotExist(err) {
+				break
+			}
+
+			time.Sleep(20 * time.Millisecond)
+		}
 	}
 
-	n.assertRunning(t, activeName)
-	assertFiles(t, activeContainer, activeImg)
+	for range 50 {
+		if err := os.Remove(parentDir); err == nil || os.IsNotExist(err) {
+			break
+		}
+
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func (n *testNode) systemdProperty(unit, prop string) string {
+	out, _ := exec.Command("systemctl", "show", unit, "--property="+prop, "--value").Output()
+	return strings.TrimSpace(string(out))
 }

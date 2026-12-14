@@ -9,45 +9,53 @@ import (
 
 	nydussnapshotterv1 "d7y.io/api/v2/pkg/apis/nydussnapshotter/v1"
 	"github.com/containerd/containerd/v2/core/images"
-	"github.com/dragonflyoss/nydus/tests/e2e/util/registry"
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/dragonflyoss/nydus/tests/e2e/util/registry"
 )
 
 const preheatTimeout = 2 * time.Minute
 
 func TestPreheat(t *testing.T) {
 	t.Parallel()
-	n := newNode(t)
+	node := newTestNode(t)
 	origin := registry.Start(t)
-	auth := startBasicAuth(t, origin, "nydus", "secret")
-	img := newImage(t, origin, "snapshotter/preheat").on(auth.host)
-	n.user, n.password = "nydus", "secret"
-	pulled := n.pull(t, img.nydus)
-	chainID := n.chainID(t, pulled)
-	dir := filepath.Join(n.runDir, "preheat", chainID)
-	client := nydussnapshotterv1.NewNydusSnapshotterClient(n.snapshotterConn)
-	stat := &nydussnapshotterv1.StatPreheatImageRequest{Image: img.nydus, Namespace: &n.namespace}
+	authReg := registry.StartBasicAuth(t, origin.URL, "nydus", "secret")
+	img := buildTestImage(t, origin, "snapshotter/preheat").withHost(authReg.Host)
+	node.username, node.password = "nydus", "secret"
+
+	pulled := node.pullImage(t, img.nydus)
+	chainID := node.imageChainID(t, pulled)
+	preheatDir := filepath.Join(node.runtimeDir, "preheat", chainID)
+	client := nydussnapshotterv1.NewNydusSnapshotterClient(node.snapshotterConn)
+	statReq := &nydussnapshotterv1.StatPreheatImageRequest{Image: img.nydus, Namespace: &node.namespace}
 	waitPreheat := func() *nydussnapshotterv1.StatPreheatImageResponse {
 		var (
-			preheat *nydussnapshotterv1.StatPreheatImageResponse
-			err     error
+			resp *nydussnapshotterv1.StatPreheatImageResponse
+			err  error
 		)
 		if !assert.Eventually(t, func() bool {
-			preheat, err = client.StatPreheatImage(n.ctx, stat)
-			return err != nil || preheat.GetState() == nydussnapshotterv1.ImageState_SUCCEEDED || preheat.GetState() == nydussnapshotterv1.ImageState_FAILED
+			resp, err = client.StatPreheatImage(node.ctx, statReq)
+			return err != nil || resp.GetState() == nydussnapshotterv1.ImageState_SUCCEEDED || resp.GetState() == nydussnapshotterv1.ImageState_FAILED
 		}, preheatTimeout, 100*time.Millisecond) || !assert.NoError(t, err) {
 			t.FailNow()
 		}
 
-		return preheat
+		return resp
 	}
 
-	_, err := client.StatPreheatImage(n.ctx, stat)
+	_, err := client.StatPreheatImage(node.ctx, statReq)
 	assert.Equal(t, codes.NotFound, status.Code(err))
 
-	_, err = client.PreheatImage(n.ctx, n.preheatRequest(img.nydus, "nydus", "wrong"))
+	_, err = client.PreheatImage(node.ctx, &nydussnapshotterv1.PreheatImageRequest{
+		Image:     img.nydus,
+		Namespace: &node.namespace,
+		Auth: &nydussnapshotterv1.PreheatImageRequest_BasicAuth{
+			BasicAuth: &nydussnapshotterv1.BasicAuth{Username: "nydus", Password: "wrong"},
+		},
+	})
 	if !assert.NoError(t, err) {
 		t.FailNow()
 	}
@@ -60,9 +68,15 @@ func TestPreheat(t *testing.T) {
 	}))
 	assert.Contains(t, failed.GetDescription(), "401")
 	assert.NotContains(t, failed.GetDescription(), "wrong")
-	assert.NoFileExists(t, filepath.Join(dir, "config.yaml"))
+	assert.NoFileExists(t, filepath.Join(preheatDir, "config.yaml"))
 
-	_, err = client.PreheatImage(n.ctx, n.preheatRequest(img.nydus, "nydus", "secret"))
+	_, err = client.PreheatImage(node.ctx, &nydussnapshotterv1.PreheatImageRequest{
+		Image:     img.nydus,
+		Namespace: &node.namespace,
+		Auth: &nydussnapshotterv1.PreheatImageRequest_BasicAuth{
+			BasicAuth: &nydussnapshotterv1.BasicAuth{Username: "nydus", Password: "secret"},
+		},
+	})
 	if !assert.NoError(t, err) {
 		t.FailNow()
 	}
@@ -71,39 +85,39 @@ func TestPreheat(t *testing.T) {
 	assert.Equal(t, nydussnapshotterv1.ImageState_SUCCEEDED, succeeded.GetState())
 	assert.Nil(t, succeeded.Description)
 
-	manifest, err := images.Manifest(n.ctx, n.client.ContentStore(), pulled.Target(), pulled.Platform())
+	manifest, err := images.Manifest(node.ctx, node.client.ContentStore(), pulled.Target(), pulled.Platform())
 	if !assert.NoError(t, err) {
 		t.FailNow()
 	}
 
-	var layers, blobs []string
+	var layerDigests, blobDigests []string
 	for _, layer := range manifest.Layers {
 		if layer.Annotations[labelNydusBlob] == "true" {
-			layers = append(layers, layer.Digest.String())
+			layerDigests = append(layerDigests, layer.Digest.String())
 		}
 	}
 
-	var contentLength uint64
+	var totalContentLength uint64
 	for _, blob := range succeeded.GetBlobs() {
-		blobs = append(blobs, blob.GetDigest())
-		contentLength += blob.GetContentLength()
+		blobDigests = append(blobDigests, blob.GetDigest())
+		totalContentLength += blob.GetContentLength()
 		assert.True(t, blob.GetIsFinished())
 		assert.Equal(t, blob.GetContentLength(), blob.GetFinishedContentLength())
 	}
-	assert.NotEmpty(t, layers)
-	assert.ElementsMatch(t, layers, blobs)
-	assert.Positive(t, contentLength)
-	assert.NoFileExists(t, filepath.Join(dir, "config.yaml"))
-	n.waitStopped(t, "nydusd-preheat-"+chainID, startTimeout)
+	assert.NotEmpty(t, layerDigests)
+	assert.ElementsMatch(t, layerDigests, blobDigests)
+	assert.Positive(t, totalContentLength)
+	assert.NoFileExists(t, filepath.Join(preheatDir, "config.yaml"))
+	node.waitDaemonStopped(t, "nydusd-preheat-"+chainID, startTimeout)
 
-	gets, challenges := origin.Faults.BlobGets(), auth.challenges.Load()
+	gets, challenges := origin.Faults.BlobGets(), authReg.Challenges()
 	assert.Positive(t, gets)
-	c := n.start(t, pulled)
-	assertFiles(t, c, img)
+	ctr := node.startContainer(t, pulled)
+	img.assertFiles(t, ctr)
 	assert.Equal(t, gets, origin.Faults.BlobGets())
-	assert.Equal(t, challenges, auth.challenges.Load())
+	assert.Equal(t, challenges, authReg.Challenges())
 
-	metrics := n.metrics(t)
+	metrics := node.getMetrics(t, "/metrics")
 	assert.Contains(t, metrics, "nydus_snapshotter_preheat_total 2")
 	assert.Contains(t, metrics, "nydus_snapshotter_preheat_failure_total 1")
 	assert.Contains(t, metrics, "nydus_snapshotter_running_preheats 0")
@@ -111,37 +125,31 @@ func TestPreheat(t *testing.T) {
 
 func TestPreheatRejected(t *testing.T) {
 	t.Parallel()
-	n := newNode(t)
+	node := newTestNode(t)
 	reg := registry.Start(t)
-	img := newImage(t, reg, "snapshotter/preheat-rejected")
-	n.pull(t, img.oci)
-	client := nydussnapshotterv1.NewNydusSnapshotterClient(n.snapshotterConn)
+	img := buildTestImage(t, reg, "snapshotter/preheat-rejected")
+	node.pullImage(t, img.oci)
 
-	_, err := client.PreheatImage(n.ctx, n.preheatRequest(img.oci, "nydus", "secret"))
-	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
-
-	_, err = client.PreheatImage(n.ctx, n.preheatRequest(img.nydus, "nydus", "secret"))
-	assert.Equal(t, codes.NotFound, status.Code(err))
-
-	_, err = client.PreheatImage(n.ctx, &nydussnapshotterv1.PreheatImageRequest{Image: img.oci, Namespace: &n.namespace})
-	assert.Equal(t, codes.InvalidArgument, status.Code(err))
-
-	_, err = client.StatPreheatImage(n.ctx, &nydussnapshotterv1.StatPreheatImageRequest{Image: img.oci, Namespace: &n.namespace})
-	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
-
-	_, err = client.StatPreheatImage(n.ctx, &nydussnapshotterv1.StatPreheatImageRequest{Image: img.nydus, Namespace: &n.namespace})
-	assert.Equal(t, codes.NotFound, status.Code(err))
-
-	_, err = client.StatPreheatImage(n.ctx, &nydussnapshotterv1.StatPreheatImageRequest{Namespace: &n.namespace})
-	assert.Equal(t, codes.InvalidArgument, status.Code(err))
-}
-
-func (n *node) preheatRequest(ref, user, password string) *nydussnapshotterv1.PreheatImageRequest {
-	return &nydussnapshotterv1.PreheatImageRequest{
-		Image:     ref,
-		Namespace: &n.namespace,
-		Auth: &nydussnapshotterv1.PreheatImageRequest_BasicAuth{
-			BasicAuth: &nydussnapshotterv1.BasicAuth{Username: user, Password: password},
-		},
+	client := nydussnapshotterv1.NewNydusSnapshotterClient(node.snapshotterConn)
+	basicAuth := &nydussnapshotterv1.PreheatImageRequest_BasicAuth{
+		BasicAuth: &nydussnapshotterv1.BasicAuth{Username: "nydus", Password: "secret"},
 	}
+
+	_, err := client.PreheatImage(node.ctx, &nydussnapshotterv1.PreheatImageRequest{Image: img.oci, Namespace: &node.namespace, Auth: basicAuth})
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+
+	_, err = client.PreheatImage(node.ctx, &nydussnapshotterv1.PreheatImageRequest{Image: img.nydus, Namespace: &node.namespace, Auth: basicAuth})
+	assert.Equal(t, codes.NotFound, status.Code(err))
+
+	_, err = client.PreheatImage(node.ctx, &nydussnapshotterv1.PreheatImageRequest{Image: img.oci, Namespace: &node.namespace})
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
+
+	_, err = client.StatPreheatImage(node.ctx, &nydussnapshotterv1.StatPreheatImageRequest{Image: img.oci, Namespace: &node.namespace})
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+
+	_, err = client.StatPreheatImage(node.ctx, &nydussnapshotterv1.StatPreheatImageRequest{Image: img.nydus, Namespace: &node.namespace})
+	assert.Equal(t, codes.NotFound, status.Code(err))
+
+	_, err = client.StatPreheatImage(node.ctx, &nydussnapshotterv1.StatPreheatImageRequest{Namespace: &node.namespace})
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
 }

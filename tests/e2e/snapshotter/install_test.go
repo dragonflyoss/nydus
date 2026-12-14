@@ -19,47 +19,48 @@ import (
 
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
-	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
-	"github.com/dragonflyoss/nydus/tests/e2e/util/registry"
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/unix"
+
+	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
+	"github.com/dragonflyoss/nydus/tests/e2e/util/registry"
 )
 
 const (
-	installerRoot                 = "/opt/nydus-installer"
-	tokenDir                      = installerRoot + "/var/run/secrets/kubernetes.io/serviceaccount"
-	installerConfig               = "\ninstaller:\n  sync_interval: 1s\n"
-	nodeLabelConfig               = "  node_label:\n    enable: true\n"
-	nydusSnapshotterBinary        = "/usr/local/bin/nydus-snapshotter"
-	nydusBinary                   = "/usr/local/bin/nydus"
-	hostUnitDir                   = "/etc/systemd/system"
-	nydusLink                     = "/opt/nydus-snapshotter/bin/current/nydus"
+	installerRootDir              = "/opt/nydus-installer"
+	installerTokenDir             = installerRootDir + "/var/run/secrets/kubernetes.io/serviceaccount"
+	installerSectionConfig        = "\ninstaller:\n  sync_interval: 1s\n"
+	nodeLabelSectionConfig        = "  node_label:\n    enable: true\n"
+	nydusSnapshotterBinaryPath    = "/usr/local/bin/nydus-snapshotter"
+	nydusBinaryPath               = "/usr/local/bin/nydus"
+	hostSystemdUnitDir            = "/etc/systemd/system"
+	nydusCurrentLinkPath          = "/opt/nydus-snapshotter/bin/current/nydus"
 	nydusBinaryVersionsDir        = "/opt/nydus-snapshotter/versions"
-	hostConfig                    = "/etc/nydus-snapshotter/config.yaml"
-	kubernetesDir                 = "/run/nydus-snapshotter/kubernetes"
-	restartRequiredFile           = "/run/nydus-snapshotter/restart-required"
+	hostSnapshotterConfigPath     = "/etc/nydus-snapshotter/config.yaml"
+	hostKubernetesDir             = "/run/nydus-snapshotter/kubernetes"
+	restartRequiredFilePath       = "/run/nydus-snapshotter/restart-required"
 	nydusSnapshotterServiceUnit   = "nydus-snapshotter-v3.service"
-	nydusSnapshotterV2Binary      = "/usr/local/bin/containerd-nydus-grpc"
-	nydusSnapshotterV2Config      = "/etc/nydus/config.toml"
+	nydusSnapshotterV2BinaryPath  = "/usr/local/bin/containerd-nydus-grpc"
+	nydusSnapshotterV2ConfigPath  = "/etc/nydus/config.toml"
 	nydusSnapshotterV2ServiceUnit = "nydus-snapshotter.service"
-	nydusdBinary                  = "/usr/local/bin/nydusd"
-	metricsURL                    = "http://127.0.0.1:4010/metrics"
-	nodeLabel                     = "d7y.io/nydus-snapshotter"
-	containerdConfig              = "/etc/containerd/config.toml"
-	proxyPlugin                   = "\n[proxy_plugins.nydus]\n  type = \"snapshot\"\n  address = \"/run/nydus-snapshotter/nydus-snapshotter.sock\"\n"
-	installed                     = "installed, keeping the config and the credentials in sync"
+	nydusdBinaryPath              = "/usr/local/bin/nydusd"
+	installerMetricsURL           = "http://127.0.0.1:4010/metrics"
+	nodeReadyLabel                = "d7y.io/nydus-snapshotter"
+	containerdConfigPath          = "/etc/containerd/config.toml"
+	proxyPluginSnippet            = "\n[proxy_plugins.nydus]\n  type = \"snapshot\"\n  address = \"/run/nydus-snapshotter/nydus-snapshotter.sock\"\n"
+	installedLogLine              = "installed, keeping the config and the credentials in sync"
 	bootTimeout                   = time.Minute
 	installTimeout                = time.Minute
 	syncTimeout                   = 30 * time.Second
 )
 
 type installNode struct {
-	docker     string
-	name       string
-	dir        string
-	installer  string
-	config     string
-	installers int
+	dockerBin      string
+	containerName  string
+	workDir        string
+	installerCfg   string
+	config         string
+	installerCount int
 }
 
 func newInstallNode(t *testing.T) *installNode {
@@ -68,140 +69,132 @@ func newInstallNode(t *testing.T) *installNode {
 		t.Skip("installer tests require systemd")
 	}
 
-	image := os.Getenv("NYDUS_E2E_NODE_IMAGE")
-	if image == "" {
+	nodeImage := os.Getenv("NYDUS_E2E_NODE_IMAGE")
+	if nodeImage == "" {
 		env.Skipf(t, "NYDUS_E2E_NODE_IMAGE is not set")
 	}
 
 	n := &installNode{
-		docker:    env.LookPath(t, "docker"),
-		name:      fmt.Sprintf("nydus-e2e-install-%08x", rand.Uint32()),
-		dir:       t.TempDir(),
-		installer: installerConfig,
+		dockerBin:     env.LookPath(t, "docker"),
+		containerName: fmt.Sprintf("nydus-e2e-install-%08x", rand.Uint32()),
+		workDir:       t.TempDir(),
+		installerCfg:  installerSectionConfig,
 	}
-	env.Run(t, n.docker, "run", "--detach", "--name", n.name, "--privileged",
+	env.Run(t, n.dockerBin, "run", "--detach", "--name", n.containerName, "--privileged",
 		"--security-opt", "seccomp=unconfined", "--security-opt", "apparmor=unconfined",
 		"--tmpfs", "/tmp", "--tmpfs", "/run", "--volume", "/var", "--volume", "/lib/modules:/lib/modules:ro",
-		"--cgroupns=private", "--tty", image)
+		"--cgroupns=private", "--tty", nodeImage)
 	t.Cleanup(func() {
 		if t.Failed() {
-			out, _ := exec.Command(n.docker, "exec", n.name, "journalctl", "--no-pager", "--output", "short-precise",
+			out, _ := exec.Command(n.dockerBin, "exec", n.containerName, "journalctl", "--no-pager", "--output", "short-precise",
 				"--unit", nydusSnapshotterServiceUnit, "--unit", "nydus-installer-*").CombinedOutput()
-			t.Logf("journal of %s:\n%s", n.name, out)
+			t.Logf("journal of %s:\n%s", n.containerName, out)
 		}
 
-		_ = exec.Command(n.docker, "rm", "--force", "--volumes", n.name).Run()
+		_ = exec.Command(n.dockerBin, "rm", "--force", "--volumes", n.containerName).Run()
 	})
 
-	n.waitBooted(t)
-	snapshotter, err := os.ReadFile(env.Snapshotter(t))
-	if !assert.NoError(t, err) {
-		t.FailNow()
-	}
-
-	n.exec(t, "mkdir", "-p", installerRoot+filepath.Dir(nydusSnapshotterBinary), installerRoot+hostUnitDir,
-		installerRoot+filepath.Dir(hostConfig), tokenDir, installerRoot+"/host",
-		installerRoot+"/usr/bin", installerRoot+"/usr/lib", installerRoot+"/usr/lib64")
-	for _, dir := range []string{"bin", "lib", "lib64"} {
-		n.exec(t, "ln", "-s", "usr/"+dir, installerRoot+"/"+dir)
-	}
-
-	n.write(t, installerRoot+nydusSnapshotterBinary, string(snapshotter), 0o755)
-	n.write(t, installerRoot+nydusBinary, "#!/bin/sh\necho 'nydus 3.0.0-e2e (1a2b3c4d5, 2026-01-02)'\n", 0o755)
-	n.write(t, installerRoot+hostUnitDir+"/"+nydusSnapshotterServiceUnit, shipped(t, "systemd", nydusSnapshotterServiceUnit), 0o644)
-
-	n.writeShippedConfig(t)
-
-	return n
-}
-
-func shipped(t *testing.T, elem ...string) string {
-	t.Helper()
-	repo, err := env.RepoRoot()
-	if !assert.NoError(t, err) {
-		t.FailNow()
-	}
-
-	data, err := os.ReadFile(filepath.Join(append([]string{repo, "nydus-snapshotter", "deploy"}, elem...)...))
-	if !assert.NoError(t, err) {
-		t.FailNow()
-	}
-
-	return string(data)
-}
-
-func (i *installNode) waitBooted(t *testing.T) {
-	t.Helper()
 	if !assert.Eventually(t, func() bool {
-		state, _ := i.tryExec("systemctl", "is-system-running")
+		state, _ := n.execOutput("systemctl", "is-system-running")
 		return state == "running" || state == "degraded"
 	}, bootTimeout, 200*time.Millisecond) {
 		t.FailNow()
 	}
-}
 
-func (i *installNode) exec(t *testing.T, args ...string) string {
-	t.Helper()
-	return strings.TrimSpace(env.Run(t, i.docker, append([]string{"exec", i.name}, args...)...))
-}
-
-func (i *installNode) tryExec(args ...string) (string, error) {
-	out, err := exec.Command(i.docker, append([]string{"exec", i.name}, args...)...).Output()
-
-	return strings.TrimSpace(string(out)), err
-}
-
-func (i *installNode) write(t *testing.T, path, data string, mode os.FileMode) {
-	t.Helper()
-	local := filepath.Join(i.dir, filepath.Base(path))
-	if !assert.NoError(t, os.WriteFile(local, []byte(data), mode)) || !assert.NoError(t, os.Chmod(local, mode)) {
+	snapshotterBin, err := os.ReadFile(env.Snapshotter(t))
+	if !assert.NoError(t, err) {
 		t.FailNow()
 	}
 
-	env.Run(t, i.docker, "cp", local, i.name+":"+path)
-}
+	n.exec(t, "mkdir", "-p",
+		installerRootDir+filepath.Dir(nydusSnapshotterBinaryPath),
+		installerRootDir+hostSystemdUnitDir,
+		installerRootDir+filepath.Dir(hostSnapshotterConfigPath),
+		installerTokenDir,
+		installerRootDir+"/host",
+		installerRootDir+"/usr/bin",
+		installerRootDir+"/usr/lib",
+		installerRootDir+"/usr/lib64",
+	)
+	for _, dir := range []string{"bin", "lib", "lib64"} {
+		n.exec(t, "ln", "-s", "usr/"+dir, installerRootDir+"/"+dir)
+	}
 
-func (i *installNode) writeConfig(t *testing.T, config string) {
-	t.Helper()
-	i.config = config + i.installer
-	i.write(t, installerRoot+hostConfig, i.config, 0o644)
-}
+	repoRoot, err := env.RepoRoot()
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
 
-func (i *installNode) writeShippedConfig(t *testing.T) {
-	t.Helper()
-	config, _, found := strings.Cut(shipped(t, "nydus-snapshotter", "config.yaml"), "\ninstaller:\n")
+	unitData, err := os.ReadFile(filepath.Join(repoRoot, "nydus-snapshotter", "deploy", "systemd", nydusSnapshotterServiceUnit))
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
+	configData, err := os.ReadFile(filepath.Join(repoRoot, "nydus-snapshotter", "deploy", "nydus-snapshotter", "config.yaml"))
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
+	n.writeFile(t, installerRootDir+nydusSnapshotterBinaryPath, string(snapshotterBin), 0o755)
+	n.writeFile(t, installerRootDir+nydusBinaryPath, "#!/bin/sh\necho 'nydus 3.0.0-e2e (1a2b3c4d5, 2026-01-02)'\n", 0o755)
+	n.writeFile(t, installerRootDir+hostSystemdUnitDir+"/"+nydusSnapshotterServiceUnit, string(unitData), 0o644)
+
+	baseConfig, _, found := strings.Cut(string(configData), "\ninstaller:\n")
 	if !assert.True(t, found) {
 		t.FailNow()
 	}
 
-	i.writeConfig(t, config+"\n")
+	n.config = baseConfig + "\n" + n.installerCfg
+	n.writeFile(t, installerRootDir+hostSnapshotterConfigPath, n.config, 0o644)
+
+	return n
 }
 
-func (i *installNode) start(t *testing.T, environment ...string) string {
+func (n *installNode) exec(t *testing.T, args ...string) string {
 	t.Helper()
-	i.installers++
-	unit := fmt.Sprintf("nydus-installer-%d.service", i.installers)
+	return strings.TrimSpace(env.Run(t, n.dockerBin, append([]string{"exec", n.containerName}, args...)...))
+}
+
+func (n *installNode) execOutput(args ...string) (string, error) {
+	out, err := exec.Command(n.dockerBin, append([]string{"exec", n.containerName}, args...)...).Output()
+	return strings.TrimSpace(string(out)), err
+}
+
+func (n *installNode) writeFile(t *testing.T, path, data string, mode os.FileMode) {
+	t.Helper()
+	localPath := filepath.Join(n.workDir, filepath.Base(path))
+	if !assert.NoError(t, os.WriteFile(localPath, []byte(data), mode)) || !assert.NoError(t, os.Chmod(localPath, mode)) {
+		t.FailNow()
+	}
+
+	env.Run(t, n.dockerBin, "cp", localPath, n.containerName+":"+path)
+}
+
+func (n *installNode) startInstaller(t *testing.T, envVars ...string) string {
+	t.Helper()
+	n.installerCount++
+	unit := fmt.Sprintf("nydus-installer-%d.service", n.installerCount)
 	args := []string{
 		"systemd-run", "--unit", unit, "--collect",
-		"--property", "RootDirectory=" + installerRoot,
+		"--property", "RootDirectory=" + installerRootDir,
 		"--property", "MountAPIVFS=yes",
 		"--property", "BindPaths=/:/host /run/systemd -/run/dbus",
 		"--property", "BindReadOnlyPaths=/usr/bin /usr/lib -/usr/lib64",
 	}
-	for _, variable := range environment {
-		args = append(args, "--setenv", variable)
+	for _, kv := range envVars {
+		args = append(args, "--setenv", kv)
 	}
 
-	i.exec(t, append(args, nydusSnapshotterBinary, "install")...)
-
+	n.exec(t, append(args, nydusSnapshotterBinaryPath, "install")...)
 	return unit
 }
 
-func (i *installNode) install(t *testing.T, environment ...string) string {
+func (n *installNode) install(t *testing.T, envVars ...string) string {
 	t.Helper()
-	unit := i.start(t, environment...)
+	unit := n.startInstaller(t, envVars...)
 	if !assert.Eventually(t, func() bool {
-		return strings.Contains(i.journal(unit), installed)
+		out, _ := n.execOutput("journalctl", "--no-pager", "--output", "cat", "--unit", unit)
+		return strings.Contains(out, installedLogLine)
 	}, installTimeout, 200*time.Millisecond) {
 		t.FailNow()
 	}
@@ -209,252 +202,262 @@ func (i *installNode) install(t *testing.T, environment ...string) string {
 	return unit
 }
 
-func (i *installNode) journal(unit string) string {
-	out, _ := i.tryExec("journalctl", "--no-pager", "--output", "cat", "--unit", unit)
-
-	return out
+func (n *installNode) unitProperty(t *testing.T, unit, prop string) string {
+	t.Helper()
+	return n.exec(t, "systemctl", "show", unit, "--property="+prop, "--value")
 }
 
-func (i *installNode) property(t *testing.T, unit, name string) string {
+func (n *installNode) assertServing(t *testing.T) {
 	t.Helper()
-	return i.exec(t, "systemctl", "show", unit, "--property="+name, "--value")
-}
-
-func (i *installNode) assertServing(t *testing.T) {
-	t.Helper()
-	assert.Equal(t, "active", i.property(t, nydusSnapshotterServiceUnit, "ActiveState"))
-	assert.Equal(t, "enabled", i.property(t, nydusSnapshotterServiceUnit, "UnitFileState"))
-
-	assert.Contains(t, i.exec(t, "curl", "--fail", "--silent", metricsURL), "nydus_snapshotter_running_daemons")
+	assert.Equal(t, "active", n.unitProperty(t, nydusSnapshotterServiceUnit, "ActiveState"))
+	assert.Equal(t, "enabled", n.unitProperty(t, nydusSnapshotterServiceUnit, "UnitFileState"))
+	assert.Contains(t, n.exec(t, "curl", "--fail", "--silent", installerMetricsURL), "nydus_snapshotter_running_daemons")
 }
 
 func TestInstall(t *testing.T) {
 	t.Parallel()
-	n := newInstallNode(t)
-	installer := n.install(t)
+	node := newInstallNode(t)
+	installerUnit := node.install(t)
 
-	n.assertServing(t)
-	assert.Equal(t, strings.Fields(n.exec(t, "sha256sum", installerRoot+nydusSnapshotterBinary))[0], strings.Fields(n.exec(t, "sha256sum", nydusSnapshotterBinary))[0])
-	assert.Equal(t, n.config, n.exec(t, "cat", hostConfig)+"\n")
-	assert.Equal(t, nydusBinaryVersionsDir+"/3.0.0-e2e/nydus", n.exec(t, "readlink", nydusLink))
-	assert.Contains(t, n.exec(t, nydusLink, "--version"), "3.0.0-e2e")
-	assert.Equal(t, "700", n.exec(t, "stat", "--format", "%a", filepath.Dir(restartRequiredFile)))
+	node.assertServing(t)
+	assert.Equal(t,
+		strings.Fields(node.exec(t, "sha256sum", installerRootDir+nydusSnapshotterBinaryPath))[0],
+		strings.Fields(node.exec(t, "sha256sum", nydusSnapshotterBinaryPath))[0],
+	)
+	assert.Equal(t, node.config, node.exec(t, "cat", hostSnapshotterConfigPath)+"\n")
+	assert.Equal(t, nydusBinaryVersionsDir+"/3.0.0-e2e/nydus", node.exec(t, "readlink", nydusCurrentLinkPath))
+	assert.Contains(t, node.exec(t, nydusCurrentLinkPath, "--version"), "3.0.0-e2e")
+	assert.Equal(t, "700", node.exec(t, "stat", "--format", "%a", filepath.Dir(restartRequiredFilePath)))
 
-	service := n.property(t, nydusSnapshotterServiceUnit, "InvocationID")
-	n.exec(t, "systemctl", "stop", installer)
-	n.exec(t, "systemctl", "stop", n.install(t))
-	assert.Equal(t, service, n.property(t, nydusSnapshotterServiceUnit, "InvocationID"))
+	invocationID := node.unitProperty(t, nydusSnapshotterServiceUnit, "InvocationID")
+	node.exec(t, "systemctl", "stop", installerUnit)
+	node.exec(t, "systemctl", "stop", node.install(t))
+	assert.Equal(t, invocationID, node.unitProperty(t, nydusSnapshotterServiceUnit, "InvocationID"))
 
-	env.Run(t, n.docker, "restart", n.name)
-	n.waitBooted(t)
+	env.Run(t, node.dockerBin, "restart", node.containerName)
 	if !assert.Eventually(t, func() bool {
-		state, _ := n.tryExec("systemctl", "is-active", nydusSnapshotterServiceUnit)
+		state, _ := node.execOutput("systemctl", "is-system-running")
+		return state == "running" || state == "degraded"
+	}, bootTimeout, 200*time.Millisecond) {
+		t.FailNow()
+	}
+
+	if !assert.Eventually(t, func() bool {
+		state, _ := node.execOutput("systemctl", "is-active", nydusSnapshotterServiceUnit)
 		return state == "active"
 	}, bootTimeout, 200*time.Millisecond) {
 		t.FailNow()
 	}
 
-	n.assertServing(t)
-	assert.NotEqual(t, service, n.property(t, nydusSnapshotterServiceUnit, "InvocationID"))
+	node.assertServing(t)
+	assert.NotEqual(t, invocationID, node.unitProperty(t, nydusSnapshotterServiceUnit, "InvocationID"))
 }
 
 func TestInstallUpgrade(t *testing.T) {
 	t.Parallel()
-	n := newInstallNode(t)
-	installer := n.install(t)
-	service := n.property(t, nydusSnapshotterServiceUnit, "InvocationID")
+	node := newInstallNode(t)
+	installerUnit := node.install(t)
+	invocationID := node.unitProperty(t, nydusSnapshotterServiceUnit, "InvocationID")
 
-	n.writeConfig(t, strings.Replace(strings.TrimSuffix(n.config, n.installer), "rate_limit: 1\n", "rate_limit: 2\n", 1))
+	node.config = strings.Replace(strings.TrimSuffix(node.config, node.installerCfg), "rate_limit: 1\n", "rate_limit: 2\n", 1) + node.installerCfg
+	node.writeFile(t, installerRootDir+hostSnapshotterConfigPath, node.config, 0o644)
 	assert.Eventually(t, func() bool {
-		synced, _ := n.tryExec("cat", hostConfig)
-		return synced+"\n" == n.config
+		synced, _ := node.execOutput("cat", hostSnapshotterConfigPath)
+		return synced+"\n" == node.config
 	}, syncTimeout, 200*time.Millisecond)
 
-	_, err := n.tryExec("test", "-e", restartRequiredFile)
+	_, err := node.execOutput("test", "-e", restartRequiredFilePath)
 	assert.Error(t, err)
-	assert.Equal(t, service, n.property(t, nydusSnapshotterServiceUnit, "InvocationID"))
+	assert.Equal(t, invocationID, node.unitProperty(t, nydusSnapshotterServiceUnit, "InvocationID"))
 
-	synced := n.config
-	n.writeConfig(t, "log:\n  level: debug\n")
+	syncedConfig := node.config
+	node.config = "log:\n  level: debug\n" + node.installerCfg
+	node.writeFile(t, installerRootDir+hostSnapshotterConfigPath, node.config, 0o644)
 	assert.Never(t, func() bool {
-		installed, _ := n.tryExec("cat", hostConfig)
-		return installed+"\n" != synced
+		installedCfg, _ := node.execOutput("cat", hostSnapshotterConfigPath)
+		return installedCfg+"\n" != syncedConfig
 	}, 3*time.Second, 200*time.Millisecond)
-	assert.Equal(t, service, n.property(t, nydusSnapshotterServiceUnit, "InvocationID"))
+	assert.Equal(t, invocationID, node.unitProperty(t, nydusSnapshotterServiceUnit, "InvocationID"))
 
-	n.exec(t, "systemctl", "stop", installer)
-	installer = n.install(t)
-	assert.Equal(t, n.config, n.exec(t, "cat", hostConfig)+"\n")
-	assert.NotEqual(t, service, n.property(t, nydusSnapshotterServiceUnit, "InvocationID"))
+	node.exec(t, "systemctl", "stop", installerUnit)
+	installerUnit = node.install(t)
+	assert.Equal(t, node.config, node.exec(t, "cat", hostSnapshotterConfigPath)+"\n")
+	assert.NotEqual(t, invocationID, node.unitProperty(t, nydusSnapshotterServiceUnit, "InvocationID"))
 
-	_, err = n.tryExec("test", "-e", restartRequiredFile)
+	_, err = node.execOutput("test", "-e", restartRequiredFilePath)
 	assert.Error(t, err)
-	n.assertServing(t)
+	node.assertServing(t)
 
-	n.exec(t, "systemctl", "stop", installer)
-	service = n.property(t, nydusSnapshotterServiceUnit, "InvocationID")
-	n.write(t, installerRoot+nydusBinary, "#!/bin/sh\necho 'nydus 3.0.1-e2e (1a2b3c4d5, 2026-01-02)'\n", 0o755)
-	installer = n.install(t)
-	assert.Equal(t, nydusBinaryVersionsDir+"/3.0.1-e2e/nydus", n.exec(t, "readlink", nydusLink))
-	assert.Contains(t, n.exec(t, nydusBinaryVersionsDir+"/3.0.0-e2e/nydus", "--version"), "3.0.0-e2e")
-	assert.Equal(t, service, n.property(t, nydusSnapshotterServiceUnit, "InvocationID"))
+	node.exec(t, "systemctl", "stop", installerUnit)
+	invocationID = node.unitProperty(t, nydusSnapshotterServiceUnit, "InvocationID")
+	node.writeFile(t, installerRootDir+nydusBinaryPath, "#!/bin/sh\necho 'nydus 3.0.1-e2e (1a2b3c4d5, 2026-01-02)'\n", 0o755)
+	installerUnit = node.install(t)
+	assert.Equal(t, nydusBinaryVersionsDir+"/3.0.1-e2e/nydus", node.exec(t, "readlink", nydusCurrentLinkPath))
+	assert.Contains(t, node.exec(t, nydusBinaryVersionsDir+"/3.0.0-e2e/nydus", "--version"), "3.0.0-e2e")
+	assert.Equal(t, invocationID, node.unitProperty(t, nydusSnapshotterServiceUnit, "InvocationID"))
 
-	n.exec(t, "systemctl", "stop", installer)
-	n.exec(t, "systemctl", "stop", nydusSnapshotterServiceUnit)
-	n.install(t)
-	n.assertServing(t)
+	node.exec(t, "systemctl", "stop", installerUnit)
+	node.exec(t, "systemctl", "stop", nydusSnapshotterServiceUnit)
+	node.install(t)
+	node.assertServing(t)
 }
 
 func TestInstallKubeSecret(t *testing.T) {
 	t.Parallel()
-	n := newInstallNode(t)
-	n.writeConfig(t, "keychain:\n  kube_secret:\n    enable: true\n")
-	n.write(t, tokenDir+"/token", "issued", 0o600)
-	n.write(t, tokenDir+"/ca.crt", "ca", 0o644)
-	installer := n.install(t, "KUBERNETES_SERVICE_HOST=10.96.0.1", "KUBERNETES_SERVICE_PORT=443")
+	node := newInstallNode(t)
+	node.config = "keychain:\n  kube_secret:\n    enable: true\n" + node.installerCfg
+	node.writeFile(t, installerRootDir+hostSnapshotterConfigPath, node.config, 0o644)
+	node.writeFile(t, installerTokenDir+"/token", "issued", 0o600)
+	node.writeFile(t, installerTokenDir+"/ca.crt", "ca", 0o644)
+	installerUnit := node.install(t, "KUBERNETES_SERVICE_HOST=10.96.0.1", "KUBERNETES_SERVICE_PORT=443")
 
-	assert.Equal(t, "700", n.exec(t, "stat", "--format", "%a", kubernetesDir))
-	assert.Equal(t, "600 644 600", strings.Join(strings.Fields(n.exec(t, "stat", "--format", "%a",
-		kubernetesDir+"/token", kubernetesDir+"/ca.crt", kubernetesDir+"/kubeconfig")), " "))
-	assert.Equal(t, "issued", n.exec(t, "cat", kubernetesDir+"/token"))
-	kubeconfig := n.exec(t, "cat", kubernetesDir+"/kubeconfig")
+	assert.Equal(t, "700", node.exec(t, "stat", "--format", "%a", hostKubernetesDir))
+	assert.Equal(t, "600 644 600", strings.Join(strings.Fields(node.exec(t, "stat", "--format", "%a",
+		hostKubernetesDir+"/token", hostKubernetesDir+"/ca.crt", hostKubernetesDir+"/kubeconfig")), " "))
+	assert.Equal(t, "issued", node.exec(t, "cat", hostKubernetesDir+"/token"))
+
+	kubeconfig := node.exec(t, "cat", hostKubernetesDir+"/kubeconfig")
 	assert.Contains(t, kubeconfig, "server: https://10.96.0.1:443")
-	assert.Contains(t, kubeconfig, "tokenFile: "+kubernetesDir+"/token")
-	assert.Equal(t, "active", n.property(t, nydusSnapshotterServiceUnit, "ActiveState"))
+	assert.Contains(t, kubeconfig, "tokenFile: "+hostKubernetesDir+"/token")
+	assert.Equal(t, "active", node.unitProperty(t, nydusSnapshotterServiceUnit, "ActiveState"))
 
-	n.write(t, tokenDir+"/token", "rotated", 0o600)
+	node.writeFile(t, installerTokenDir+"/token", "rotated", 0o600)
 	assert.Eventually(t, func() bool {
-		token, _ := n.tryExec("cat", kubernetesDir+"/token")
+		token, _ := node.execOutput("cat", hostKubernetesDir+"/token")
 		return token == "rotated"
 	}, syncTimeout, 200*time.Millisecond)
 
-	n.exec(t, "systemctl", "stop", installer)
-	installedConfig := n.exec(t, "cat", hostConfig)
-	n.writeConfig(t, "log:\n  level: loud\n")
-	n.write(t, tokenDir+"/token", "issued after a broken config", 0o600)
-	installer = n.start(t, "KUBERNETES_SERVICE_HOST=10.96.0.1", "KUBERNETES_SERVICE_PORT=443")
+	node.exec(t, "systemctl", "stop", installerUnit)
+	installedConfig := node.exec(t, "cat", hostSnapshotterConfigPath)
+	node.config = "log:\n  level: loud\n" + node.installerCfg
+	node.writeFile(t, installerRootDir+hostSnapshotterConfigPath, node.config, 0o644)
+	node.writeFile(t, installerTokenDir+"/token", "issued after a broken config", 0o600)
+	installerUnit = node.startInstaller(t, "KUBERNETES_SERVICE_HOST=10.96.0.1", "KUBERNETES_SERVICE_PORT=443")
 	assert.Eventually(t, func() bool {
-		return strings.Contains(n.journal(installer), "nydus-snapshotter failed")
+		out, _ := node.execOutput("journalctl", "--no-pager", "--output", "cat", "--unit", installerUnit)
+		return strings.Contains(out, "nydus-snapshotter failed")
 	}, installTimeout, 200*time.Millisecond)
-	assert.Contains(t, n.journal(installer), "invalid log.level")
-	assert.Equal(t, "rotated", n.exec(t, "cat", kubernetesDir+"/token"))
-	assert.Equal(t, installedConfig, n.exec(t, "cat", hostConfig))
-	assert.Equal(t, "active", n.property(t, nydusSnapshotterServiceUnit, "ActiveState"))
+
+	journal, _ := node.execOutput("journalctl", "--no-pager", "--output", "cat", "--unit", installerUnit)
+	assert.Contains(t, journal, "invalid log.level")
+	assert.Equal(t, "rotated", node.exec(t, "cat", hostKubernetesDir+"/token"))
+	assert.Equal(t, installedConfig, node.exec(t, "cat", hostSnapshotterConfigPath))
+	assert.Equal(t, "active", node.unitProperty(t, nydusSnapshotterServiceUnit, "ActiveState"))
 }
 
 func TestInstallNodeLabel(t *testing.T) {
 	t.Parallel()
-	n := newInstallNode(t)
-	c := newCluster(t)
-	node := c.kubectl(t, "get", "nodes", "--output", "jsonpath={.items[0].metadata.name}")
-	if err := exec.Command(n.docker, "inspect", "--type", "container", node).Run(); err != nil {
-		env.Skipf(t, "node %s is not a container the install node can join the network of", node)
+	node := newInstallNode(t)
+	cluster := newKubeCluster(t)
+	k8sNodeName := cluster.kubectl(t, "get", "nodes", "--output", "jsonpath={.items[0].metadata.name}")
+	if err := exec.Command(node.dockerBin, "inspect", "--type", "container", k8sNodeName).Run(); err != nil {
+		env.Skipf(t, "node %s is not a container the install node can join the network of", k8sNodeName)
 	}
 
-	network := strings.TrimSpace(env.Run(t, n.docker, "inspect", "--format", "{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}", node))
-	address := strings.TrimSpace(env.Run(t, n.docker, "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", node))
-	env.Run(t, n.docker, "network", "connect", network, n.name)
+	networkName := strings.TrimSpace(env.Run(t, node.dockerBin, "inspect", "--format", "{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}", k8sNodeName))
+	apiHost := strings.TrimSpace(env.Run(t, node.dockerBin, "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", k8sNodeName))
+	env.Run(t, node.dockerBin, "network", "connect", networkName, node.containerName)
 
-	role := c.namespace + "-nodes"
+	roleName := cluster.namespace + "-nodes"
 	t.Cleanup(func() {
 		for _, args := range [][]string{
-			{"delete", "clusterrolebinding", role, "--ignore-not-found", "--wait=false"},
-			{"delete", "clusterrole", role, "--ignore-not-found", "--wait=false"},
-			{"label", "node", node, nodeLabel + "-"},
+			{"delete", "clusterrolebinding", roleName, "--ignore-not-found", "--wait=false"},
+			{"delete", "clusterrole", roleName, "--ignore-not-found", "--wait=false"},
+			{"label", "node", k8sNodeName, nodeReadyLabel + "-"},
 		} {
-			_ = exec.Command("kubectl", append([]string{"--kubeconfig", c.admin}, args...)...).Run()
+			_ = exec.Command("kubectl", append([]string{"--kubeconfig", cluster.adminKubeconfig}, args...)...).Run()
 		}
 	})
-	c.kubectl(t, "create", "clusterrole", role, "--verb=get,list,patch", "--resource=nodes")
-	c.kubectl(t, "create", "clusterrolebinding", role, "--clusterrole="+role, "--serviceaccount="+c.namespace+":nydus-snapshotter")
-	token := strings.TrimSpace(c.kubectl(t, "--namespace", c.namespace, "create", "token", "nydus-snapshotter", "--duration=1h"))
-	ca, err := base64.StdEncoding.DecodeString(c.kubectl(t, "config", "view", "--raw", "--minify", "--output", "jsonpath={.clusters[0].cluster.certificate-authority-data}"))
+	cluster.kubectl(t, "create", "clusterrole", roleName, "--verb=get,list,patch", "--resource=nodes")
+	cluster.kubectl(t, "create", "clusterrolebinding", roleName, "--clusterrole="+roleName, "--serviceaccount="+cluster.namespace+":nydus-snapshotter")
+	token := strings.TrimSpace(cluster.kubectl(t, "--namespace", cluster.namespace, "create", "token", "nydus-snapshotter", "--duration=1h"))
+	caCert, err := base64.StdEncoding.DecodeString(cluster.kubectl(t, "config", "view", "--raw", "--minify", "--output", "jsonpath={.clusters[0].cluster.certificate-authority-data}"))
 	if !assert.NoError(t, err) {
 		t.FailNow()
 	}
 
-	n.write(t, tokenDir+"/token", token, 0o600)
-	n.write(t, tokenDir+"/ca.crt", string(ca), 0o644)
-	n.installer += nodeLabelConfig
-	n.writeShippedConfig(t)
-	labeled := func() bool {
-		value, err := exec.Command("kubectl", "--kubeconfig", c.admin, "get", "node", node,
+	node.writeFile(t, installerTokenDir+"/token", token, 0o600)
+	node.writeFile(t, installerTokenDir+"/ca.crt", string(caCert), 0o644)
+	node.installerCfg += nodeLabelSectionConfig
+	node.config += nodeLabelSectionConfig
+	node.writeFile(t, installerRootDir+hostSnapshotterConfigPath, node.config, 0o644)
+
+	isLabeled := func() bool {
+		value, err := exec.Command("kubectl", "--kubeconfig", cluster.adminKubeconfig, "get", "node", k8sNodeName,
 			"--output", `jsonpath={.metadata.labels.d7y\.io/nydus-snapshotter}`).Output()
 		return err == nil && string(value) == "true"
 	}
-
-	unlabeled := func() bool { return !labeled() }
-	loadSnapshotter := func(config string) {
-		n.write(t, containerdConfig, config, 0o644)
-		n.exec(t, "systemctl", "restart", "containerd")
+	isUnlabeled := func() bool { return !isLabeled() }
+	applyContainerdConfig := func(cfg string) {
+		node.writeFile(t, containerdConfigPath, cfg, 0o644)
+		node.exec(t, "systemctl", "restart", "containerd")
 	}
 
-	installer := n.install(t, "NODE_NAME="+node, "KUBERNETES_SERVICE_HOST="+address, "KUBERNETES_SERVICE_PORT=6443")
-	n.assertServing(t)
-	assert.Never(t, labeled, 3*time.Second, 200*time.Millisecond)
+	installerUnit := node.install(t, "NODE_NAME="+k8sNodeName, "KUBERNETES_SERVICE_HOST="+apiHost, "KUBERNETES_SERVICE_PORT=6443")
+	node.assertServing(t)
+	assert.Never(t, isLabeled, 3*time.Second, 200*time.Millisecond)
 
-	config := n.exec(t, "cat", containerdConfig)
-	loadSnapshotter(config + "\n" + proxyPlugin)
-	assert.Eventually(t, labeled, syncTimeout, 200*time.Millisecond)
+	origContainerdCfg := node.exec(t, "cat", containerdConfigPath)
+	applyContainerdConfig(origContainerdCfg + "\n" + proxyPluginSnippet)
+	assert.Eventually(t, isLabeled, syncTimeout, 200*time.Millisecond)
 
-	c.kubectl(t, "label", "node", node, nodeLabel+"-")
-	assert.Eventually(t, labeled, syncTimeout, 200*time.Millisecond)
+	cluster.kubectl(t, "label", "node", k8sNodeName, nodeReadyLabel+"-")
+	assert.Eventually(t, isLabeled, syncTimeout, 200*time.Millisecond)
 
-	loadSnapshotter(config + "\n")
-	assert.Eventually(t, unlabeled, syncTimeout, 200*time.Millisecond)
+	applyContainerdConfig(origContainerdCfg + "\n")
+	assert.Eventually(t, isUnlabeled, syncTimeout, 200*time.Millisecond)
 
-	loadSnapshotter(config + "\n" + proxyPlugin)
-	assert.Eventually(t, labeled, syncTimeout, 200*time.Millisecond)
+	applyContainerdConfig(origContainerdCfg + "\n" + proxyPluginSnippet)
+	assert.Eventually(t, isLabeled, syncTimeout, 200*time.Millisecond)
 
-	n.exec(t, "systemctl", "stop", installer)
-	assert.Never(t, unlabeled, 3*time.Second, 200*time.Millisecond)
-	assert.Equal(t, "active", n.property(t, nydusSnapshotterServiceUnit, "ActiveState"))
+	node.exec(t, "systemctl", "stop", installerUnit)
+	assert.Never(t, isUnlabeled, 3*time.Second, 200*time.Millisecond)
+	assert.Equal(t, "active", node.unitProperty(t, nydusSnapshotterServiceUnit, "ActiveState"))
 
-	n.exec(t, "env", "KUBERNETES_SERVICE_HOST="+address, "KUBERNETES_SERVICE_PORT=6443",
-		"chroot", installerRoot, nydusSnapshotterBinary, "uninstall")
-	assert.False(t, labeled())
+	node.exec(t, "env", "KUBERNETES_SERVICE_HOST="+apiHost, "KUBERNETES_SERVICE_PORT=6443",
+		"chroot", installerRootDir, nydusSnapshotterBinaryPath, "uninstall")
+	assert.False(t, isLabeled())
 }
 
 func TestInstallNydusImage(t *testing.T) {
 	t.Parallel()
-	n := newInstallNode(t)
-	nydus := env.StaticNydus(t)
-	env.Run(t, n.docker, "cp", nydus, n.name+":"+installerRoot+nydusBinary)
-	n.install(t)
-	n.assertServing(t)
+	node := newInstallNode(t)
+	env.Run(t, node.dockerBin, "cp", env.StaticNydus(t), node.containerName+":"+installerRootDir+nydusBinaryPath)
+	node.install(t)
+	node.assertServing(t)
 
-	n.write(t, containerdConfig, n.exec(t, "cat", containerdConfig)+"\n"+proxyPlugin, 0o644)
-	n.exec(t, "systemctl", "restart", "containerd")
+	node.writeFile(t, containerdConfigPath, node.exec(t, "cat", containerdConfigPath)+"\n"+proxyPluginSnippet, 0o644)
+	node.exec(t, "systemctl", "restart", "containerd")
 
 	reg := registry.Start(t)
-	img := newImage(t, reg, "snapshotter/install-nydus")
-	pid := strings.TrimSpace(env.Run(t, n.docker, "inspect", "--format", "{{.State.Pid}}", n.name))
+	img := buildTestImage(t, reg, "snapshotter/install-nydus")
+	pid := strings.TrimSpace(env.Run(t, node.dockerBin, "inspect", "--format", "{{.State.Pid}}", node.containerName))
 
 	var (
-		l   net.Listener
-		err error
-		wg  sync.WaitGroup
+		listener net.Listener
+		err      error
+		wg       sync.WaitGroup
 	)
 	wg.Go(func() {
 		runtime.LockOSThread()
-		var ns *os.File
-		if ns, err = os.Open("/proc/" + pid + "/ns/net"); err != nil {
+		var nsFile *os.File
+		if nsFile, err = os.Open("/proc/" + pid + "/ns/net"); err != nil {
 			return
 		}
-		defer func() { _ = ns.Close() }()
+		defer func() { _ = nsFile.Close() }()
 
-		if err = unix.Setns(int(ns.Fd()), unix.CLONE_NEWNET); err != nil {
+		if err = unix.Setns(int(nsFile.Fd()), unix.CLONE_NEWNET); err != nil {
 			return
 		}
 
-		l, err = net.Listen("tcp", reg.Host)
+		listener, err = net.Listen("tcp", reg.Host)
 	})
 	wg.Wait()
 	if !assert.NoError(t, err) {
 		t.FailNow()
 	}
 
-	reg.Serve(t, l)
+	reg.Serve(t, listener)
 
 	client, err := containerd.New("/proc/"+pid+"/root/run/containerd/containerd.sock", containerd.WithDefaultNamespace("default"))
 	if !assert.NoError(t, err) {
@@ -462,39 +465,45 @@ func TestInstallNydusImage(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = client.Close() })
 
-	(&node{ctx: namespaces.WithNamespace(context.Background(), "default"), client: client}).pull(t, img.nydus)
+	(&testNode{ctx: namespaces.WithNamespace(context.Background(), "default"), client: client}).pullImage(t, img.nydus)
 
 	paths := slices.Sorted(maps.Keys(img.files))
-	var sums strings.Builder
+	var expectedSums strings.Builder
 	for _, path := range paths {
-		fmt.Fprintf(&sums, "%s  %s\n", img.files[path], path)
+		fmt.Fprintf(&expectedSums, "%s  %s\n", img.files[path], path)
 	}
 
-	assert.Equal(t, strings.TrimSpace(sums.String()), n.exec(t, append([]string{"ctr", "run", "--rm", "--snapshotter", plugin,
-		img.nydus, "install-nydus", busybox, "sha256sum"}, paths...)...))
+	assert.Equal(t, strings.TrimSpace(expectedSums.String()), node.exec(t, append([]string{"ctr", "run", "--rm", "--snapshotter", snapshotterPlugin,
+		img.nydus, "install-nydus", busyboxPath, "sha256sum"}, paths...)...))
 }
 
 func TestInstallKeepsV2(t *testing.T) {
 	t.Parallel()
-	n := newInstallNode(t)
-	n.exec(t, "mkdir", "-p", filepath.Dir(nydusSnapshotterV2Config))
-	n.write(t, nydusSnapshotterV2Binary, "#!/bin/sh\nexec sleep infinity\n", 0o755)
-	n.write(t, nydusdBinary, "#!/bin/sh\necho 'nydusd 2.3.0'\n", 0o755)
-	n.write(t, nydusSnapshotterV2Config, "version = 1\nroot = \"/var/lib/containerd-nydus\"\n", 0o644)
-	n.write(t, hostUnitDir+"/"+nydusSnapshotterV2ServiceUnit, "[Service]\nExecStart="+nydusSnapshotterV2Binary+" --config "+nydusSnapshotterV2Config+
-		"\n\n[Install]\nWantedBy=multi-user.target\n", 0o644)
-	n.exec(t, "systemctl", "daemon-reload")
-	n.exec(t, "systemctl", "enable", "--now", nydusSnapshotterV2ServiceUnit)
+	node := newInstallNode(t)
+	node.exec(t, "mkdir", "-p", filepath.Dir(nydusSnapshotterV2ConfigPath))
+	node.writeFile(t, nydusSnapshotterV2BinaryPath, "#!/bin/sh\nexec sleep infinity\n", 0o755)
+	node.writeFile(t, nydusdBinaryPath, "#!/bin/sh\necho 'nydusd 2.3.0'\n", 0o755)
+	node.writeFile(t, nydusSnapshotterV2ConfigPath, "version = 1\nroot = \"/var/lib/containerd-nydus\"\n", 0o644)
+	node.writeFile(t, hostSystemdUnitDir+"/"+nydusSnapshotterV2ServiceUnit,
+		"[Service]\nExecStart="+nydusSnapshotterV2BinaryPath+" --config "+nydusSnapshotterV2ConfigPath+"\n\n[Install]\nWantedBy=multi-user.target\n", 0o644)
+	node.exec(t, "systemctl", "daemon-reload")
+	node.exec(t, "systemctl", "enable", "--now", nydusSnapshotterV2ServiceUnit)
 
-	files := []string{nydusSnapshotterV2Binary, nydusdBinary, nydusSnapshotterV2Config, hostUnitDir + "/" + nydusSnapshotterV2ServiceUnit, containerdConfig}
-	sums := n.exec(t, append([]string{"sha256sum"}, files...)...)
-	service := n.property(t, nydusSnapshotterV2ServiceUnit, "InvocationID")
+	v2Files := []string{
+		nydusSnapshotterV2BinaryPath,
+		nydusdBinaryPath,
+		nydusSnapshotterV2ConfigPath,
+		hostSystemdUnitDir + "/" + nydusSnapshotterV2ServiceUnit,
+		containerdConfigPath,
+	}
+	sumsBefore := node.exec(t, append([]string{"sha256sum"}, v2Files...)...)
+	v2InvocationID := node.unitProperty(t, nydusSnapshotterV2ServiceUnit, "InvocationID")
 
-	n.install(t)
-	n.assertServing(t)
+	node.install(t)
+	node.assertServing(t)
 
-	assert.Equal(t, sums, n.exec(t, append([]string{"sha256sum"}, files...)...))
-	assert.Equal(t, service, n.property(t, nydusSnapshotterV2ServiceUnit, "InvocationID"))
-	assert.Equal(t, "active", n.property(t, nydusSnapshotterV2ServiceUnit, "ActiveState"))
-	assert.Equal(t, "enabled", n.property(t, nydusSnapshotterV2ServiceUnit, "UnitFileState"))
+	assert.Equal(t, sumsBefore, node.exec(t, append([]string{"sha256sum"}, v2Files...)...))
+	assert.Equal(t, v2InvocationID, node.unitProperty(t, nydusSnapshotterV2ServiceUnit, "InvocationID"))
+	assert.Equal(t, "active", node.unitProperty(t, nydusSnapshotterV2ServiceUnit, "ActiveState"))
+	assert.Equal(t, "enabled", node.unitProperty(t, nydusSnapshotterV2ServiceUnit, "UnitFileState"))
 }

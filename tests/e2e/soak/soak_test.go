@@ -53,15 +53,15 @@ func (s settings) leak(t *testing.T, a mount.Adapter, img fixture.Image, opts mo
 	m := mount.Mount(t, a, img, opts)
 	pid := m.Daemon.Pid()
 
+	if ready != nil {
+		ready(m)
+	}
+
 	start := time.Now()
 	seed := uint64(start.UnixNano())
 	t.Logf("soaking %d files with seed %d", len(files), seed)
 	load := startSoak(m, img.Source, files, seed)
 	defer load.halt()
-
-	if ready != nil {
-		ready(m)
-	}
 
 	time.Sleep(warmupDuration)
 	start = time.Now().Add(-warmupDuration)
