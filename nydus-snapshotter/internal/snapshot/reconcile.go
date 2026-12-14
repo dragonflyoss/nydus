@@ -52,6 +52,13 @@ func (s *snapshotter) Run(ctx context.Context) {
 // snapshot still uses it) of every Nydus Bootstrap Layer keyed by chain ID, in
 // every namespace. It walks the metastore once, retaining only parent links
 // and bootstrap chain IDs rather than full snapshot label maps.
+//
+//	[1] walk BoltDB metadata.db once
+//	    active/view snapshot ─▶ collect info.Parent
+//	    Nydus Bootstrap      ─▶ map name ─▶ chainID ("sha256:a1b2...") & TargetRefLabel
+//
+//	[2] climb parent links from each active/view snapshot
+//	    container-active ─▶ oci-upper-layer ─▶ nydus-bootstrap (sha256:a1b2...) ─▶ Used = true
 func (s *snapshotter) listImages(ctx context.Context) (map[string]nydusfs.ImageState, error) {
 	parentByName := make(map[string]string)
 	bootstrapChainByName := make(map[string]string)

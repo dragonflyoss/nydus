@@ -176,30 +176,30 @@ type FileSystem interface {
 // metas are hard-linked out of the snapshot, so removing a snapshot leaves the
 // files the daemon still reads.
 //
-//	cgroup.parent (system-nydusd.slice under systemd, /nydusd under cgroupfs)
-//	├── nydusd-<chainID>            long-running image daemon
-//	└── nydusd-preheat-<chainID>    oneshot preheat worker
+//	cgroup.parent (system-nydusd.slice under systemd, /sys/fs/cgroup/nydusd under cgroupfs)
+//	├── nydusd-a1b2c3...            long-running image daemon
+//	└── nydusd-preheat-a1b2c3...    oneshot preheat worker
 //
 // # Read Path
 //
 //	container read(/usr/bin/foo)
-//	  │  overlay lowerdir = <root_dir>/nydusd/<chainID>/mnt
+//	  │  overlay lowerdir = /var/lib/nydus-snapshotter/nydusd/a1b2c3.../mnt
 //	  ▼
 //	nydus (FUSE)
-//	  [1] <root_dir>/nydusd/<chainID>/image.boot (bootstrap, metadata only)
-//	      inode tree + chunk table ─▶ chunk N of foo is at offset Y of blob X
-//	  [2] LocalBlobCache(X).read_at(Y)        (nydus-storage/src/cache/local.rs)
-//	      <cache_dir>/<X>.blob.meta  ─▶ Y falls in chunk group G
-//	      <cache_dir>/<X>.group.map  ─▶ ready bit of G
-//	        ├─ ready     ─▶ pread <cache_dir>/<X>.blob.data at Y
+//	  [1] /var/lib/nydus-snapshotter/nydusd/a1b2c3.../image.boot (bootstrap, metadata only)
+//	      inode tree + chunk table ─▶ chunk N of foo is at offset Y of blob 9f8e...
+//	  [2] LocalBlobCache(9f8e...).read_at(Y)   (nydus-storage/src/cache/local.rs)
+//	      /var/lib/nydus-snapshotter/cache/9f8e....blob.meta ─▶ Y falls in chunk group G
+//	      /var/lib/nydus-snapshotter/cache/9f8e....group.map ─▶ ready bit of G
+//	        ├─ ready     ─▶ pread /var/lib/nydus-snapshotter/cache/9f8e....blob.data at Y
 //	        │               (mmap + memcpy once every group is ready)
 //	        └─ not ready ─▶ range GET from the registry (fetch_size, 2 MiB)
 //	                        ─▶ zstd decode + crc32c check
-//	                        ─▶ write <cache_dir>/<X>.blob.data at Y
-//	                        ─▶ set ready bit of G in <X>.group.map ─▶ return
+//	                        ─▶ write /var/lib/nydus-snapshotter/cache/9f8e....blob.data at Y
+//	                        ─▶ set ready bit of G in 9f8e....group.map ─▶ return
 //
-// <cache_dir> is cfg.CacheDir(), <root_dir>/cache unless storage.dir is set,
-// the same dir the daemon config, the blob meta links and cache GC use.
+// Cache paths use cfg.CacheDir(), which defaults to /var/lib/nydus-snapshotter/cache
+// unless storage.dir is set, shared by the daemon config, blob meta links and cache GC.
 type fileSystem struct {
 	// cfg is the current config, swapped on reload.
 	cfg atomic.Pointer[config.Config]
@@ -251,16 +251,17 @@ type fileSystem struct {
 // configures parent and running daemon cgroup limits, cleans stale preheats
 // and re-binds notify sockets for running daemons that outlived a restart.
 //
-//	[1] create persistent & runtime dirs
-//	    mkdir -p  <cache_dir>, <root_dir>/{nydusd,preheat}, <runtime_dir>/{nydusd,preheat}
+//	[1] create persistent & runtime dirs (mode 0700)
+//	    /var/lib/nydus-snapshotter/{cache,nydusd,preheat}
+//	    /run/nydus-snapshotter/{nydusd,preheat}
 //
 //	[2] initialize mount driver & apply cgroup limits
-//	    limitParent   ─▶ SetParentResources (cgroup.parent)
+//	    limitParent   ─▶ SetParentResources (system-nydusd.slice or /sys/fs/cgroup/nydusd)
 //	    limitDaemons  ─▶ SetResources on running nydusd-* and nydusd-preheat-*
 //
 //	[3] clean stale preheats & rebind notify sockets for running daemons
-//	    preheater.cleanupStale ─▶ cgroup.Stop nydusd-preheat-* & rm -rf <runtime_dir>/preheat/<chainID>
-//	    rebindNotifySockets    ─▶ bind <runtime_dir>/nydusd/<chainID>/notify again (fresh watchdog grace)
+//	    preheater.cleanupStale ─▶ cgroup.Stop nydusd-preheat-* & rm -rf /run/nydus-snapshotter/preheat/*
+//	    rebindNotifySockets    ─▶ bind /run/nydus-snapshotter/nydusd/a1b2c3.../notify (fresh watchdog grace)
 func New(ctx context.Context, cfg *config.Config, cg cgroup.Cgroup, keychain keychain.Keychain) (FileSystem, error) {
 	dirs := []string{
 		cfg.CacheDir(),
@@ -312,19 +313,19 @@ func New(ctx context.Context, cfg *config.Config, cg cgroup.Cgroup, keychain key
 }
 
 // MountImage ensures the daemon serving the image is ready and returns its
-// mountpoint.
+// mountpoint (e.g. /var/lib/nydus-snapshotter/nydusd/a1b2c3.../mnt).
 //
 //	[1] serialize per-image mount/reconcile
-//	    daemonLocker.Lock(<chainID>) (bounded by 2 * mount_timeout)
+//	    daemonLocker.Lock("a1b2c3...") (bounded by 2 * mount_timeout)
 //
 //	[2] wait for any in-flight transition
-//	    waitForDaemonSettled ─▶ State == active ─▶ reuseDaemon ─▶ return mnt
+//	    waitForDaemonSettled ─▶ State == active ─▶ reuseDaemon ─▶ return .../mnt
 //
 //	[3] start a new daemon (on failure, roll back with stopDaemon under WithoutCancel)
 //	    keychain.IsSynced() ─▶ ParseReference ─▶ startDaemon
 //
 //	[4] apply reloaded cgroup limits if config changed mid-start
-//	    SetResources ─▶ nydusd-<chainID>
+//	    SetResources ─▶ nydusd-a1b2c3...
 func (f *fileSystem) MountImage(ctx context.Context, image *Image) (string, error) {
 	id, err := daemonIDFromChainID(image.ChainID)
 	if err != nil {

@@ -29,6 +29,12 @@ const (
 )
 
 // Socket receives sd_notify(3) datagrams sent by one daemon to $NOTIFY_SOCKET.
+//
+// Example socket: /run/nydus-snapshotter/nydusd/a1b2c3.../notify (0600)
+//
+//	nydus fuse (NOTIFY_SOCKET) ──▶ unixgram datagram
+//	                                 ├─ "READY=1"    ──▶ close(ready)
+//	                                 └─ "WATCHDOG=1" ──▶ lastWatchdogAt.Store(now)
 type Socket struct {
 	// conn is the bound unixgram socket.
 	conn *net.UnixConn

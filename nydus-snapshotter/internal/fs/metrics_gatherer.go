@@ -68,14 +68,15 @@ type seriesKey struct {
 // metricsGatherer scrapes active daemon Unix sockets on demand (coalesced via
 // singleflight) and serves two views:
 //
-//   - Gather (/metrics): node-aggregated metrics without chain_id or image
-//     labels. COUNTER and HISTOGRAM families are delta-tracked per active
-//     daemon and accumulated monotonically so daemon exits, restarts, or
-//     single-scrape timeouts never cause Prometheus counter resets in rate()
-//     or histogram_quantile(). GAUGE families (such as nydus_cache_bytes) are
-//     summed live across responding daemons; SUMMARY families are skipped.
-//   - GatherDaemons (/metrics/daemons): unaggregated per-daemon metrics
-//     labelled with chain_id and image.
+//	GET /metrics or /metrics/daemons
+//	  └─ singleflight.Do("scrape") ──▶ cgroup.List("nydusd-")
+//	       └─ parallel (2s/daemon) ──▶ GET /metrics over /run/nydus-snapshotter/nydusd/<chainID>.sock
+//	            ├─ Gather (/metrics):
+//	            │    strip chain_id & image; accumulate monotonic COUNTER/HISTOGRAM
+//	            │    deltas across daemon restarts/exits; sum live GAUGE series
+//	            └─ GatherDaemons (/metrics/daemons):
+//	                 attach chain_id="sha256:a1b2..." and image="registry/repo:tag"
+//	                 without cross-daemon aggregation
 type metricsGatherer struct {
 	// cfg holds the current config, shared with fileSystem.
 	cfg *atomic.Pointer[config.Config]

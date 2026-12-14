@@ -119,6 +119,14 @@ type layer struct {
 // builds its writable mounts. A Nydus image's chain is cut at its Nydus
 // Bootstrap Layer: the daemon's mount replaces the bootstrap and data layers.
 //
+// Example Nydus container with one OCI layer (snapshot 12) over a Nydus base
+// image (chainID = "a1b2c3..."), active container snapshot 15:
+//
+//	overlay
+//	  ├─ lowerdir = /var/lib/nydus-snapshotter/snapshots/12/fs:/var/lib/nydus-snapshotter/nydusd/a1b2c3.../mnt
+//	  ├─ upperdir = /var/lib/nydus-snapshotter/snapshots/15/fs
+//	  └─ workdir  = /var/lib/nydus-snapshotter/snapshots/15/work
+//
 //	[1] resolveMountSpec ─▶ mountSpec (kind matches Snapshot Types table)
 //
 //	[2] dispatch by spec.kind:

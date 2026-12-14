@@ -4,11 +4,14 @@
 //! `nydus-snapshotter` (under both `systemd` and `cgroupfs`) or host `systemd`.
 //!
 //! ```text
+//! env: NOTIFY_SOCKET=/run/nydus-snapshotter/nydusd/a1b2c3.../notify
+//!      WATCHDOG_USEC=180000000 (180s timeout ──▶ 90s keep-alive interval)
+//!
 //! Client::from_env() ──▶ Option<Client>
 //!   ├─ start()           ──▶ WATCHDOG=1 immediately, then every WATCHDOG_USEC / 2
 //!   ├─ notify_ready()    ──▶ READY=1
 //!   ├─ notify_stopping() ──▶ STOPPING=1
-//!   └─ drop              ──▶ stop + join watchdog thread
+//!   └─ drop              ──▶ stop + join "nydus_watchdog" thread
 //! ```
 
 use std::env;

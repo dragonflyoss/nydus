@@ -108,8 +108,13 @@ func (k *keychain) Run(ctx context.Context, onCredentialChange func()) error {
 	return nil
 }
 
-// Resolve returns the base64 username:password credential for ref, "" for
-// anonymous access.
+// Resolve returns the base64 username:password credential for ref (e.g.
+// registry.example.com/org/app), or "" for anonymous access.
+//
+//	target = registry.example.com/org/app
+//	  ├─ [1] Kubernetes imagePullSecrets (when kube_secret.enable)
+//	  ├─ [2] docker config (e.g. /etc/docker/config.json)
+//	  └─ first entry with username:password ─▶ base64 auth, else "" (anonymous)
 func (k *keychain) Resolve(ctx context.Context, ref *registry.Reference) (string, error) {
 	target := newRegistryKey(ref.Registry, "/"+ref.Repository)
 	var creds []credential

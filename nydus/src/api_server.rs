@@ -1,3 +1,15 @@
+//! HTTP/1.1 API server over a Unix domain socket (mode `0600`).
+//!
+//! ```text
+//! unix:///run/nydus-snapshotter/nydusd/a1b2c3....sock (0600)
+//!   ├─ GET /healthy                 ──▶ 200 OK
+//!   ├─ GET /metrics                 ──▶ 200 Prometheus text
+//!   ├─ GET /trace                   ──▶ 200 ondemand access JSON
+//!   ├─ GET /api/v1/daemon           ──▶ 200 {"version","git_commit","pid"}
+//!   ├─ PUT /api/v1/backend/auth/basic ──▶ 204 (hot-rotate registry credentials)
+//!   └─ GET <upgrade.path> (Upgrade) ──▶ 101 raw Unix stream handoff (same UID)
+//! ```
+
 use std::convert::Infallible;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -29,7 +41,8 @@ use tracing::{error, info, warn};
 use crate::error::{Context, Error, Result};
 use crate::parse_unix_address;
 
-/// The HTTP/1.1 `Upgrade` route and protocol name.
+/// The HTTP/1.1 `Upgrade` route and protocol name (e.g. path
+/// `"/fuse/control"`, name `"nydus-fuse-control/1"`).
 #[derive(Clone, Copy, Debug)]
 pub struct UpgradeProtocol {
     /// The HTTP path that accepts upgrades.

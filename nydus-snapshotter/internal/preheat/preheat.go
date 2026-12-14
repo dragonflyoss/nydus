@@ -47,34 +47,34 @@ const (
 // and are what the preheat downloads. An image pulled with another snapshotter
 // resolves to FailedPrecondition.
 //
-//	containerd image store     <ref> ─▶ manifest digest      (else NotFound)
+//	containerd image store     registry.example.com/org/app:v1 ─▶ manifest digest (else NotFound)
 //	containerd content store   manifest + config (diff IDs)
-//	<root_dir>/snapshots/<id>/fs/image/
+//	/var/lib/nydus-snapshotter/snapshots/12/fs/image/
 //	├── image.boot             committed Nydus Bootstrap Layer (else FailedPrecondition)
-//	└── <blob>.blob.meta       chunk group table of each Nydus Data Layer blob
+//	└── 9f8e....blob.meta      chunk group table of each Nydus Data Layer blob
 //
 // # Flow
 //
 //	[1] pull (before any preheat, no auth here)
 //	    pull --snapshotter nydus ─▶ manifest, config, bootstrap on the node
 //
-//	[2] PreheatImage(image, namespace, basic_auth | bearer_token)
+//	[2] PreheatImage("registry.example.com/org/app:v1", "k8s.io", basic_auth | bearer_token)
 //	    req.Validate()             auth is required, used by this preheat only
-//	    resolver.Resolve           local reads only, over containerd's socket
+//	    resolver.Resolve           local reads only, over /run/containerd/containerd.sock
 //	      GetImage ─▶ RootFS (diff IDs) ─▶ chain IDs ─▶ FindNydusImage
-//	      ─▶ *fs.Image{ChainID, SnapshotFSDir}
+//	      ─▶ *fs.Image{ChainID: "sha256:a1b2c3...", SnapshotFSDir: ".../snapshots/12/fs"}
 //	    fileSystem.PreheatImage(image, credential)
-//	      link <blob>.blob.meta ─▶ <cache_dir>/<blob>.blob.meta
-//	      credential.apply ─▶ <runtime_dir>/preheat/<chainID>/config.yaml (tmpfs)
-//	      start nydusd-preheat-<chainID>.service
-//	        registry ─▶ every chunk group ─▶ <cache_dir>/<blob>.blob.data
+//	      link 9f8e....blob.meta ─▶ /var/lib/nydus-snapshotter/cache/9f8e....blob.meta
+//	      credential.apply       ─▶ /run/nydus-snapshotter/preheat/a1b2c3.../config.yaml (tmpfs)
+//	      cgroup.Start nydusd-preheat-a1b2c3...
+//	        registry ─▶ every chunk group ─▶ /var/lib/nydus-snapshotter/cache/9f8e....blob.data
 //
-//	[3] StatPreheatImage(image) ─▶ resolve ─▶ StatPreheat(chainID)
-//	    <runtime_dir>/preheat/<chainID>/state.json ─▶ live blob progress
+//	[3] StatPreheatImage(image) ─▶ resolve ─▶ StatPreheat("sha256:a1b2c3...")
+//	    /run/nydus-snapshotter/preheat/a1b2c3.../state.json ─▶ live blob progress
 //
 //	[4] container start
-//	    nydusd-<chainID>.service reads <cache_dir>/<blob>.blob.data, a hit never
-//	    reaches the registry
+//	    nydusd-a1b2c3... reads /var/lib/nydus-snapshotter/cache/9f8e....blob.data
+//	    (a cache hit never reaches the registry)
 type Server struct {
 	// UnimplementedNydusSnapshotterServer answers an RPC a newer API adds
 	// with Unimplemented.

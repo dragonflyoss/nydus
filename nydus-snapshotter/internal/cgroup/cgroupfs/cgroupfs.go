@@ -46,6 +46,16 @@ const (
 
 // cgroupfs runs processes directly in cgroup v2 directories under parent using
 // CLONE_INTO_CGROUP.
+//
+// Example cgroup v2 layout (parent = "/nydusd"):
+//
+//	/sys/fs/cgroup/nydusd/
+//	├── memory.max, memory.high, cpu.max               (shared parent budget)
+//	├── nydusd-a1b2c3.../                              (daemon cgroup)
+//	│   ├── cgroup.procs                               (nydus fuse PID)
+//	│   ├── memory.high, cpu.max                       (per-daemon limits)
+//	│   └── cgroup.kill                                (SIGKILL fallback on Stop)
+//	└── nydusd-preheat-a1b2c3.../                      (preheat worker cgroup)
 type cgroupfs struct {
 	// parent is the parent cgroup path below the mountpoint, e.g. /nydusd.
 	parent string
@@ -76,15 +86,19 @@ func New(parent string) (cgroup.Cgroup, error) {
 // CLONE_INTO_CGROUP, applies process limits synchronously before reaping so
 // the kernel pins the PID against reuse, and returns once execve succeeded.
 //
-//	[1] guard existing cgroup
-//	    cgroup exists && len(procs) > 0 ─▶ ErrAlreadyExists (limits untouched)
+// Example (parent = "/nydusd", process.Name = "nydusd-a1b2c3..."):
 //
-//	[2] create cgroup, apply limits & exec into cgroup
-//	    cgroup2.NewManager + applyUnlimitedMemoryLimits ─▶ open O_DIRECTORY fd
-//	    cmd.Start (UseCgroupFD, Setpgid)                ─▶ clone3(CLONE_INTO_CGROUP)
+//	[1] guard existing cgroup
+//	    /sys/fs/cgroup/nydusd/nydusd-a1b2c3.../cgroup.procs non-empty ─▶ ErrAlreadyExists
+//
+//	[2] create cgroup, apply limits & exec directly into cgroup
+//	    mkdir /sys/fs/cgroup/nydusd/nydusd-a1b2c3.../
+//	    write memory.high, memory.max, cpu.max ─▶ open O_DIRECTORY fd
+//	    cmd.Start (UseCgroupFD, Setpgid)       ─▶ clone3(CLONE_INTO_CGROUP)
+//	      exec: /opt/nydus-snapshotter/bin/current/nydus fuse --bootstrap ...
 //
 //	[3] configure child while PID is pinned (unreaped) & spawn reaper
-//	    configureProcess(pid) ─▶ RLIMIT_CORE=0, RLIMIT_NOFILE, oom_score_adj
+//	    configureProcess(pid) ─▶ RLIMIT_CORE=0, RLIMIT_NOFILE, /proc/<pid>/oom_score_adj
 //	    go cmd.Wait()         ─▶ reap on exit without blocking Start
 func (c *cgroupfs) Start(ctx context.Context, process *cgroup.Process) error {
 	if len(process.Args) == 0 {
@@ -184,13 +198,16 @@ func (c *cgroupfs) Start(ctx context.Context, process *cgroup.Process) error {
 // verifying cgroup membership, escalates to SIGKILL after StopTimeout, and
 // removes the cgroup once empty.
 //
+// Example (group = "/nydusd/nydusd-a1b2c3..."):
+//
 //	[1] graceful stop
-//	    manager.Procs ─▶ pidfd_open + verify /proc/<pid>/cgroup ─▶ SIGTERM + SIGCONT
+//	    read /sys/fs/cgroup/nydusd/nydusd-a1b2c3.../cgroup.procs
+//	    pidfd_open(pid) ─▶ verify /proc/<pid>/cgroup ─▶ pidfd_send_signal(SIGTERM, SIGCONT)
 //	    waitForProcessesExit(StopTimeout)
 //
 //	[2] escalation & cleanup
-//	    still running ─▶ cgroup.kill (SIGKILL) ─▶ waitForProcessesExit(StopTimeout)
-//	    exited        ─▶ rmdir child cgroup
+//	    still running ─▶ write "1" to cgroup.kill (SIGKILL) ─▶ waitForProcessesExit(StopTimeout)
+//	    empty         ─▶ rmdir /sys/fs/cgroup/nydusd/nydusd-a1b2c3.../
 func (c *cgroupfs) Stop(ctx context.Context, name string) error {
 	group := path.Join(c.parent, name)
 	manager, err := cgroup2.Load(group)

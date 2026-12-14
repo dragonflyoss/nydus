@@ -65,9 +65,10 @@ type daemonSyncState struct {
 //	                                       ▼ (workqueue, maxConcurrentDaemons workers)
 //	                                 dequeueDaemon(ctx) ─▶ syncDaemon(ctx, id)
 //	                                   ├─ daemonLocker.Lock(id)
-//	                                   ├─ loadDaemon (memory cache, fallback to config.yaml)
+//	                                   ├─ loadDaemon (/run/nydus-snapshotter/nydusd/a1b2.../config.yaml)
 //	                                   ├─ keychain.Resolve ─▶ same sha256 ─▶ skip
 //	                                   └─ PUT /api/v1/backend/auth/basic
+//	                                        over /run/nydus-snapshotter/nydusd/a1b2....sock
 type credentialSyncer struct {
 	// cfg is the current config, swapped on reload.
 	cfg *atomic.Pointer[config.Config]

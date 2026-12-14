@@ -345,7 +345,6 @@ fn prefetch_of_an_ondemand_blob_tries_an_unopenable_source_blob_once() {
         .prefetch_blob(2, 1, Duration::ZERO, &AtomicBool::new(false))
         .unwrap();
 
-    // The blob meta of the ondemand blob, and one attempt at its source's.
     assert_eq!(backend.metadata_calls(), 2);
 }
 

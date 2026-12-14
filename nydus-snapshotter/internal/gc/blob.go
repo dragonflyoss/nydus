@@ -91,6 +91,12 @@ func (b *blob) isLocked(dir string) bool {
 // rechecks an existing lock's mtime against minEvictAge, and unlinks every
 // cache file of the blob with the GC lock last while its fd is still held.
 //
+//	open /var/lib/nydus-snapshotter/cache/<blob>.gc.lock (O_NOFOLLOW)
+//	  ├─ flock(LOCK_EX | LOCK_NB) ──▶ EWOULDBLOCK       ──▶ skip (daemon active)
+//	  ├─ SameFile(fstat, lstat)   ──▶ mismatch / ENOENT ──▶ skip (unlinked concurrently)
+//	  ├─ existed && age < 10m     ──▶ true              ──▶ skip (recently refreshed)
+//	  └─ unlink .group.map ─▶ .blob.data ─▶ .blob.meta ─▶ .prefetch.lock ─▶ .gc.lock
+//
 // It reports whether the blob was evicted; a blob that is locked, younger than
 // minEvictAge, or raced by a concurrent lock returns (false, nil).
 func (b *blob) evict(dir string) (bool, error) {

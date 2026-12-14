@@ -3,12 +3,20 @@
 //! state file.
 //!
 //! ```text
-//! download every blob ──▶ succeeded
-//!        │ first blob fails
-//!        └────────────────▶ failed
+//! bootstrap: /var/lib/nydus-snapshotter/snapshots/12/fs/image/image.boot
+//! cache dir: /var/lib/nydus-snapshotter/cache/
+//!   ├── 9f8e....blob.meta   chunk group table (pre-linked by snapshotter)
+//!   ├── 9f8e....blob.data   downloaded decompressed blob chunks
+//!   ├── 9f8e....group.map   chunk-group ready bitmap (shared with daemons)
+//!   └── 9f8e....gc.lock     flock(LOCK_SH) held while downloading
+//! state:     /run/nydus-snapshotter/preheat/a1b2c3.../state.json
 //!
-//! state file: replaced on every step, every UPDATE_STATE_INTERVAL in between,
-//! and once with the final state
+//! download every blob (prefetch.scope: all) ──▶ succeeded
+//!        │ first blob fails
+//!        └────────────────────────────────────▶ failed
+//!
+//! state.json is atomically replaced on start, every UPDATE_STATE_INTERVAL (5s),
+//! and once with the final state.
 //! ```
 //!
 //! The download is the blob prefetch of a mount with `prefetch.scope: all`,

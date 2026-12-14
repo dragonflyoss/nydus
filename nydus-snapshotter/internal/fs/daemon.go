@@ -90,18 +90,23 @@ func (f *fileSystem) newDaemon(cfg *config.Config, id daemonID) *daemon {
 // startDaemon prepares the daemon's files, renders its config, binds its
 // notify socket, starts it through cgroup.Start and waits for READY=1.
 //
-//	[1] prepare files & seed cache
-//	    prepareDaemon      ─▶ link image.boot, link & touch .blob.meta
+// Example paths (chainID = "a1b2c3...", root_dir = "/var/lib/nydus-snapshotter",
+// runtime_dir = "/run/nydus-snapshotter"):
+//
+//	[1] prepare persistent dir & seed shared blob cache
+//	    link  snapshots/<id>/fs/image/image.boot      ─▶ /var/lib/nydus-snapshotter/nydusd/a1b2c3.../image.boot
+//	    link  snapshots/<id>/fs/image/<blob>.blob.meta ─▶ /var/lib/nydus-snapshotter/cache/<blob>.blob.meta
+//	    touch /var/lib/nydus-snapshotter/cache/<blob>.gc.lock
 //
 //	[2] render config, bind notify socket & start the process
-//	    writeDaemonConfig  ─▶ <runtime_dir>/nydusd/<chainID>/config.yaml
-//	    sdnotify.Listen    ─▶ <runtime_dir>/nydusd/<chainID>/notify
-//	    cgroup.Start       ─▶ nydusd-<chainID> (NOTIFY_SOCKET, WATCHDOG_USEC)
-//	    waitForDaemonReady ─▶ READY=1, or fail once it exits or mount_timeout expires
+//	    writeDaemonConfig  ─▶ /run/nydus-snapshotter/nydusd/a1b2c3.../config.yaml (tmpfs, holds auth)
+//	    sdnotify.Listen    ─▶ /run/nydus-snapshotter/nydusd/a1b2c3.../notify (0600)
+//	    cgroup.Start       ─▶ nydusd-a1b2c3... (NOTIFY_SOCKET, WATCHDOG_USEC)
+//	    waitForDaemonReady ─▶ READY=1, or fail on early exit / mount_timeout
 //
 //	[3] verify mount & inspect API v1
-//	    checkDaemonHealth  ─▶ Mounted(mnt) & GET /healthy
-//	    Daemon             ─▶ GET /api/v1/daemon (version)
+//	    checkDaemonHealth  ─▶ Mounted(/var/lib/nydus-snapshotter/nydusd/a1b2c3.../mnt) & GET /healthy
+//	    GetDaemon          ─▶ GET /api/v1/daemon over /run/nydus-snapshotter/nydusd/a1b2c3....sock
 func (f *fileSystem) startDaemon(ctx context.Context, cfg *config.Config, d *daemon, ref *registry.Reference, image *Image) error {
 	if err := f.prepareDaemon(cfg, d, image); err != nil {
 		return err
@@ -169,15 +174,17 @@ func (f *fileSystem) startDaemon(ctx context.Context, cfg *config.Config, d *dae
 // removes its files with rootDir last so a crash mid-stop leaves the record
 // for the next reconcile.
 //
-//	[1] stop the process, then close notify socket & detach mount
-//	    cgroup.Stop    nydusd-<chainID> (SIGTERM, then SIGKILL)
-//	    notify.Close   after exit so STOPPING=1 lands without ENOENT
-//	    umount (lazy)  <root_dir>/nydusd/<chainID>/mnt
+// Example paths (chainID = "a1b2c3..."):
 //
-//	[2] remove daemon files (shared <cache_dir> is left for GC)
-//	    rm -rf         <runtime_dir>/nydusd/<chainID>/     (config.yaml, notify)
-//	    rm -rf         <runtime_dir>/nydusd/<chainID>.sock
-//	    rm -rf         <root_dir>/nydusd/<chainID>/        (image.boot, mnt/, log/)
+//	[1] stop the process, then close notify socket & detach mount
+//	    cgroup.Stop    nydusd-a1b2c3... (SIGTERM, then SIGKILL)
+//	    notify.Close   /run/nydus-snapshotter/nydusd/a1b2c3.../notify (after exit so STOPPING=1 lands)
+//	    umount (lazy)  /var/lib/nydus-snapshotter/nydusd/a1b2c3.../mnt
+//
+//	[2] remove daemon files (shared /var/lib/nydus-snapshotter/cache is left for GC)
+//	    rm -rf         /run/nydus-snapshotter/nydusd/a1b2c3.../     (config.yaml, notify)
+//	    rm -rf         /run/nydus-snapshotter/nydusd/a1b2c3....sock
+//	    rm -rf         /var/lib/nydus-snapshotter/nydusd/a1b2c3.../ (image.boot, mnt/, log/)
 func (f *fileSystem) stopDaemon(ctx context.Context, d *daemon) error {
 	if err := f.cgroup.Stop(ctx, d.id.Name()); err != nil {
 		return err

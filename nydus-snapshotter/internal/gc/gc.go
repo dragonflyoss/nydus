@@ -92,17 +92,25 @@ func (g *GC) Run(ctx context.Context) {
 	}
 }
 
-// evict runs one GC round.
+// evict runs one GC round over dir (e.g. /var/lib/nydus-snapshotter/cache).
+//
+// Example blob files under /var/lib/nydus-snapshotter/cache:
+//
+//	<blob>.group.map      chunk-group readiness bitmap (unlinked first)
+//	<blob>.blob.data      sparse decompressed blob data
+//	<blob>.blob.meta      blob metadata (hard-linked from snapshot)
+//	<blob>.prefetch.lock  prefetch coordination lock
+//	<blob>.gc.lock        shared flock held by active daemons (unlinked last)
 //
 //	[1] collect committed blob references & scan cache dir
-//	    committed(ctx) ─▶ blobs of committed bootstrap snapshots
-//	    scan(ctx)      ─▶ readdir <cache_dir>, sweep stale .blob-meta-*.tmp
+//	    committed(ctx) ─▶ blobs referenced by committed bootstrap snapshots
+//	    scan(ctx)      ─▶ readdir /var/lib/nydus-snapshotter/cache, sweep stale .blob-meta-*.tmp
 //
-//	[2] select eviction targets (skipping age < minEvictAge & locked .gc.lock)
+//	[2] select eviction targets (skipping age < 10m & locked .gc.lock)
 //	    selectEvictions ─▶ orphan ─▶ TTL expired ─▶ LRU until disk <= low threshold
 //
 //	[3] evict in batches under per-blob exclusive .gc.lock
-//	    evictBatch ─▶ blob.evict (LOCK_EX ─▶ recheck .gc.lock mtime ─▶ unlink cache files, .gc.lock last)
+//	    evictBatch ─▶ blob.evict (LOCK_EX ─▶ recheck .gc.lock mtime ─▶ unlink files, .gc.lock last)
 func (g *GC) evict(ctx context.Context) error {
 	committed, err := g.committed(ctx)
 	if err != nil {

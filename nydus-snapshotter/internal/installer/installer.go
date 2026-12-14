@@ -139,13 +139,21 @@ func (i *Installer) validate() error {
 // never stops daemons, edits containerd's config, removes the label when it
 // stops or uninstalls.
 //
-//	[1] verify host systemd is reachable (systemd.Ping)
+//	[1] verify host systemd is reachable (systemd.Ping over /run/dbus & /run/systemd)
 //
 //	[2] sync kubeconfig/token/ca (if kube_secret.enable) before install
+//	    /var/run/secrets/kubernetes.io/serviceaccount/{token,ca.crt}
+//	      ─▶ /host/run/nydus-snapshotter/kubernetes/{kubeconfig,token,ca.crt}
 //
-//	[3] install binaries, unit, config, certs.d ─▶ switch nydus symlink ─▶ start/restart unit
+//	[3] install changed files, switch nydus version & start/restart host service
+//	    /usr/local/bin/nydus-snapshotter           ─▶ /host/usr/local/bin/nydus-snapshotter
+//	    /usr/local/bin/nydus                       ─▶ /host/opt/nydus-snapshotter/versions/<ver>/nydus
+//	    symlink /host/opt/nydus-snapshotter/bin/current/nydus ─▶ /opt/nydus-snapshotter/versions/<ver>/nydus
+//	    /etc/systemd/system/nydus-snapshotter-v3.service ─▶ /host/etc/systemd/system/nydus-snapshotter-v3.service
+//	    /etc/nydus-snapshotter/config.yaml         ─▶ /host/etc/nydus-snapshotter/config.yaml
+//	    /host/run/nydus-snapshotter/restart-required present ─▶ RestartUnit, else StartUnit
 //
-//	[4] wait for snapshotter & sync node label (if node_label.enable)
+//	[4] wait for snapshotter SERVING & containerd plugin ─▶ label node d7y.io/nydus-snapshotter=true
 //
 //	[5] periodic loop (every sync_interval): syncKubeconfig ─▶ syncConfig ─▶ syncNodeLabel
 func (i *Installer) Run(ctx context.Context) error {

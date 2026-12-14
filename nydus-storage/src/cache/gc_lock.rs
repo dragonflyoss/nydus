@@ -2,8 +2,10 @@
 //! image it has open, and cache GC evicts a blob only under an exclusive lock.
 //!
 //! ```text
-//! daemon / preheat  ──▶ flock(LOCK_SH) on <blob>.gc.lock (blocks GC eviction)
-//! cache GC          ──▶ flock(LOCK_EX | LOCK_NB)         (evicts only when unlocked)
+//! lock file: /var/lib/nydus-snapshotter/cache/9f8e....gc.lock (mode 0600)
+//!
+//! daemon / preheat  ──▶ flock(LOCK_SH)           (blocks GC eviction, refreshes mtime)
+//! cache GC          ──▶ flock(LOCK_EX | LOCK_NB) (evicts only when no process holds LOCK_SH)
 //! ```
 
 use std::fs::{self, File, OpenOptions};

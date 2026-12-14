@@ -1,5 +1,14 @@
 //! Registry authentication: the `WWW-Authenticate` challenge and the header
 //! that answers it.
+//!
+//! ```text
+//! GET /v2/org/app/blobs/sha256:9f8e...
+//!   └─ 401 WWW-Authenticate:
+//!        ├─ Basic realm="..."
+//!        │    └─ retry with Authorization: Basic <base64(user:pass)>
+//!        └─ Bearer realm="https://auth.example.com/token",service="...",scope="..."
+//!             └─ GET realm (with Basic auth if configured) ──▶ cache token ──▶ retry
+//! ```
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;

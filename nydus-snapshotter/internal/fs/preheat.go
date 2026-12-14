@@ -332,18 +332,20 @@ func (p *preheater) runJob(ctx context.Context, id daemonID, image *Image, ref *
 // startJob prepares the runtime and log directories, prepares the blob metas,
 // renders the config with the credential and starts the preheat process.
 //
-//	[1] reset runtime dir (tmpfs) & log dir (the last failure's logs)
-//	    rm -rf & mkdir -p  <runtime_dir>/preheat/<chainID>/
-//	    rm -rf & mkdir -p  <root_dir>/preheat/<chainID>/log/
+//	[1] reset tmpfs runtime dir & persistent log dir (drops prior failure logs)
+//	    rm -rf & mkdir -p  /run/nydus-snapshotter/preheat/a1b2c3.../
+//	    rm -rf & mkdir -p  /var/lib/nydus-snapshotter/preheat/a1b2c3.../log/
 //
 //	[2] prepare blob metas & refresh .gc.lock mtime until nydus preheat holds the GC locks
-//	    <root_dir>/snapshots/<id>/fs/image/<blob>.blob.meta
-//	      ─▶ link (keep existing) ─▶ <cache_dir>/<blob>.blob.meta
-//	    <cache_dir>/<blob>.gc.lock ─▶ touch mtime
+//	    /var/lib/nydus-snapshotter/snapshots/12/fs/image/<blob>.blob.meta
+//	      ─▶ link (keep existing) ─▶ /var/lib/nydus-snapshotter/cache/<blob>.blob.meta
+//	    /var/lib/nydus-snapshotter/cache/<blob>.gc.lock ─▶ touch mtime
 //
-//	[3] render config (with credential) & start the process
-//	    Save         ─▶ <runtime_dir>/preheat/<chainID>/config.yaml
-//	    cgroup.Start ─▶ nydusd-preheat-<chainID>, logs to <root_dir>/preheat/<chainID>/log/
+//	[3] render config (with credential) & start the preheat process
+//	    Save         ─▶ /run/nydus-snapshotter/preheat/a1b2c3.../config.yaml
+//	    cgroup.Start ─▶ nydusd-preheat-a1b2c3...
+//	                    --state-file /run/nydus-snapshotter/preheat/a1b2c3.../state.json
+//	                    --log-dir    /var/lib/nydus-snapshotter/preheat/a1b2c3.../log/
 func (p *preheater) startJob(ctx context.Context, cfg *config.Config, id daemonID, image *Image, ref *registry.Reference, credential *PreheatCredential) error {
 	runtimeDir := cfg.PreheatRuntimeDir(string(id))
 	rootDir := cfg.PreheatRootDir(string(id))
@@ -437,14 +439,15 @@ func (p *preheater) stopJob(ctx context.Context, cfg *config.Config, id daemonID
 // next preheat of the image, and exposes the terminal state in memory.
 //
 //	[1] read preheat result written by nydus preheat
-//	    read     <runtime_dir>/preheat/<chainID>/state.json
+//	    read     /run/nydus-snapshotter/preheat/a1b2c3.../state.json
 //
-//	[2] remove runtime dir (including credential on tmpfs) & the exited process
-//	    rm -rf   <runtime_dir>/preheat/<chainID>/
-//	    cgroup.Stop nydusd-preheat-<chainID> (removes its cgroup)
+//	[2] remove runtime dir (including credential on tmpfs) & the exited cgroup
+//	    rm -rf   /run/nydus-snapshotter/preheat/a1b2c3.../
+//	    cgroup.Stop nydusd-preheat-a1b2c3...
 //
 //	[3] remove logs on success & publish terminal job state
-//	    succeeded ─▶ rm -rf <root_dir>/preheat/<chainID>/
+//	    succeeded ─▶ rm -rf /var/lib/nydus-snapshotter/preheat/a1b2c3.../
+//	    failed    ─▶ keep /var/lib/nydus-snapshotter/preheat/a1b2c3.../log/ (24h)
 //	    job.State ◀─ succeeded / failed
 func (p *preheater) finishJob(ctx context.Context, cfg *config.Config, id daemonID, job *Preheat, startErr error) {
 	name := id.PreheatName()
@@ -574,10 +577,10 @@ func (p *preheater) listStates(ctx context.Context) (map[daemonID]cgroup.State, 
 //	    listStates (nydusd-preheat-*) ─▶ cgroup.Stop
 //
 //	[2] remove runtime dirs (including credentials on tmpfs)
-//	    rm -rf   <runtime_dir>/preheat/<chainID>/
+//	    rm -rf   /run/nydus-snapshotter/preheat/a1b2c3.../
 //
 //	[3] prune failed preheat logs past preheatRetention
-//	    rm -rf   <root_dir>/preheat/<chainID>/ (mtime older than 24h)
+//	    rm -rf   /var/lib/nydus-snapshotter/preheat/a1b2c3.../ (mtime older than 24h)
 func (p *preheater) cleanupStale(ctx context.Context) {
 	cfg := p.cfg.Load()
 	states, err := p.listStates(ctx)

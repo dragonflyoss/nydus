@@ -30,6 +30,12 @@ const (
 var shutdownBefore = []string{"containerd.service", "kubelet.service"}
 
 // systemd runs processes as transient systemd services in a slice.
+//
+// Example unit layout (slice = "system-nydusd.slice"):
+//
+//	system-nydusd.slice (MemoryMax, MemoryHigh, CPUQuota)
+//	├── nydusd-a1b2c3....service          (Type=exec, Before=containerd.service kubelet.service)
+//	└── nydusd-preheat-a1b2c3....service  (Type=exec, oneshot preheat worker)
 type systemd struct {
 	// client is the systemd D-Bus client.
 	client internalsystemd.Systemd
@@ -58,6 +64,17 @@ func New(ctx context.Context, slice string) (cgroup.Cgroup, error) {
 }
 
 // Start starts the process as a transient Type=exec service unit in the slice.
+//
+// Example (slice = "system-nydusd.slice", process.Name = "nydusd-a1b2c3..."):
+//
+//	D-Bus StartTransientUnit("nydusd-a1b2c3....service")
+//	  ├─ Slice:          system-nydusd.slice
+//	  ├─ Type:           exec (readiness arrives via NOTIFY_SOCKET, not D-Bus)
+//	  ├─ ExecStart:      /opt/nydus-snapshotter/bin/current/nydus fuse --bootstrap ...
+//	  ├─ Environment:    NOTIFY_SOCKET=/run/nydus-snapshotter/nydusd/a1b2c3.../notify,
+//	  │                  WATCHDOG_USEC=180000000
+//	  ├─ Before:         containerd.service, kubelet.service
+//	  └─ Resources:      MemoryHigh, CPUQuota, LimitNOFILE, OOMScoreAdjust
 func (s *systemd) Start(ctx context.Context, process *cgroup.Process) error {
 	unit := &internalsystemd.Unit{
 		Name:           s.unitName(process.Name),

@@ -62,13 +62,10 @@ type Server struct {
 	listener net.Listener
 }
 
-// NewServer returns a server listening on addr.
+// NewServer returns an HTTP server listening on addr (e.g. ":9110").
 //
-//   - GET /metrics serves the snapshotter's own metrics alongside the
-//     node-aggregated daemon metrics returned by gatherer.Gather.
-//   - GET /metrics/daemons serves unaggregated per-daemon metrics returned by
-//     gatherer.GatherDaemons, without repeating snapshotter or Go runtime
-//     metrics.
+//	GET /metrics          ─▶ snapshotter metrics + node-aggregated daemon metrics (gatherer.Gather)
+//	GET /metrics/daemons  ─▶ per-daemon metrics labelled with chain_id & image (gatherer.GatherDaemons)
 func NewServer(addr string, gatherer Gatherer) (*Server, error) {
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
