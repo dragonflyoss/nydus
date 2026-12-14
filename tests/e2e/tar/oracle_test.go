@@ -146,9 +146,7 @@ func zeroDirMtimesIn(entries []fstest.Entry, dirs map[fstest.Bytes]bool) []fstes
 // untouched and explicitly re-headered directories keep their exact mtimes.
 func TestOverlayOracleExemptDirs(t *testing.T) {
 	t.Parallel()
-	if os.Geteuid() != 0 {
-		t.Skip("must run as root for overlayOracle")
-	}
+	env.MustHaveRoot(t)
 
 	l0, err := writeGoTar(
 		tarEntry{hdr: tar.Header{Name: "d/", Typeflag: tar.TypeDir, Mode: 0o755, ModTime: time.Unix(1700000000, 0)}},

@@ -47,9 +47,7 @@ var randomMergeLayouts = []fixture.Layout{
 // empty layers, and type flip-flops.
 func TestRandomMultiLayerMerge(t *testing.T) {
 	t.Parallel()
-	if os.Geteuid() != 0 {
-		t.Skip("the overlayfs oracle needs root to set trusted.overlay.* and mount")
-	}
+	env.MustHaveRoot(t)
 
 	// Ensure at least one mount backend can execute so the test doesn't
 	// build dozens of layers only to skip every subtest.

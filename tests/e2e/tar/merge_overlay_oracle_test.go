@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
+	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
 )
 
@@ -99,9 +100,7 @@ func oracleLayer(t *testing.T, entries ...tarEntry) []byte {
 // fails.
 func TestMergeMatchesOverlaySnapshotter(t *testing.T) {
 	t.Parallel()
-	if os.Geteuid() != 0 {
-		t.Skip("the overlayfs oracle needs root to set trusted.overlay.* and mount")
-	}
+	env.MustHaveRoot(t)
 	layout := randomMergeLayouts[1] // tar-erofs-lz4-ebs
 
 	mtime := oracleMtime
@@ -560,9 +559,7 @@ func TestMergeMatchesOverlaySnapshotter(t *testing.T) {
 // mounts (mode, xattr, nlink, and hardlink inode identity).
 func TestLayer0WhiteoutOrderMatchesContainerd(t *testing.T) {
 	t.Parallel()
-	if os.Geteuid() != 0 {
-		t.Skip("overlayfs / bind oracle needs root")
-	}
+	env.MustHaveRoot(t)
 
 	mtimeDirPart := time.Unix(1700000123, 0)
 	reg := oracleReg
@@ -831,9 +828,7 @@ func TestLayer0WhiteoutOrderMatchesContainerd(t *testing.T) {
 // nlink, and shared inode identity on all three trees.
 func TestHardlinkOriginACLInheritanceMatchesContainerd(t *testing.T) {
 	t.Parallel()
-	if os.Geteuid() != 0 {
-		t.Skip("overlayfs / bind oracle needs root")
-	}
+	env.MustHaveRoot(t)
 
 	makeExpectedFileACL := func(uid uint32) []byte {
 		// 0644 file created under default ACL (u::rwx, u:<uid>:rwx, g::r-x, m::rwx, o::r-x)
@@ -1092,9 +1087,7 @@ func TestHardlinkOriginACLInheritanceMatchesContainerd(t *testing.T) {
 // and multi-layer OverlayFS stacks (hidden as OverlayFS whiteout).
 func TestCharZeroWhiteoutByLayerRoleMatchesContainerd(t *testing.T) {
 	t.Parallel()
-	if os.Geteuid() != 0 {
-		t.Skip("overlayfs / bind oracle needs root")
-	}
+	env.MustHaveRoot(t)
 
 	reg := oracleReg
 	chrDev := func(name string, major, minor int64) tarEntry {
@@ -1179,4 +1172,227 @@ func TestCharZeroWhiteoutByLayerRoleMatchesContainerd(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestWhiteoutEdgeCasesAndContainerdSequencesMatchesOracle covers non-regular
+// whiteout entries (symlink redirect, hardlink target mutation, non-empty
+// whiteout/opaque dirs, malformed whiteout headers), root opaque & root `./`
+// headers, and containerd snapshotter/DiffTar multi-layer sequences.
+func TestWhiteoutEdgeCasesAndContainerdSequencesMatchesOracle(t *testing.T) {
+	t.Parallel()
+	env.MustHaveRoot(t)
+
+	mtime := oracleMtime
+	dir := oracleDir
+	reg := oracleReg
+	regXattr := oracleRegXattr
+	link := oracleLink
+	layer := oracleLayer
+	sym := func(name, target string) tarEntry {
+		return tarEntry{hdr: tar.Header{Name: name, Typeflag: tar.TypeSymlink, Linkname: target, Mode: 0o777, ModTime: mtime}}
+	}
+	dirOwn := func(name string, mode int64, uid, gid int, kv ...string) tarEntry {
+		e := dir(name, mode, kv...)
+		e.hdr.Uid = uid
+		e.hdr.Gid = gid
+		return e
+	}
+	regOwn := func(name, body string, mode int64, uid, gid int) tarEntry {
+		return tarEntry{hdr: tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: mode, Uid: uid, Gid: gid, Size: int64(len(body)), ModTime: mtime}, body: []byte(body)}
+	}
+	capNetRaw := string(fstest.EncodeFileCaps(1<<unix.CAP_NET_RAW, 0))
+
+	cases := []struct {
+		name   string
+		layers [][]byte
+	}{
+		{
+			name: "SymlinkWhiteoutDoesNotRedirectSingleLayer",
+			layers: [][]byte{
+				layer(t,
+					dir("etc/", 0o755),
+					reg("etc/passwd", "root:x:0:0\n"),
+					sym(".wh.x", "/etc"),
+					regOwn(".wh.x/passwd", "EVIL\n", 0o600, 0, 0),
+				),
+			},
+		},
+		{
+			name: "SymlinkWhiteoutDoesNotRedirectMultiLayer",
+			layers: [][]byte{
+				layer(t, dir("etc/", 0o755), reg("etc/passwd", "root:x:0:0\n")),
+				layer(t, sym(".wh.x", "/etc"), regOwn(".wh.x/passwd", "EVIL\n", 0o600, 0, 0)),
+			},
+		},
+		{
+			name: "HardlinkWhiteoutDoesNotMutateTarget",
+			layers: [][]byte{
+				layer(t,
+					regXattr("bin/ping", "ping", 0o4755, "security.capability", capNetRaw),
+					link("bin/.wh.old", "bin/ping"),
+					reg("g", "hello"),
+					tarEntry{hdr: tar.Header{Name: "d/.wh..wh..opq", Typeflag: tar.TypeLink, Linkname: "g", Mode: 0o700, ModTime: mtime}},
+				),
+			},
+		},
+		{
+			name: "WhiteoutOrderReplaceAndMalformedFields",
+			layers: [][]byte{
+				layer(t,
+					reg(".wh.x/child", "c"),
+					reg("x", "x"),
+					reg(".wh.x", ""),
+					reg(".wh.y", ""),
+					reg(".wh.y/child", "y"),
+					link(".wh.dangling", "does/not/exist"),
+					sym(".wh.emptysym", ""),
+					regXattr(".wh.badacl", "", 0o644, "system.posix_acl_access", "bogus"),
+					reg("keep", "ok"),
+				),
+			},
+		},
+		{
+			name: "NonEmptyWhiteoutAndOpaqueDirs",
+			layers: [][]byte{
+				layer(t, reg("foo", "f"), reg("keep", "k"), dir("d/", 0o755), reg("d/a", "a")),
+				layer(t,
+					dir(".wh.foo/", 0o700),
+					reg(".wh.foo/x", "x"),
+					dir("d/.wh..wh..opq/", 0o700),
+					reg("d/.wh..wh..opq/y", "y"),
+					reg("d/b", "b"),
+				),
+			},
+		},
+		{
+			name: "RootOpaqueIgnoredLikeOverlayfs",
+			layers: [][]byte{
+				layer(t, reg("a", "a"), dir("d/", 0o755), reg("d/x", "x")),
+				layer(t, reg(".wh..wh..opq", ""), reg("c", "c")),
+			},
+		},
+		{
+			name: "RootDotSlashHeaderIgnored",
+			layers: [][]byte{
+				layer(t, dirOwn("./", 0o700, 1000, 1000, "user.r", "1"), reg("f", "f")),
+				layer(t, dirOwn("./", 0o750, 2000, 2000), reg("g", "g")),
+			},
+		},
+		{
+			name: "ContainerdSnapshotRemoveLowerDir",
+			layers: [][]byte{
+				layer(t, dir("dir/", 0o755), reg("dir/a", "a"), dir("dir/sub/", 0o755), reg("dir/sub/b", "b"), reg("keep", "k")),
+				layer(t, reg(".wh.dir", "")),
+				layer(t, dir("dir/", 0o750), reg("dir/new", "n")),
+			},
+		},
+		{
+			name: "ContainerdSnapshotChownAndRename",
+			layers: [][]byte{
+				layer(t, dir("old/", 0o755), regOwn("old/f", "body", 0o644, 0, 0)),
+				layer(t, reg("old/.wh.f", ""), dir("new/", 0o755), regOwn("new/f", "body", 0o600, 1000, 2000)),
+			},
+		},
+		{
+			name: "ContainerdSnapshotMoveFileFromLowerLayer",
+			layers: [][]byte{
+				layer(t, dir("src/", 0o755), regOwn("src/item", "moved-data", 0o750, 100, 200), dir("dst/", 0o755)),
+				layer(t, reg("src/.wh.item", ""), regOwn("dst/item", "moved-data", 0o750, 100, 200)),
+			},
+		},
+		{
+			name: "ContainerdSnapshotDirPermissionOnCommit",
+			layers: [][]byte{
+				layer(t, dir("p/", 0o700), reg("p/f", "f")),
+				layer(t, dir("p/", 0o755), reg("p/g", "g")),
+				layer(t, dir("p/", 0o750), reg("p/h", "h")),
+			},
+		},
+		{
+			name: "ContainerdDiffTarHardlinkUpdatedParent",
+			layers: [][]byte{
+				layer(t, dir("a/", 0o755), reg("a/f1", "v1"), link("a/f2", "a/f1")),
+				layer(t, dir("a/", 0o750), reg("a/f1", "v2"), link("a/f3", "a/f1")),
+			},
+		},
+		{
+			name: "ContainerdDiffTarWhiteoutParentRemoval",
+			layers: [][]byte{
+				layer(t, dir("top/", 0o755), dir("top/sub/", 0o755), reg("top/sub/leaf", "gone"), reg("top/stay", "stay")),
+				layer(t, reg("top/.wh.sub", ""), reg("top/sibling", "sib")),
+			},
+		},
+	}
+
+	layouts := randomMergeLayouts[1:3] // tar-erofs-lz4-ebs and tar-zstd
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			work := env.WorkDir(t)
+			ref, exempt, err := overlayOracle(t, work, tc.layers)
+			if !assert.NoError(t, err) {
+				t.FailNow()
+			}
+			for _, lay := range layouts {
+				t.Run(lay.Name, func(t *testing.T) {
+					img := buildMergedImage(t, filepath.Join(work, lay.Name), lay, tc.layers)
+					verifyMergedTree(t, img, ref, exempt, true, false)
+				})
+			}
+		})
+	}
+}
+
+// TestImplicitDirMergePerformance guards against O(dirs * layers * depth^2 * entries)
+// regressions in mkparent_copy_up when an upper layer creates many implicit
+// directory chains above a deep multi-layer stack.
+func TestImplicitDirMergePerformance(t *testing.T) {
+	t.Parallel()
+	const (
+		numLayers = 32
+		newChains = 600
+	)
+	layout := randomMergeLayouts[2] // tar-zstd
+	work := env.WorkDir(t)
+	blobDir := filepath.Join(work, "blobs")
+	if !assert.NoError(t, os.MkdirAll(blobDir, 0o755)) {
+		t.FailNow()
+	}
+
+	blobs := make([]string, 0, numLayers)
+	for i := range numLayers {
+		entries := make([]tarEntry, 0, 40+newChains)
+		for j := range 40 {
+			entries = append(entries, oracleReg(fmt.Sprintf("usr/lib/a/b/c/pkg%02d_%02d", i, j), "x"))
+		}
+		if i == numLayers-1 {
+			for k := range newChains {
+				entries = append(entries, oracleReg(fmt.Sprintf("usr/lib/a/b/c/new%04d/d/e/f", k), "y"))
+			}
+		}
+		layerBytes := oracleLayer(t, entries...)
+		layerDir := filepath.Join(work, fmt.Sprintf("l%02d", i))
+		if !assert.NoError(t, os.MkdirAll(layerDir, 0o755)) {
+			t.FailNow()
+		}
+		b, _ := fixture.BuildTar(t, layerDir, filepath.Join(work, fmt.Sprintf("l%02d.boot", i)), strings.NewReader(string(layerBytes)), layout)
+		dst := filepath.Join(blobDir, filepath.Base(b))
+		if _, err := os.Stat(dst); os.IsNotExist(err) {
+			if !assert.NoError(t, os.Link(b, dst)) {
+				t.FailNow()
+			}
+			if fileExists(b + ".blob.meta") {
+				if !assert.NoError(t, os.Link(b+".blob.meta", dst+".blob.meta")) {
+					t.FailNow()
+				}
+			}
+		}
+		blobs = append(blobs, dst)
+	}
+
+	merged := filepath.Join(work, "merged.boot")
+	start := time.Now()
+	env.Run(t, env.Nydus(t), append([]string{"merge", "--bootstrap", merged}, blobs...)...)
+	elapsed := time.Since(start)
+	assert.Less(t, elapsed, 5*time.Second, "merging %d layers with %d implicit dir chains took too long: %v", numLayers, newChains, elapsed)
 }

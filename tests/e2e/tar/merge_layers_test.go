@@ -28,9 +28,7 @@ import (
 
 func TestMultiLayerTarMerge(t *testing.T) {
 	t.Parallel()
-	if os.Geteuid() != 0 {
-		t.Skip("the overlayfs oracle needs root to set trusted.overlay.* and mount")
-	}
+	env.MustHaveRoot(t)
 	layout := fixture.MustLayout(t, mergeTarLayout)
 
 	mtime := time.Unix(1700000000, 0)
@@ -494,9 +492,7 @@ func TestMultiLayerTarMerge(t *testing.T) {
 
 func TestDeepLayerStackMerge(t *testing.T) {
 	t.Parallel()
-	if os.Geteuid() != 0 {
-		t.Skip("the overlayfs oracle needs root to set trusted.overlay.* and mount")
-	}
+	env.MustHaveRoot(t)
 	layout := fixture.MustLayout(t, mergeTarLayout)
 
 	const numLayers = 12
@@ -781,9 +777,7 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 
 	t.Run("EmptyAndDuplicateZLayersDeviceTableDedup", func(t *testing.T) {
 		t.Parallel()
-		if os.Geteuid() != 0 {
-			t.Skip("the overlayfs oracle needs root to set trusted.overlay.* and mount")
-		}
+		env.MustHaveRoot(t)
 		work := env.WorkDir(t)
 		blobDir := filepath.Join(work, "blobs")
 		l0, err := io.ReadAll(tartest.TarFromWriterTo(tartest.TarAll(
@@ -833,9 +827,7 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 
 	t.Run("AllEmptyZLayersMountAndOverlay", func(t *testing.T) {
 		t.Parallel()
-		if os.Geteuid() != 0 {
-			t.Skip("the overlayfs oracle needs root to set trusted.overlay.* and mount")
-		}
+		env.MustHaveRoot(t)
 		work := env.WorkDir(t)
 		blobDir := filepath.Join(work, "blobs")
 		if !assert.NoError(t, os.MkdirAll(blobDir, 0o755)) {
@@ -904,11 +896,12 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 
 	t.Run("Deep210LayerStackFsopenMount", func(t *testing.T) {
 		t.Parallel()
-		// 195 distinct data layers + 10 empty layers + 5 duplicate layers = 210 layers.
-		// 195 distinct `/dev/loopN` device= options exceed mount(2)'s 4095-byte page limit
-		// on kernels with high loop numbers and exercise fsopen/fsconfig + empty/dup dedup.
+		// 225 distinct data layers + 10 empty layers + 5 duplicate layers = 240 layers.
+		// 225 distinct `/dev/loopN` device= options unconditionally exceed mount(2)'s
+		// 4095-byte page limit even starting at /dev/loop0, exercising fsopen/fsconfig
+		// and empty/dup dedup.
 		const (
-			distinctData = 195
+			distinctData = 225
 			emptyCount   = 10
 			dupCount     = 5
 		)
@@ -1055,14 +1048,36 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 			Merged:    true,
 		}
 		forEachMergedMount(t, img, func(t *testing.T, mnt string) {
-			for _, gone := range []string{"a", "top", ".wh..wh..opq"} {
-				_, serr := os.Lstat(filepath.Join(mnt, gone))
-				assert.ErrorIs(t, serr, os.ErrNotExist, gone)
+			// OverlayFS ignores trusted.overlay.opaque on a layer root directory:
+			// lower root entries survive while the `.wh..wh..opq` marker itself is hidden.
+			_, serr := os.Lstat(filepath.Join(mnt, ".wh..wh..opq"))
+			assert.ErrorIs(t, serr, os.ErrNotExist, ".wh..wh..opq")
+			for path, want := range map[string]string{
+				"a/1":   "x",
+				"top":   "y",
+				"fresh": "z",
+			} {
+				got, rerr := os.ReadFile(filepath.Join(mnt, path))
+				assert.NoError(t, rerr, path)
+				assert.Equal(t, want, string(got), path)
 			}
-			got, rerr := os.ReadFile(filepath.Join(mnt, "fresh"))
-			assert.NoError(t, rerr)
-			assert.Equal(t, "z", string(got))
 		})
+	})
+
+	t.Run("ZstdCompressedLayerRejectedCleanly", func(t *testing.T) {
+		t.Parallel()
+		work := env.WorkDir(t)
+		blobDir := filepath.Join(work, "blobs")
+		if !assert.NoError(t, os.MkdirAll(blobDir, 0o755)) {
+			t.FailNow()
+		}
+		// Valid zstd frame magic (0xFD2FB528 LE) with minimal skippable/empty
+		// frame body: nydus tar reader only sniffs gzip/plain tar and must
+		// return a clean error rather than panicking or silently producing an
+		// empty image.
+		zstdFrame := []byte{0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x01, 0x00, 0x00}
+		_, err := tryBuildTarLayer(t, blobDir, filepath.Join(work, "zstd.boot"), zstdFrame, layout)
+		assert.Error(t, err, "zstd-compressed layer stream must be rejected cleanly")
 	})
 
 	t.Run("HardlinkSurvivingNlink", func(t *testing.T) {
@@ -1186,9 +1201,7 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 
 	t.Run("SparseFilesAcrossLayers", func(t *testing.T) {
 		t.Parallel()
-		if os.Geteuid() != 0 {
-			t.Skip("the overlayfs oracle needs root to set trusted.overlay.* and mount")
-		}
+		env.MustHaveRoot(t)
 		work := env.WorkDir(t)
 		blobDir := filepath.Join(work, "blobs")
 		if !assert.NoError(t, os.MkdirAll(blobDir, 0o755)) {
@@ -1398,12 +1411,10 @@ func verifyMergedTree(t *testing.T, img fixture.Image, ref string, exemptMtimes 
 			if !isFUSE {
 				assert.NoError(t, contfstest.CheckDirectoryEqual(ref, mnt))
 			}
-			if isFUSE || checkXattrs || checkNlink {
-				fstest.CompareTree(t, wantTree, zeroDirMtimesIn(fstest.ScanTree(t, mnt), exemptMtimes), fstest.CompareOptions{Nlink: checkNlink})
-				for _, entry := range wantTree {
-					if entry.Type == fstest.TypeReg && entry.SHA256 == "" {
-						fstest.VerifyExtents(t, filepath.Join(mnt, string(entry.Path)), entry.Size, entry.Extents)
-					}
+			fstest.CompareTree(t, wantTree, zeroDirMtimesIn(fstest.ScanTree(t, mnt), exemptMtimes), fstest.CompareOptions{Nlink: checkNlink})
+			for _, entry := range wantTree {
+				if entry.Type == fstest.TypeReg && entry.SHA256 == "" {
+					fstest.VerifyExtents(t, filepath.Join(mnt, string(entry.Path)), entry.Size, entry.Extents)
 				}
 			}
 		})

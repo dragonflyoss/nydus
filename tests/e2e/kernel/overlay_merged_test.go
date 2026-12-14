@@ -152,19 +152,21 @@ func TestMergedMultiLayerOverlay(t *testing.T) {
 				{name: "big_rand.bin", want: randBig},
 			} {
 				t.Run("DirectIO/"+tc.name, func(t *testing.T) {
-					if isKernelEROFS {
-						probeFD, perr := unix.Open(filepath.Join(lowerDir, tc.name), unix.O_RDONLY|unix.O_DIRECT|unix.O_CLOEXEC, 0)
-						if errors.Is(perr, unix.EINVAL) {
-							t.Skipf("kernel compressed EROFS lower %s does not support O_DIRECT on %s", lower.name, tc.name)
-						}
-						if !assert.NoError(t, perr) {
-							t.FailNow()
-						}
-						_ = unix.Close(probeFD)
-					}
-
 					buf := fstest.AlignedBuffer(t, 16*1024)
 					fd, oerr := unix.Open(filepath.Join(ov.merged, tc.name), unix.O_RDONLY|unix.O_DIRECT|unix.O_CLOEXEC, 0)
+					if isKernelEROFS && errors.Is(oerr, unix.EINVAL) {
+						// Kernel z_erofs has no a_ops->direct_IO on compressed inodes;
+						// assert the lower mount itself rejects O_DIRECT with EINVAL and
+						// that opening via overlay did not trigger a copy-up.
+						probeFD, perr := unix.Open(filepath.Join(lowerDir, tc.name), unix.O_RDONLY|unix.O_DIRECT|unix.O_CLOEXEC, 0)
+						if probeFD >= 0 {
+							_ = unix.Close(probeFD)
+						}
+						assert.ErrorIs(t, perr, unix.EINVAL)
+						_, stErr := os.Lstat(filepath.Join(ov.upper, tc.name))
+						assert.ErrorIs(t, stErr, os.ErrNotExist)
+						return
+					}
 					if !assert.NoError(t, oerr) {
 						t.FailNow()
 					}

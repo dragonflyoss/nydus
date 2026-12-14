@@ -210,6 +210,31 @@ func (g *tarGen) strandsDirs(p string, kind byte) bool {
 }
 
 func (g *tarGen) commit(p string, kind byte) {
+	if kind == 'w' {
+		for d := path.Dir(p); d != "."; d = path.Dir(d) {
+			if _, ok := g.kinds[d]; !ok {
+				g.kinds[d] = 'd'
+				g.order = append(g.order, d)
+			}
+		}
+		base := path.Base(p)
+		if base != ".wh..wh..opq" && strings.HasPrefix(base, ".wh.") {
+			victim := base[len(".wh."):]
+			if !strings.HasPrefix(victim, ".wh.") {
+				target := path.Join(path.Dir(p), victim)
+				g.order = slices.DeleteFunc(g.order, func(q string) bool {
+					if q == target || strings.HasPrefix(q, target+"/") {
+						delete(g.kinds, q)
+						delete(g.alias, q)
+						return true
+					}
+					return false
+				})
+			}
+		}
+		return
+	}
+
 	if old, ok := g.kinds[p]; ok && (old != 'd' || kind != 'd') {
 		g.order = slices.DeleteFunc(g.order, func(q string) bool {
 			if q == p || strings.HasPrefix(q, p+"/") {
@@ -333,6 +358,7 @@ func (g *tarGen) member() {
 		hdr.Name, applied = g.name(kind)
 
 	default:
+		kind = 'w'
 		hdr.Typeflag = tar.TypeReg
 		s, a := g.parent()
 

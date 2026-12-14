@@ -161,6 +161,15 @@ func metadata(t *testing.T, m *mounted) {
 			t.FailNow()
 		}
 
+		if comp := m.Image.Layout.Compressor(); comp == "erofs-lz4" || comp == "erofs-zstd" {
+			var sp unix.Stat_t
+			if assert.NoError(t, unix.Stat(m.Path("files/sparse_hole"), &sp)) {
+				// Compressed regular files report on-disk compressed blocks on
+				// both kernel EROFS and FUSE, strictly smaller than logical size.
+				assert.Less(t, sp.Blocks*512, sp.Size)
+			}
+		}
+
 		assert.Positive(t, big.Blksize)
 	})
 

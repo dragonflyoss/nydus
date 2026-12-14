@@ -286,6 +286,20 @@ func extractReferenceOnce(data []byte, dir string) error {
 	explicit := map[string]bool{}
 	var dirStamps []dirStamp
 
+	type whiteoutMeta struct {
+		uid     int
+		gid     int
+		modTime time.Time
+	}
+	whiteoutMarkers := map[string]whiteoutMeta{}
+	pruneWhiteouts := func(target string) {
+		for k := range whiteoutMarkers {
+			if k == target || strings.HasPrefix(k, target+"/") {
+				delete(whiteoutMarkers, k)
+			}
+		}
+	}
+
 	normalize := func(hdr *tar.Header) (bool, error) {
 		switch hdr.Typeflag {
 		case tar.TypeGNUSparse, tar.TypeCont:
@@ -295,13 +309,19 @@ func extractReferenceOnce(data []byte, dir string) error {
 			hdr.Typeflag = tar.TypeDir
 		}
 
-		if hdr.Typeflag == tar.TypeDir {
-			parent, base := filepath.Split(hdr.Name)
+		parent, base := filepath.Split(hdr.Name)
+		if !strings.HasPrefix(base, ".wh.") {
 			resolved, err := fs.RootPath(dir, parent)
 			if err == nil {
 				target := filepath.Join(resolved, base)
-				explicit[target] = true
-				dirStamps = append(dirStamps, dirStamp{name: hdr.Name, resolved: target, modTime: hdr.ModTime})
+				if hdr.Typeflag == tar.TypeDir {
+					explicit[target] = true
+					dirStamps = append(dirStamps, dirStamp{name: hdr.Name, resolved: target, modTime: hdr.ModTime})
+				} else {
+					// Replacing an existing directory with a non-directory removes
+					// any whiteout markers recorded earlier inside that subtree.
+					pruneWhiteouts(target)
+				}
 			} else if errors.Is(err, unix.ELOOP) {
 				return false, err
 			}
@@ -310,13 +330,17 @@ func extractReferenceOnce(data []byte, dir string) error {
 		return true, nil
 	}
 
-	// Mirror `nydus build --source-type tar`: eclipse an earlier same-layer
-	// target on a direct `.wh.<victim>` whiteout while retaining the `.wh.*`
-	// marker file for `nydus merge`.
+	// Mirror `nydus build --source-type tar`: intercept all `.wh.*` entries
+	// before file creation (matching containerd's convertWhiteout), eclipse an
+	// earlier same-layer target on a direct `.wh.<victim>`, and materialize
+	// inert zero-byte whiteout markers after Apply finishes.
 	removedByWhiteout := map[string]bool{}
-	keepWhiteouts := func(_ *tar.Header, path string) (bool, error) {
+	keepWhiteouts := func(hdr *tar.Header, path string) (bool, error) {
 		base := filepath.Base(path)
-		if base != ".wh..wh..opq" && strings.HasPrefix(base, ".wh.") {
+		if !strings.HasPrefix(base, ".wh.") {
+			return true, nil
+		}
+		if base != ".wh..wh..opq" {
 			victim := base[len(".wh."):]
 			if !strings.HasPrefix(victim, ".wh.") {
 				target := filepath.Join(filepath.Dir(path), victim)
@@ -326,6 +350,7 @@ func extractReferenceOnce(data []byte, dir string) error {
 				if err := os.RemoveAll(target); err != nil {
 					return false, err
 				}
+				pruneWhiteouts(target)
 				for k := range explicit {
 					if k == target || strings.HasPrefix(k, target+"/") {
 						delete(explicit, k)
@@ -333,7 +358,8 @@ func extractReferenceOnce(data []byte, dir string) error {
 				}
 			}
 		}
-		return true, nil
+		whiteoutMarkers[path] = whiteoutMeta{uid: hdr.Uid, gid: hdr.Gid, modTime: hdr.ModTime}
+		return false, nil
 	}
 
 	_, err := archive.Apply(context.Background(), dir, bytes.NewReader(data),
@@ -367,13 +393,51 @@ func extractReferenceOnce(data []byte, dir string) error {
 		return err
 	}
 
+	zero := []unix.Timespec{{}, {}}
+	for markerPath, wm := range whiteoutMarkers {
+		if _, lerr := os.Lstat(markerPath); errors.Is(lerr, os.ErrNotExist) {
+			if fi, perr := os.Lstat(filepath.Dir(markerPath)); perr != nil || !fi.IsDir() {
+				continue
+			}
+			f, cerr := os.OpenFile(markerPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+			if cerr != nil {
+				return cerr
+			}
+			if cerr := f.Close(); cerr != nil {
+				return cerr
+			}
+			_ = unix.Lremovexattr(markerPath, "system.posix_acl_access")
+			if cerr := os.Chmod(markerPath, 0o644); cerr != nil {
+				return cerr
+			}
+			uid := int(uint32(wm.uid))
+			gid := int(uint32(wm.gid))
+			if uint32(wm.uid) == math.MaxUint32 {
+				uid = 0
+			}
+			if uint32(wm.gid) == math.MaxUint32 {
+				gid = 0
+			}
+			if cerr := os.Lchown(markerPath, uid, gid); cerr != nil {
+				return cerr
+			}
+			ts := unix.Timespec{}
+			if sec := wm.modTime.Unix(); sec >= 0 && sec <= math.MaxInt64/1_000_000_000 {
+				ts = unix.Timespec{Sec: sec, Nsec: int64(wm.modTime.Nanosecond())}
+			}
+			if uerr := unix.UtimesNanoAt(unix.AT_FDCWD, markerPath, []unix.Timespec{ts, ts}, unix.AT_SYMLINK_NOFOLLOW); uerr != nil {
+				return uerr
+			}
+		}
+	}
+
 	// `archive.Apply` aborts its final directory-mtime loop on the first
 	// ENOENT, leaving subsequent explicit directories unstamped; and a
 	// same-layer whiteout removing a symlink can redirect an earlier dir
 	// header away from its original directory (whose disk mtime was bumped by
 	// later child writes). Re-apply the surviving directory timestamps so the
 	// reference matches `nydus build`.
-	if restampAborted || len(removedByWhiteout) > 0 {
+	if restampAborted || len(removedByWhiteout) > 0 || len(whiteoutMarkers) > 0 {
 		stampPath := func(p string, modTime time.Time) error {
 			ts := unix.Timespec{}
 			if sec := modTime.Unix(); sec >= 0 && sec <= math.MaxInt64/1_000_000_000 {
@@ -408,8 +472,6 @@ func extractReferenceOnce(data []byte, dir string) error {
 			}
 		}
 	}
-
-	zero := []unix.Timespec{{}, {}}
 
 	return filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
 		if err != nil || !entry.IsDir() || path == dir || explicit[path] {

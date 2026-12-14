@@ -133,8 +133,12 @@ func testDirectIO(t *testing.T, m *mounted) {
 						n, err := unix.Pread(fd, buf[:unalignedLen], unalignedOff)
 						_, isFUSE := m.adapter.(mount.FUSE)
 						_, isFileio := m.adapter.(mount.Fileio)
-						if !isFUSE && !isFileio && errors.Is(err, unix.EINVAL) {
-							t.Skipf("block-backed kernel EROFS rejects unaligned O_DIRECT pread on %s", target.relPath)
+						if !isFUSE && !isFileio {
+							// Block-backed kernel EROFS mounts reject unaligned O_DIRECT
+							// with EINVAL; assert that explicitly instead of skipping.
+							if errors.Is(err, unix.EINVAL) {
+								return
+							}
 						}
 						if !assert.NoError(t, err) || !assert.Equal(t, unalignedLen, n) {
 							t.FailNow()

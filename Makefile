@@ -152,7 +152,7 @@ e2e: build-ci build-nydusify
 	$(MAKE) e2e-run E2E_PKG='$(E2E_PKG)'
 .PHONY: e2e
 
-e2e-ga: E2E_PKG = ./conformance/... ./api/... ./continuity/... ./build/... ./tar/... ./export/... ./nydusify/... ./registry/... ./cache/... ./fault/... ./soak/... ./kernel/...
+e2e-ga: E2E_PKG = ./conformance/... ./api/... ./continuity/... ./build/... ./tar/... ./export/... ./nydusify/... ./registry/... ./cache/... ./fault/... ./soak/... ./kernel/... ./util/...
 e2e-ga: e2e
 .PHONY: e2e-ga
 
@@ -197,7 +197,7 @@ e2e-soak: build-ci build-nydusify
 
 e2e-hugetar: FEATURES = cli,fuse,fileio
 e2e-hugetar: build-ci build-nydusify
-	$(MAKE) e2e-run E2E_PKG=./tar/ E2E_TAGS=manual E2E_RUN='^TestHugeSparseCorpus$$$$' E2E_TIMEOUT=80m
+	$(MAKE) e2e-run E2E_PKG=./tar/ E2E_TAGS=manual E2E_RUN='^TestHugeSparseCorpus' E2E_TIMEOUT=80m
 .PHONY: e2e-hugetar
 
 e2e-hugeimage: FEATURES = cli,fuse
