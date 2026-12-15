@@ -33,7 +33,7 @@ func ConvertHookFunc(opt nydus.MergeOption, manifestAnnotations map[string]strin
 		// mistakenly merged as nydus manifests.
 		if newDesc == nil {
 			if images.IsManifestType(orgDesc.MediaType) {
-				return rewriteNydusManifestAnnotations(ctx, cs, orgDesc, manifestAnnotations)
+				return handleUnchangedManifest(ctx, cs, orgDesc, manifestAnnotations)
 			}
 			return nil, nil
 		}
@@ -48,17 +48,29 @@ func ConvertHookFunc(opt nydus.MergeOption, manifestAnnotations map[string]strin
 	}
 }
 
-// rewriteNydusManifestAnnotations rewrites an already-complete nydus manifest
-// only when annotations were requested. Returning nil leaves ordinary OCI and
-// attestation manifests untouched by the converter.
-func rewriteNydusManifestAnnotations(ctx context.Context, cs content.Store, desc ocispec.Descriptor, annotations map[string]string) (*ocispec.Descriptor, error) {
-	if len(annotations) == 0 {
-		return nil, nil
-	}
-
+// readNonEmptyManifest loads an OCI manifest from cs and rejects zero-layer
+// manifests (such as scratch images).
+func readNonEmptyManifest(ctx context.Context, cs content.Store, desc ocispec.Descriptor) (ocispec.Manifest, error) {
 	var manifest ocispec.Manifest
 	if err := oci.ReadJSON(ctx, cs, desc, &manifest); err != nil {
-		return nil, errors.Wrap(err, "read manifest json")
+		return manifest, errors.Wrap(err, "read manifest json")
+	}
+	if len(manifest.Layers) == 0 {
+		return manifest, errors.Errorf("manifest %s has no layers", desc.Digest)
+	}
+	return manifest, nil
+}
+
+// handleUnchangedManifest rejects zero-layer manifests and rewrites an
+// already-complete nydus manifest only when annotations were requested.
+// Returning nil leaves ordinary OCI and attestation manifests untouched.
+func handleUnchangedManifest(ctx context.Context, cs content.Store, desc ocispec.Descriptor, annotations map[string]string) (*ocispec.Descriptor, error) {
+	manifest, err := readNonEmptyManifest(ctx, cs, desc)
+	if err != nil {
+		return nil, err
+	}
+	if len(annotations) == 0 {
+		return nil, nil
 	}
 	_, bootstrap, _, err := nydus.SplitLayers(manifest.Layers)
 	if err != nil || bootstrap == nil {
@@ -94,13 +106,13 @@ func convertIndex(ctx context.Context, cs content.Store, newDesc *ocispec.Descri
 // convertManifest merges all nydus blob layers in the manifest into a single
 // nydus bootstrap layer, rewrites the image config, and rewrites the manifest.
 func convertManifest(ctx context.Context, cs content.Store, newDesc *ocispec.Descriptor, opt nydus.MergeOption, manifestAnnotations map[string]string) (*ocispec.Descriptor, error) {
-	var manifest ocispec.Manifest
 	manifestLabels, err := oci.Labels(ctx, cs, newDesc.Digest)
 	if err != nil {
 		return nil, err
 	}
-	if err := oci.ReadJSON(ctx, cs, *newDesc, &manifest); err != nil {
-		return nil, errors.Wrap(err, "read manifest json")
+	manifest, err := readNonEmptyManifest(ctx, cs, *newDesc)
+	if err != nil {
+		return nil, err
 	}
 
 	// Only manifests whose layers were all converted to nydus blobs need a

@@ -75,10 +75,12 @@ func mockBlockedFile(t *testing.T) string {
 
 func mockStallingRegistry(t *testing.T) (string, <-chan bool) {
 	var (
-		mu       sync.Mutex
-		rejected string
+		mu          sync.Mutex
+		rejected    string
+		stalledOnce sync.Once
 	)
 
+	stalled := make(chan struct{})
 	abandoned := make(chan bool, 16)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, blob, _ := strings.Cut(r.URL.Path, "/blobs/")
@@ -91,12 +93,20 @@ func mockStallingRegistry(t *testing.T) (string, <-chan bool) {
 		mu.Unlock()
 
 		if !reject {
+			stalledOnce.Do(func() { close(stalled) })
 			select {
 			case <-r.Context().Done():
 				abandoned <- true
 			case <-time.After(5 * time.Second):
 				abandoned <- false
 			}
+			return
+		}
+
+		select {
+		case <-stalled:
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
 		}
 
 		w.WriteHeader(http.StatusForbidden)
@@ -795,7 +805,8 @@ func TestRunConvert(t *testing.T) {
 				select {
 				case gaveUp := <-abandoned:
 					assert.True(gaveUp)
-				case <-time.After(time.Second):
+				case <-time.After(5 * time.Second):
+					assert.Fail("sibling blob upload was not cancelled after rejection")
 				}
 			},
 		},

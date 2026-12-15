@@ -408,11 +408,13 @@ pub fn build_tree<W: Write>(
     let mut inodes = flatten_tree(FsTreeNode::new(source.to_path_buf())?, &mut ctx)?;
 
     // The root directory is created by whatever staged the layer, so its mtime
-    // is the moment of the build rather than anything about the content. Left
-    // alone it makes the bootstrap, and with it the layer digest, differ
-    // between two builds of the same source. nydus v2 drops it for the same
-    // reason.
+    // is the moment of the build and its mode is that tool's umask (e.g. 0700
+    // from `mktemp -d`), which would break reproducibility and lock non-root
+    // container users out of `/` on read-only kernel EROFS mounts. Normalize
+    // both to match `nydus build --source-type tar`, FUSE, and containerd's
+    // overlayfs snapshotter (`0755`, epoch mtime).
     if let Some(root) = inodes.first_mut() {
+        root.mode = 0o040755;
         root.mtime = 0;
         root.mtime_nsec = 0;
     }
@@ -542,10 +544,7 @@ fn flatten_tree_node<C, N: TreeNode<C>>(
         *has_visible_xattrs = if inode_index == 0 {
             attrs.xattrs.iter().any(|entry| !entry.is_nydus())
         } else {
-            attrs
-                .xattrs
-                .iter()
-                .any(|entry| !entry.is_nydus_dir_implicit())
+            attrs.xattrs.iter().any(|entry| !entry.is_nydus_merge())
         };
     }
 
@@ -1197,12 +1196,17 @@ fn read_xattrs_from_path(path: &Path) -> Result<Vec<XattrEntry>> {
         else {
             continue;
         };
-        xattrs.extend(XattrEntry::new(name.as_bytes(), value));
+
+        if let Ok(entry) = XattrEntry::new(name.as_bytes(), value) {
+            xattrs.push(entry);
+        }
     }
+
     // listxattr returns attributes in whatever order the source filesystem
     // stored them, which is the order they were set in. Sorting keeps the
     // bootstrap identical for two trees that differ only in that order.
-    xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
+    XattrEntry::sort(&mut xattrs);
+
     Ok(xattrs)
 }
 
@@ -1210,6 +1214,7 @@ fn read_xattrs_from_path(path: &Path) -> Result<Vec<XattrEntry>> {
 mod tests {
     use super::*;
     use nydus_format::erofs::{ErofsInode, EROFS_XATTR_INDEX_TRUSTED, EROFS_XATTR_INDEX_USER};
+    use std::os::unix::fs::PermissionsExt;
 
     fn root_inode_with_xattrs(xattrs: Vec<XattrEntry>) -> InodeInfo {
         InodeInfo {
@@ -1621,15 +1626,12 @@ mod tests {
         );
 
         assert!(icount(vec![entry(1, u16::MAX as usize)]).is_ok());
-        // Linux allows 64 KiB values, one byte more than e_value_size holds.
         let err = icount(vec![entry(1, u16::MAX as usize + 1)]).unwrap_err();
         assert!(
             err.to_string().contains("user.k value is 65536 bytes"),
             "{err}"
         );
 
-        // Three 64 KiB entries plus one sized to fill the body exactly give
-        // the largest icount; one more value byte needs another slot.
         let full = 65536 - EROFS_XATTR_ENTRY_HEADER_SIZE;
         let last = EROFS_XATTR_IBODY_MAX_SIZE
             - EROFS_XATTR_IBODY_HEADER_SIZE
@@ -1650,5 +1652,21 @@ mod tests {
         assert_eq!(icount(xattrs(last)).unwrap(), u16::MAX);
         let err = icount(xattrs(last + 1)).unwrap_err();
         assert!(err.to_string().contains("inline body"), "{err}");
+    }
+
+    #[test]
+    fn build_tree_normalizes_root_mode_to_0755() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("restricted-root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"ok").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut writer = BlobWriter::plain(Vec::new(), EROFS_BLOCK_SIZE);
+        let inodes = build_tree(&root, &mut writer, EROFS_BLOCK_SIZE, &HashSet::new()).unwrap();
+
+        assert_eq!(inodes[0].mode, 0o040755);
+        assert_eq!(inodes[0].mtime, 0);
+        assert_eq!(inodes[0].mtime_nsec, 0);
     }
 }

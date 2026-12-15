@@ -12,11 +12,13 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/erofs"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
+	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/proc"
 )
 
@@ -32,6 +34,8 @@ func TestOverlayReadWrite(t *testing.T) {
 }
 
 func runOverlayReadWrite(t *testing.T, lower overlayLower) {
+	compBig, randBig := bigTestPayloads(17)
+
 	_, lowerDir := lower.build(t, "genrw", func(src string) {
 		if !assert.NoError(t, os.MkdirAll(filepath.Join(src, "d_old/sub"), 0o755)) ||
 			!assert.NoError(t, os.WriteFile(filepath.Join(src, "d_old/sub/f"), []byte("lower-sub"), 0o644)) ||
@@ -41,6 +45,8 @@ func runOverlayReadWrite(t *testing.T, lower overlayLower) {
 			!assert.NoError(t, unix.Lsetxattr(filepath.Join(src, "xattr_f"), "user.k", []byte("1"), 0)) ||
 			!assert.NoError(t, os.WriteFile(filepath.Join(src, "falloc_f"), bytes.Repeat([]byte("F"), 64*1024), 0o644)) ||
 			!assert.NoError(t, os.WriteFile(filepath.Join(src, "dio_f"), bytes.Repeat([]byte("D"), 64*1024), 0o644)) ||
+			!assert.NoError(t, os.WriteFile(filepath.Join(src, "dio_comp_big"), compBig, 0o644)) ||
+			!assert.NoError(t, os.WriteFile(filepath.Join(src, "dio_rand_big"), randBig, 0o644)) ||
 			!assert.NoError(t, os.WriteFile(filepath.Join(src, "mmap_f"), bytes.Repeat([]byte("M"), 32*1024), 0o644)) ||
 			!assert.NoError(t, os.WriteFile(filepath.Join(src, "trunc_f"), bytes.Repeat([]byte("T"), 16*1024), 0o644)) {
 			t.FailNow()
@@ -535,6 +541,117 @@ func runOverlayReadWrite(t *testing.T, lower overlayLower) {
 				return oerr
 			})
 			assert.ErrorIs(t, err, unix.EACCES)
+		}
+	})
+
+	t.Run("DirectIOReadOnlyUncopiedLower", func(t *testing.T) {
+		t.Parallel()
+		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=off")
+
+		cases := []struct {
+			name string
+			want []byte
+		}{
+			{name: "dio_comp_big", want: compBig},
+			{name: "dio_rand_big", want: randBig},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ov.assertReadOnlyDirectIO(
+					t, tc.name, tc.want,
+					[]int{0, 4096, 60 * 1024, 64 * 1024, 124 * 1024, len(tc.want) - 16*1024},
+					mount.TraitsOf(lower.adapter).Daemonless,
+				)
+			})
+		}
+	})
+
+	t.Run("DirectIOUncompressedLowerNoCopyUp", func(t *testing.T) {
+		t.Parallel()
+		_, uncompLower := lower.buildWith(t, "uncomp_dio", "erofs-none", func(srcDir string) {
+			require.NoError(t, os.WriteFile(filepath.Join(srcDir, "dio_plain.bin"), randBig, 0o644))
+		})
+		ov := mountOverlayWith(t, []string{uncompLower}, "ext4", "index=off")
+		ov.assertReadOnlyDirectIO(
+			t, "dio_plain.bin", randBig,
+			[]int{0, 4096, 64 * 1024, len(randBig) - 16*1024},
+			false,
+		)
+	})
+
+	t.Run("ZeroCopyFromCompressedLowerToUpper", func(t *testing.T) {
+		t.Parallel()
+		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=off")
+
+		cases := []struct {
+			name string
+			want []byte
+		}{
+			{name: "dio_comp_big", want: compBig},
+			{name: "dio_rand_big", want: randBig},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srcPath := filepath.Join(ov.merged, tc.name)
+				cfrPath := filepath.Join(ov.merged, tc.name+"_cfr")
+				sfPath := filepath.Join(ov.merged, tc.name+"_sendfile")
+				spPath := filepath.Join(ov.merged, tc.name+"_splice")
+
+				cfrSupported := copyFileRange(t, srcPath, cfrPath, len(tc.want))
+
+				sfOff := int64(60*1024 + 13)
+				sfWant := tc.want[sfOff : sfOff+70*1024]
+				sendfileRange(t, srcPath, sfPath, sfOff, len(sfWant))
+
+				srcFD, err := unix.Open(srcPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+				require.NoError(t, err)
+				defer func() { assert.NoError(t, unix.Close(srcFD)) }()
+
+				spFD, err := unix.Open(spPath, unix.O_RDWR|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC, 0o644)
+				require.NoError(t, err)
+				defer func() { assert.NoError(t, unix.Close(spFD)) }()
+
+				var pipeFDs [2]int
+				require.NoError(t, unix.Pipe2(pipeFDs[:], unix.O_CLOEXEC))
+				defer func() {
+					_ = unix.Close(pipeFDs[0])
+					_ = unix.Close(pipeFDs[1])
+				}()
+
+				var inOff, outOff int64
+				for inOff < int64(len(tc.want)) {
+					n1, e1 := unix.Splice(srcFD, &inOff, pipeFDs[1], nil, min(64*1024, len(tc.want)-int(inOff)), 0)
+					require.NoError(t, e1)
+					require.Positive(t, n1)
+					for rem := int(n1); rem > 0; {
+						n2, e2 := unix.Splice(pipeFDs[0], nil, spFD, &outOff, rem, 0)
+						require.NoError(t, e2)
+						require.Positive(t, n2)
+						rem -= int(n2)
+					}
+				}
+
+				fstest.DropCaches(t, "3")
+
+				if cfrSupported {
+					gotCFR, err := os.ReadFile(cfrPath)
+					assert.NoError(t, err)
+					assert.True(t, bytes.Equal(tc.want, gotCFR), "copy_file_range mismatch for %s", tc.name)
+				}
+
+				gotSF, err := os.ReadFile(sfPath)
+				assert.NoError(t, err)
+				assert.True(t, bytes.Equal(sfWant, gotSF), "sendfile mismatch for %s", tc.name)
+
+				gotSP, err := os.ReadFile(spPath)
+				assert.NoError(t, err)
+				assert.True(t, bytes.Equal(tc.want, gotSP), "splice mismatch for %s", tc.name)
+
+				_, statErr := os.Lstat(filepath.Join(ov.upper, tc.name))
+				assert.ErrorIs(t, statErr, os.ErrNotExist)
+			})
 		}
 	})
 }

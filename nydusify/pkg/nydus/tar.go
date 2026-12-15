@@ -10,6 +10,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"io"
+	"strings"
 
 	"github.com/pkg/errors"
 )
@@ -21,9 +22,54 @@ func WriteBootstrapTar(tw *tar.Writer, bootstrapData []byte, blobMetas []BlobMet
 	return WriteBootstrapTarFromReader(tw, bytes.NewReader(bootstrapData), int64(len(bootstrapData)), blobMetas, appendFiles)
 }
 
+// validateBootstrapTarEntries validates entry names, rejects colliding paths,
+// and deduplicates identical blob meta entries while rejecting conflicts.
+func validateBootstrapTarEntries(blobMetas []BlobMetaFile, appendFiles []AppendFile) ([]BlobMetaFile, error) {
+	usedPaths := map[string]struct{}{
+		"image":                  {},
+		BootstrapFileNameInLayer: {},
+	}
+	seenMetas := make(map[string][]byte, len(blobMetas))
+	uniqueMetas := make([]BlobMetaFile, 0, len(blobMetas))
+	for _, meta := range blobMetas {
+		if meta.Name == "" || meta.Name == "." || meta.Name == ".." || strings.ContainsAny(meta.Name, "/\x00") {
+			return nil, errors.Errorf("invalid bootstrap tar entry name %q", meta.Name)
+		}
+		if prev, exists := seenMetas[meta.Name]; exists {
+			if !bytes.Equal(prev, meta.Data) {
+				return nil, errors.Errorf("conflicting blob meta %q", meta.Name)
+			}
+			continue
+		}
+		entryPath := BlobMetaDirInLayer + "/" + meta.Name
+		if _, exists := usedPaths[entryPath]; exists {
+			return nil, errors.Errorf("duplicate bootstrap tar entry %s", entryPath)
+		}
+		usedPaths[entryPath] = struct{}{}
+		seenMetas[meta.Name] = meta.Data
+		uniqueMetas = append(uniqueMetas, meta)
+	}
+	for _, f := range appendFiles {
+		if f.Name == "" || f.Name == "." || f.Name == ".." || strings.ContainsAny(f.Name, "/\x00") {
+			return nil, errors.Errorf("invalid bootstrap tar entry name %q", f.Name)
+		}
+		entryPath := "image/" + f.Name
+		if _, exists := usedPaths[entryPath]; exists {
+			return nil, errors.Errorf("duplicate bootstrap tar entry %s", entryPath)
+		}
+		usedPaths[entryPath] = struct{}{}
+	}
+	return uniqueMetas, nil
+}
+
 // WriteBootstrapTarFromReader streams exactly size bootstrap bytes into the
 // same archive layout. The caller owns the reader and tar writer.
 func WriteBootstrapTarFromReader(tw *tar.Writer, bootstrap io.Reader, size int64, blobMetas []BlobMetaFile, appendFiles []AppendFile) error {
+	uniqueMetas, err := validateBootstrapTarEntries(blobMetas, appendFiles)
+	if err != nil {
+		return err
+	}
+
 	if err := tw.WriteHeader(&tar.Header{
 		Name:     "image",
 		Mode:     0o755,
@@ -41,7 +87,7 @@ func WriteBootstrapTarFromReader(tw *tar.Writer, bootstrap io.Reader, size int64
 	if _, err := io.CopyN(tw, bootstrap, size); err != nil {
 		return errors.Wrap(err, "write bootstrap file")
 	}
-	for _, meta := range blobMetas {
+	for _, meta := range uniqueMetas {
 		if err := tw.WriteHeader(&tar.Header{
 			Name: BlobMetaDirInLayer + "/" + meta.Name,
 			Mode: 0o444,

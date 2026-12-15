@@ -477,8 +477,9 @@ func TestNoXattr(t *testing.T) {
 								t.FailNow()
 							}
 
-							_, err = unix.Llistxattr(m.Root, nil)
-							assert.ErrorIs(t, err, unix.EOPNOTSUPP)
+							n, err := unix.Llistxattr(m.Root, nil)
+							assert.NoError(t, err)
+							assert.Zero(t, n)
 							continue
 						}
 

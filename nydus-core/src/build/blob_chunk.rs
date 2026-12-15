@@ -2147,6 +2147,9 @@ pub(crate) fn compression_is_worthwhile(compressed_len: usize, uncompressed_len:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nydus_format::erofs::Z_EROFS_ADVISE_FRAGMENT_PCLUSTER;
+    use std::fs;
+    use tempfile::tempdir;
 
     /// Geometry the layout assertions below are written against: 64 KiB
     /// chunks (16 blocks) and a 32 KiB chunk group minimum size (what `plain`
@@ -2156,8 +2159,6 @@ mod tests {
     const TEST_CHUNK_SIZE: u32 = 64 * 1024;
     const TEST_CHUNK_BLOCKS: u64 = (TEST_CHUNK_SIZE / EROFS_BLOCK_SIZE) as u64;
     const TEST_GROUP_MIN_SIZE: u32 = TEST_CHUNK_SIZE / 2;
-    use std::fs;
-    use tempfile::tempdir;
 
     fn plain_writer(chunk_size: u32) -> BlobWriter<Vec<u8>> {
         BlobWriter::plain(Vec::new(), chunk_size)
@@ -3479,6 +3480,47 @@ mod tests {
         assert_eq!(&decoded[a.len() + b.len()..logical], &c[..]);
         assert!(decoded[logical..].iter().all(|b| *b == 0));
         assert_eq!(decode_z_file(&data, &mbig.tail, big.len()), big);
+    }
+
+    #[test]
+    fn z_erofs_never_emits_tail_pcluster_fragments() {
+        let sizes = [BLOCK + 1, BLOCK * 2 + 17, 64 * 1024 + 7, 128 * 1024 + 333];
+
+        for algorithm in [ZErofsCompressor::Lz4, ZErofsCompressor::Zstd] {
+            let mut writer = z_writer_configured(algorithm, BLOCK as u64, 0, 0);
+            let mut refs = Vec::new();
+
+            for (index, &size) in sizes.iter().enumerate() {
+                let payload = if index % 2 == 0 {
+                    vec![b'x'; size]
+                } else {
+                    pseudo_random_bytes(size)
+                };
+
+                let file_ref = writer
+                    .write_reader_z(&mut payload.as_slice(), size as u64)
+                    .unwrap();
+                refs.push((size, file_ref));
+            }
+
+            let _ = writer.finish_z_packed().unwrap();
+            writer.finish().unwrap();
+
+            for (size, file_ref) in refs {
+                let meta = file_ref.into_meta().unwrap();
+                assert!(
+                    meta.tail.len() > Z_EROFS_MAP_HEADER_SIZE,
+                    "file of {size} bytes must use regular lcluster indexes, not a whole-file fragment"
+                );
+
+                let advise = u16::from_le_bytes([meta.tail[4], meta.tail[5]]);
+                assert_eq!(
+                    advise & Z_EROFS_ADVISE_FRAGMENT_PCLUSTER,
+                    0,
+                    "file of {size} bytes ({algorithm:?}) must not set Z_EROFS_ADVISE_FRAGMENT_PCLUSTER"
+                );
+            }
+        }
     }
 
     #[test]

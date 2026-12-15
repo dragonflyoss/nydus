@@ -86,33 +86,31 @@ impl ErofsReader {
             let block_len = (dir_size - pos).min(block_size) as usize;
             // Reading one block at a time also keeps FLAT_INLINE tails zero-copy.
             let data = self.read_flat_data(nid, inode, pos, block_len)?;
-            let (block_data, count) = Self::dir_block(data, block_len, 0)
-                .filter(|(_, count)| *count > 0)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid directory block")
-                })?;
+            let (block_data, count) = Self::dir_block(data, block_len, 0)?;
+
             for i in start..count {
-                let (entry_nid, name) =
-                    Self::dir_block_entry(block_data, count, i).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "invalid directory entry")
-                    })?;
+                let (entry_nid, name) = Self::dir_block_entry(block_data, count, i)?;
                 let de = ErofsDirent::from_bytes(&block_data[i * EROFS_DIRENT_SIZE..])
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+
                 // The kernel reports a type it does not know as DT_UNKNOWN,
                 // leaving the answer to the inode's mode; take it from there.
                 let file_type = match de.file_type() {
                     known @ EROFS_FT_REG_FILE..=EROFS_FT_SYMLINK => known,
                     _ => self.inode(entry_nid)?.file_type(),
                 };
+
                 let next_offset = if i + 1 < count {
                     pos + ((i + 1) * EROFS_DIRENT_SIZE) as u64
                 } else {
                     pos + block_len as u64
                 };
+
                 if !cb(entry_nid, file_type, name, next_offset)? {
                     return Ok(());
                 }
             }
+
             pos += block_len as u64;
             start = 0;
         }
@@ -133,10 +131,10 @@ impl ErofsReader {
         Ok(entries)
     }
 
-    /// Look up `name` in directory `nid` by binary search over the sorted
-    /// EROFS dirents (across blocks, then within the block), the same
-    /// algorithm the kernel driver uses. Returns the child nid, or `None`
-    /// when the name is absent or the directory data is malformed.
+    /// Looks up `name` in directory `nid` by binary search over the sorted
+    /// EROFS dirents (across blocks, then within the block), matching the
+    /// kernel driver. Returns `Ok(None)` when absent, or `Err(InvalidData)`
+    /// when directory metadata is malformed.
     pub fn lookup_dir_entry(
         &self,
         nid: u64,
@@ -167,14 +165,25 @@ impl ErofsReader {
         block_data: &[u8],
         dirent_count: usize,
         index: usize,
-    ) -> Option<(u64, &[u8])> {
+    ) -> io::Result<(u64, &[u8])> {
+        if index >= dirent_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("directory entry index {index} out of range ({dirent_count})"),
+            ));
+        }
+
         let block_len = block_data.len();
+        let name_region_start = dirent_count.checked_mul(EROFS_DIRENT_SIZE).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "directory entry count overflow")
+        })?;
         let de_off = index * EROFS_DIRENT_SIZE;
-        let de = ErofsDirent::from_bytes(&block_data[de_off..]).ok()?;
+        let de = ErofsDirent::from_bytes(&block_data[de_off..])
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         let nameoff = de.nameoff() as usize;
         let name_end = if index + 1 < dirent_count {
-            let next =
-                ErofsDirent::from_bytes(&block_data[(index + 1) * EROFS_DIRENT_SIZE..]).ok()?;
+            let next = ErofsDirent::from_bytes(&block_data[(index + 1) * EROFS_DIRENT_SIZE..])
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
             next.nameoff() as usize
         } else {
             let mut end = nameoff.min(block_len);
@@ -183,50 +192,69 @@ impl ErofsReader {
             }
             end
         };
-        if nameoff >= block_len || name_end > block_len || name_end < nameoff {
-            return None;
+
+        if nameoff < name_region_start
+            || nameoff >= block_len
+            || name_end > block_len
+            || name_end < nameoff
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt EROFS directory entry name offset",
+            ));
         }
-        Some((de.nid(), &block_data[nameoff..name_end]))
+
+        Ok((de.nid(), &block_data[nameoff..name_end]))
     }
 
     /// Directory block `index` of a directory of `dir_size` bytes, with its
     /// entry count capped by what physically fits in the block.
-    fn dir_block(data: &[u8], dir_size: usize, index: usize) -> Option<(&[u8], usize)> {
+    fn dir_block(data: &[u8], dir_size: usize, index: usize) -> io::Result<(&[u8], usize)> {
         let block_size = EROFS_BLOCK_SIZE as usize;
         let start = index * block_size;
         let end = (start + block_size).min(dir_size);
         let block_data = &data[start..end];
         if block_data.len() < EROFS_DIRENT_SIZE {
-            return None;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "EROFS directory block shorter than one entry",
+            ));
         }
-        let first = ErofsDirent::from_bytes(block_data).ok()?;
+
+        let first = ErofsDirent::from_bytes(block_data)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         let count = (first.nameoff() as usize / EROFS_DIRENT_SIZE)
             .min(block_data.len() / EROFS_DIRENT_SIZE);
-        Some((block_data, count))
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt EROFS directory block with zero entries",
+            ));
+        }
+
+        Ok((block_data, count))
     }
 
     /// Searches `nblocks` directory blocks fetched through `block_at` for `target`.
     ///
-    /// Malformed directory data yields `Ok(None)`; read errors propagate.
+    /// Malformed directory blocks return `Err(InvalidData)` rather than `Ok(None)`
+    /// so callers fail closed instead of caching a negative lookup.
     fn find_dir_entry<'a>(
         nblocks: usize,
         block_at: impl Fn(usize) -> io::Result<&'a [u8]>,
         target: &[u8],
     ) -> io::Result<Option<u64>> {
-        let load_block = |index: usize| -> io::Result<Option<(&'a [u8], usize)>> {
+        let load_block = |index: usize| -> io::Result<(&'a [u8], usize)> {
             let data = block_at(index)?;
-            Ok(Self::dir_block(data, data.len(), 0))
+            Self::dir_block(data, data.len(), 0)
         };
 
         // Rightmost block whose first entry name is <= target.
         let (mut lo, mut hi) = (0usize, nblocks);
         while hi - lo > 1 {
             let mid = (lo + hi) / 2;
-            let Some((_, first_name)) =
-                load_block(mid)?.and_then(|(bd, count)| Self::dir_block_entry(bd, count, 0))
-            else {
-                return Ok(None);
-            };
+            let (bd, count) = load_block(mid)?;
+            let (_, first_name) = Self::dir_block_entry(bd, count, 0)?;
             if first_name <= target {
                 lo = mid;
             } else {
@@ -234,16 +262,11 @@ impl ErofsReader {
             }
         }
 
-        let Some((block_data, count)) = load_block(lo)? else {
-            return Ok(None);
-        };
+        let (block_data, count) = load_block(lo)?;
         let (mut left, mut right) = (0usize, count);
         while left < right {
             let mid = left + (right - left) / 2;
-            let Some((entry_nid, entry_name)) = Self::dir_block_entry(block_data, count, mid)
-            else {
-                return Ok(None);
-            };
+            let (entry_nid, entry_name) = Self::dir_block_entry(block_data, count, mid)?;
             match entry_name.cmp(target) {
                 std::cmp::Ordering::Equal => return Ok(Some(entry_nid)),
                 std::cmp::Ordering::Less => left = mid + 1,
@@ -412,7 +435,10 @@ impl ErofsReader {
             let value_end = value_start + e_value_size;
 
             if value_end > xattr_data.len() {
-                break;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("inode {nid} has truncated inline xattr entry"),
+                ));
             }
 
             result.push(XattrEntry {
@@ -475,8 +501,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn read_xattrs_rejects_an_inode_that_references_shared_xattrs() {
+    fn xattr_ibody_reader(
+        mode: u16,
+        icount: u16,
+        ibody_offset: usize,
+        bytes: &[u8],
+    ) -> ErofsReader {
         let block_size = EROFS_BLOCK_SIZE as usize;
         let superblock = ErofsSuperblock::new(0, 0, 0, 1, 0, 2, 1, 0, 0, &[0u8; 16]).unwrap();
         let mut bootstrap = vec![0u8; 2 * block_size];
@@ -484,16 +514,20 @@ mod tests {
         bootstrap[offset..offset + superblock.as_bytes().len()]
             .copy_from_slice(superblock.as_bytes());
 
-        // An xattr ibody with `h_shared_count` 1 at byte 4 and one shared id.
-        let mut root =
-            ErofsInodeCompact::new(EROFS_INODE_FLAT_PLAIN, 0o040755, 2, 0, 0, 0, 0, 0, 0);
-        root.i_xattr_icount = 2u16.to_le_bytes();
-        let ibody = block_size + root.as_bytes().len();
-        bootstrap[block_size..ibody].copy_from_slice(root.as_bytes());
-        bootstrap[ibody + 4] = 1;
+        let mut inode = ErofsInodeCompact::new(EROFS_INODE_FLAT_PLAIN, mode, 1, 0, 0, 1, 0, 0, 0);
+        inode.i_xattr_icount = icount.to_le_bytes();
+        let ibody = block_size + inode.as_bytes().len();
+        bootstrap[block_size..ibody].copy_from_slice(inode.as_bytes());
+        bootstrap[ibody + ibody_offset..ibody + ibody_offset + bytes.len()].copy_from_slice(bytes);
+
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(&bootstrap).unwrap();
-        let reader = ErofsReader::open_metadata_only(file.path()).unwrap();
+        ErofsReader::open_metadata_only(file.path()).unwrap()
+    }
+
+    #[test]
+    fn read_xattrs_rejects_an_inode_that_references_shared_xattrs() {
+        let reader = xattr_ibody_reader(0o040755, 2, 4, &[1]);
         let inode = reader.inode(0).unwrap();
 
         let err = reader.read_xattrs(0, &inode).unwrap_err();
@@ -530,8 +564,6 @@ mod tests {
     fn directory_iteration_seeks_past_previous_blocks_and_entries() {
         let block_size = EROFS_BLOCK_SIZE as usize;
         let mut data = vec![0; block_size + 39];
-        // The preceding block is invalid, as is the first entry of this block.
-        // Resuming at the third entry must not parse either of them.
         for (index, nameoff) in [37, 36, 38].into_iter().enumerate() {
             let entry = ErofsDirent::new(index as u64 + 1, nameoff, EROFS_FT_REG_FILE);
             let start = block_size + index * EROFS_DIRENT_SIZE;
@@ -582,24 +614,54 @@ mod tests {
 
     #[test]
     fn directory_iteration_handles_empty_and_invalid_blocks() {
-        for data in [
+        let mut overlapping_nameoff = Vec::new();
+        overlapping_nameoff
+            .extend_from_slice(ErofsDirent::new(1, 24, EROFS_FT_REG_FILE).as_bytes());
+        overlapping_nameoff
+            .extend_from_slice(ErofsDirent::new(2, 12, EROFS_FT_REG_FILE).as_bytes());
+        overlapping_nameoff.extend_from_slice(b"ab");
+
+        let test_cases = vec![
             vec![],
             vec![0; EROFS_DIRENT_SIZE - 1],
             vec![0; EROFS_DIRENT_SIZE],
             ErofsDirent::new(1, u16::MAX, EROFS_FT_REG_FILE)
                 .as_bytes()
                 .to_vec(),
-        ] {
+            overlapping_nameoff,
+        ];
+
+        for data in test_cases {
             let reader = directory_reader(&data);
             let inode = reader.inode(0).unwrap();
             let result = reader.for_each_dir_entry_from(0, &inode, 0, |_, _, _, _| {
                 panic!("empty or invalid directory must not yield entries")
             });
+
             if data.is_empty() {
                 result.unwrap();
+                assert_eq!(reader.lookup_dir_entry(0, &inode, b"a").unwrap(), None);
             } else {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert_eq!(
+                    reader.lookup_dir_entry(0, &inode, b"a").unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
             }
         }
+    }
+
+    #[test]
+    fn read_xattrs_rejects_truncated_inline_entry() {
+        let mut entry = [0u8; 4];
+        entry[0] = 1;
+        entry[1] = nydus_format::erofs::EROFS_XATTR_INDEX_USER;
+        entry[2..4].copy_from_slice(&10u16.to_le_bytes());
+
+        let reader = xattr_ibody_reader(0o100644, 2, EROFS_XATTR_IBODY_HEADER_SIZE, &entry);
+        let inode = reader.inode(0).unwrap();
+
+        let err = reader.read_xattrs(0, &inode).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

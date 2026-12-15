@@ -4,11 +4,7 @@
 use crate::erofs::{
     ErofsDirent, EROFS_CHUNK_FORMAT_INDEXES, EROFS_INODE_CHUNK_BASED, EROFS_INODE_COMPACT_SIZE,
     EROFS_INODE_EXTENDED_SIZE, EROFS_INODE_LAYOUT_COMPACT, EROFS_INODE_LAYOUT_EXTENDED,
-    EROFS_I_DATALAYOUT_BIT, EROFS_I_VERSION_BIT, EROFS_XATTR_ENTRY_HEADER_SIZE,
-    EROFS_XATTR_IBODY_HEADER_SIZE, EROFS_XATTR_INDEX_LUSTRE, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS,
-    EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT, EROFS_XATTR_INDEX_SECURITY, EROFS_XATTR_INDEX_TRUSTED,
-    EROFS_XATTR_INDEX_USER, NYDUS_XATTR_DIR_IMPLICIT, NYDUS_XATTR_NO_XATTR,
-    NYDUS_XATTR_PREFETCH_BLOBS, NYDUS_XATTR_SUFFIX_PREFIX,
+    EROFS_I_DATALAYOUT_BIT, EROFS_I_VERSION_BIT, EROFS_XATTR_IBODY_HEADER_SIZE,
 };
 use crate::error::{Error, Result};
 use crate::utils::bytes::{
@@ -24,22 +20,6 @@ const EROFS_I_ALL: u16 = 0x0f;
 
 /// Mask of the data layout bits in `i_format`.
 const EROFS_I_DATALAYOUT_MASK: u16 = 0x07;
-
-/// Xattr name prefixes by index, the prefix a name's index stands for.
-const EROFS_XATTR_PREFIXES: [(u8, &[u8]); 6] = [
-    (EROFS_XATTR_INDEX_USER, b"user."),
-    (
-        EROFS_XATTR_INDEX_POSIX_ACL_ACCESS,
-        b"system.posix_acl_access",
-    ),
-    (
-        EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT,
-        b"system.posix_acl_default",
-    ),
-    (EROFS_XATTR_INDEX_TRUSTED, b"trusted."),
-    (EROFS_XATTR_INDEX_LUSTRE, b"lustre."),
-    (EROFS_XATTR_INDEX_SECURITY, b"security."),
-];
 
 /// The compact EROFS inode, `erofs_inode_compact`, 32 bytes.
 ///
@@ -622,111 +602,6 @@ impl ErofsInodeChunkFormat {
     }
 }
 
-/// One extended attribute of an inode: the EROFS name-prefix index, the
-/// name suffix after that prefix, and the value bytes.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct XattrEntry {
-    /// One of the `EROFS_XATTR_INDEX_*` prefixes.
-    pub name_index: u8,
-
-    /// The name after the prefix.
-    pub suffix: Vec<u8>,
-
-    /// The value.
-    pub value: Vec<u8>,
-}
-
-/// Splits and rebuilds names, and sizes the xattr ibody entries make.
-impl XattrEntry {
-    /// Splits the full xattr `name` on the EROFS prefix table, `None` when
-    /// no prefix matches, since EROFS cannot store such a name.
-    pub fn new(name: &[u8], value: Vec<u8>) -> Option<Self> {
-        let (name_index, suffix) = EROFS_XATTR_PREFIXES
-            .iter()
-            .find_map(|(name_index, prefix)| Some((*name_index, name.strip_prefix(*prefix)?)))?;
-        Some(Self {
-            name_index,
-            suffix: suffix.to_vec(),
-            value,
-        })
-    }
-
-    /// The full xattr name, the prefix the index stands for and then the
-    /// suffix. An unknown index contributes no prefix.
-    pub fn name(&self) -> Vec<u8> {
-        let prefix = EROFS_XATTR_PREFIXES
-            .iter()
-            .find(|(name_index, _)| *name_index == self.name_index)
-            .map_or(&[][..], |(_, prefix)| prefix);
-        [prefix, &self.suffix].concat()
-    }
-
-    /// The entry's on-disk size: the 4-byte entry header, the suffix and the
-    /// value, rounded up to 4 bytes.
-    pub fn size(&self) -> usize {
-        (EROFS_XATTR_ENTRY_HEADER_SIZE + self.suffix.len() + self.value.len()).next_multiple_of(4)
-    }
-
-    /// The xattr ibody size of `xattrs`: the 12-byte ibody header and then
-    /// every entry, zero without xattrs.
-    pub fn ibody_size(xattrs: &[Self]) -> usize {
-        if xattrs.is_empty() {
-            return 0;
-        }
-
-        EROFS_XATTR_IBODY_HEADER_SIZE + xattrs.iter().map(Self::size).sum::<usize>()
-    }
-
-    /// The `i_xattr_icount` of an inode holding `xattrs`:
-    /// `(ibody_size - 12) / 4 + 1`, zero without xattrs. The inverse of
-    /// [`ErofsInode::xattr_size`].
-    pub fn icount(xattrs: &[Self]) -> u16 {
-        match Self::ibody_size(xattrs) {
-            0 => 0,
-            size => ((size - EROFS_XATTR_IBODY_HEADER_SIZE) / 4 + 1) as u16,
-        }
-    }
-
-    /// Creates a nydus internal xattr (`trusted.nydus.<key>`) with `value`.
-    pub fn new_nydus(key: &[u8], value: impl Into<Vec<u8>>) -> Self {
-        Self {
-            name_index: EROFS_XATTR_INDEX_TRUSTED,
-            suffix: [NYDUS_XATTR_SUFFIX_PREFIX, key].concat(),
-            value: value.into(),
-        }
-    }
-
-    fn nydus_key(&self) -> Option<&[u8]> {
-        (self.name_index == EROFS_XATTR_INDEX_TRUSTED)
-            .then(|| self.suffix.strip_prefix(NYDUS_XATTR_SUFFIX_PREFIX))
-            .flatten()
-    }
-
-    /// Whether the entry is a nydus internal xattr (`trusted.nydus.*`),
-    /// which the image's own tooling writes and hides from users.
-    pub fn is_nydus(&self) -> bool {
-        self.nydus_key().is_some()
-    }
-
-    /// Whether the entry is the root's prefetch blobs xattr
-    /// (`trusted.nydus.prefetch.blobs`).
-    pub fn is_nydus_prefetch_blobs(&self) -> bool {
-        self.nydus_key() == Some(NYDUS_XATTR_PREFETCH_BLOBS)
-    }
-
-    /// Whether the entry is the root's no-xattr marker
-    /// (`trusted.nydus.no_xattr`).
-    pub fn is_nydus_no_xattr(&self) -> bool {
-        self.nydus_key() == Some(NYDUS_XATTR_NO_XATTR)
-    }
-
-    /// Whether the entry is the implicit-directory marker
-    /// (`trusted.nydus.dir.implicit`).
-    pub fn is_nydus_dir_implicit(&self) -> bool {
-        self.nydus_key() == Some(NYDUS_XATTR_DIR_IMPLICIT)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,91 +793,6 @@ mod tests {
     }
 
     #[test]
-    fn xattr_entry_new_splits_the_name_on_the_prefix_table() {
-        let test_cases = vec![
-            (
-                &b"user.mime"[..],
-                Some((EROFS_XATTR_INDEX_USER, &b"mime"[..])),
-            ),
-            (
-                b"system.posix_acl_access",
-                Some((EROFS_XATTR_INDEX_POSIX_ACL_ACCESS, &b""[..])),
-            ),
-            (
-                b"system.posix_acl_default",
-                Some((EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT, &b""[..])),
-            ),
-            (
-                b"trusted.nydus.no_xattr",
-                Some((EROFS_XATTR_INDEX_TRUSTED, &b"nydus.no_xattr"[..])),
-            ),
-            (b"lustre.lov", Some((EROFS_XATTR_INDEX_LUSTRE, &b"lov"[..]))),
-            (
-                b"security.selinux",
-                Some((EROFS_XATTR_INDEX_SECURITY, &b"selinux"[..])),
-            ),
-            (b"system.other", None),
-            (b"user", None),
-            (b"", None),
-        ];
-
-        for (name, expected) in test_cases {
-            let entry = XattrEntry::new(name, b"value".to_vec());
-            assert_eq!(
-                entry
-                    .as_ref()
-                    .map(|entry| (entry.name_index, entry.suffix.as_slice())),
-                expected
-            );
-            if let Some(entry) = entry {
-                assert_eq!(entry.name(), name);
-                assert_eq!(entry.value, b"value");
-            }
-        }
-    }
-
-    #[test]
-    fn xattr_entry_name_drops_an_unknown_prefix_index() {
-        let test_cases = vec![0, 7, u8::MAX];
-
-        for name_index in test_cases {
-            let entry = XattrEntry {
-                name_index,
-                suffix: b"suffix".to_vec(),
-                value: Vec::new(),
-            };
-            assert_eq!(entry.name(), b"suffix");
-        }
-    }
-
-    #[test]
-    fn xattr_entry_ibody_size_rounds_each_entry_to_four_bytes() {
-        let entry = |suffix: &[u8], value: &[u8]| XattrEntry {
-            name_index: EROFS_XATTR_INDEX_USER,
-            suffix: suffix.to_vec(),
-            value: value.to_vec(),
-        };
-
-        let test_cases = vec![
-            (vec![], 0, 0),
-            (vec![entry(b"", b"")], 16, 2),
-            (vec![entry(b"a", b"")], 20, 3),
-            (vec![entry(b"abcd", b"")], 20, 3),
-            (vec![entry(b"abcd", b"v")], 24, 4),
-            (vec![entry(b"a", b"v"), entry(b"bcd", b"value")], 32, 6),
-        ];
-
-        for (xattrs, expected_size, expected_icount) in test_cases {
-            assert_eq!(XattrEntry::ibody_size(&xattrs), expected_size);
-            assert_eq!(XattrEntry::icount(&xattrs), expected_icount);
-            assert_eq!(
-                xattrs.iter().map(XattrEntry::size).sum::<usize>(),
-                expected_size.saturating_sub(EROFS_XATTR_IBODY_HEADER_SIZE)
-            );
-        }
-    }
-
-    #[test]
     fn extended_is_needed_checks_every_compact_limit() {
         let test_cases = vec![
             (0, 0, 0, 1, false),
@@ -1020,58 +810,5 @@ mod tests {
                 expected
             );
         }
-    }
-
-    #[test]
-    fn xattr_entry_is_nydus_matches_the_trusted_nydus_prefix_only() {
-        let test_cases = vec![
-            (
-                &b"trusted.nydus.prefetch.blobs"[..],
-                true,
-                true,
-                false,
-                false,
-            ),
-            (b"trusted.nydus.no_xattr", true, false, true, false),
-            (b"trusted.nydus.dir.implicit", true, false, false, true),
-            (b"trusted.nydus.other", true, false, false, false),
-            (b"trusted.nydus.", true, false, false, false),
-            (
-                b"trusted.nydus.xnydus.prefetch.blobs",
-                true,
-                false,
-                false,
-                false,
-            ),
-            (b"trusted.other", false, false, false, false),
-            (b"user.nydus.prefetch.blobs", false, false, false, false),
-            (b"security.nydus.no_xattr", false, false, false, false),
-        ];
-
-        for (name, nydus, prefetch_blobs, no_xattr, dir_implicit) in test_cases {
-            let entry = XattrEntry::new(name, Vec::new()).unwrap();
-            assert_eq!(entry.is_nydus(), nydus, "{name:?}");
-            assert_eq!(entry.is_nydus_prefetch_blobs(), prefetch_blobs, "{name:?}");
-            assert_eq!(entry.is_nydus_no_xattr(), no_xattr, "{name:?}");
-            assert_eq!(entry.is_nydus_dir_implicit(), dir_implicit, "{name:?}");
-        }
-
-        let marker = XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, b"1");
-        assert!(marker.is_nydus());
-        assert!(marker.is_nydus_dir_implicit());
-        assert_eq!(marker.name(), b"trusted.nydus.dir.implicit");
-        assert_eq!(marker.value, b"1");
-
-        let no_xattr = XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"1");
-        assert!(no_xattr.is_nydus());
-        assert!(no_xattr.is_nydus_no_xattr());
-        assert_eq!(no_xattr.name(), b"trusted.nydus.no_xattr");
-        assert_eq!(no_xattr.value, b"1");
-
-        let prefetch = XattrEntry::new_nydus(NYDUS_XATTR_PREFETCH_BLOBS, "1,2");
-        assert!(prefetch.is_nydus());
-        assert!(prefetch.is_nydus_prefetch_blobs());
-        assert_eq!(prefetch.name(), b"trusted.nydus.prefetch.blobs");
-        assert_eq!(prefetch.value, b"1,2");
     }
 }

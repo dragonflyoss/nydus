@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -36,6 +36,19 @@ impl BlobId {
 
     pub fn to_hex(self) -> String {
         hex::encode(self.0)
+    }
+
+    /// Parses a blob id from the UTF-8 sha256 hex file name of `path`.
+    pub fn from_file_name(path: &Path) -> Result<Self> {
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                Error::InvalidParameter("blob file name must be valid UTF-8 sha256 hex".to_string())
+            })?;
+        file_name
+            .parse()
+            .context("blob file name must be a sha256 hex string")
     }
 }
 
@@ -229,5 +242,21 @@ impl Blobs {
     pub fn is_all_ready(&self, id: &BlobId) -> Result<bool> {
         let (_, cache) = self.blob_cache_for(id)?;
         Ok(cache.is_all_ready())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blob_id_from_file_name_parses_hex_and_rejects_invalid_paths() {
+        let expected = BlobId::new([0xab; SHA256_DIGEST_SIZE]);
+        let valid_path = PathBuf::from(format!("/var/lib/blobs/{expected}"));
+        assert_eq!(BlobId::from_file_name(&valid_path).unwrap(), expected);
+
+        for invalid in [Path::new("/"), Path::new("not-a-digest"), Path::new("abcd")] {
+            assert!(BlobId::from_file_name(invalid).is_err());
+        }
     }
 }

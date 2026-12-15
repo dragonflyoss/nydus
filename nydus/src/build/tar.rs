@@ -1,15 +1,18 @@
-//! Streaming OCI layer conversion: consume one gzip/plain tar layer stream in
-//! order and chunk regular-file data into the blob the moment it is read — no
-//! rootfs is ever staged on disk. Members are read and resolved by
-//! [`super::tar_normalize`] as containerd's `archive.Apply` lands them.
-//! Whiteout entries are kept as regular files for `merge` to apply across
-//! layers.
+//! Streaming OCI layer conversion: consume one gzip or plain tar layer stream
+//! in order and chunk regular-file data into the blob as it is read, without
+//! staging a rootfs on disk.
 //!
-//! Directory metadata is kept in a small in-memory tree; when the layer is
-//! consumed the tree is flattened through the same [`flatten_tree`] pass as
-//! the directory builder, so both sources render identical bootstraps.
+//! Members are normalized by [`super::tar_normalize`] to match containerd's
+//! `archive.Apply`. OCI whiteouts are recorded as inert markers (or
+//! `trusted.nydus.merge.dir.whiteout` on whiteout-named directories) for
+//! [`super::merge`] to interpret across layers, and the in-memory tree is
+//! flattened via [`flatten_tree`] to match the directory builder.
 
-use super::tar_normalize::{self as norm, Kind, Member};
+use super::acl::{self, PosixAccessAcl, POSIX_ACL_ACCESS_XATTR, POSIX_ACL_DEFAULT_XATTR};
+use super::path::OCI_WHITEOUT_PREFIX;
+use super::tar_normalize::{
+    self, is_valid_tar_header_block, read_full, Kind, Member, Xattrs, BLOCK,
+};
 use flate2::read::MultiGzDecoder;
 use nydus_core::build::blob_chunk::{BlobWriter, ZFileRef};
 use nydus_core::build::inode::{
@@ -17,9 +20,12 @@ use nydus_core::build::inode::{
 };
 use nydus_error::{Context, Error, Result};
 use nydus_format::erofs::{
-    ErofsChunkAddr, XattrEntry, EROFS_XATTR_INDEX_SECURITY, NYDUS_XATTR_DIR_IMPLICIT,
+    ErofsChunkAddr, XattrEntry, EROFS_XATTR_INDEX_SECURITY, NYDUS_ACL_ACCESS_BIT,
+    NYDUS_ACL_DEFAULT_BIT, NYDUS_XATTR_MERGE_ACL_CLEAR, NYDUS_XATTR_MERGE_DIR_IMPLICIT,
+    NYDUS_XATTR_MERGE_DIR_PROMOTED, NYDUS_XATTR_MERGE_DIR_WHITEOUT, NYDUS_XATTR_MERGE_GID_INHERIT,
+    NYDUS_XATTR_MERGE_LINK_ORIGIN, NYDUS_XATTR_MERGE_TAR_ORDER, NYDUS_XATTR_MERGE_UID_INHERIT,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::num::NonZeroU32;
@@ -28,21 +34,39 @@ use std::path::Path;
 /// Name suffix of `security.capability`, the file capabilities xattr.
 const XATTR_CAPABILITY_SUFFIX: &[u8] = b"capability";
 
-/// The xattrs of a [TarNode], boxed so the common case of none costs one
-/// null pointer (8 bytes) instead of an inline `Vec` (24 bytes).
+/// Gzip DEFLATE magic prefix (`1f 8b 08`).
+const GZIP_DEFLATE_MAGIC: [u8; 3] = [0x1f, 0x8b, 0x08];
+
+/// The xattrs of a [`TarNode`], boxed so the common empty case costs 8 bytes.
 #[derive(Clone, Default)]
 #[allow(clippy::box_collection)]
 struct CompactXattrs(Option<Box<Vec<XattrEntry>>>);
 
-/// Implements the compact xattrs.
 impl CompactXattrs {
     /// Takes the xattrs out, leaving none behind.
     fn take(&mut self) -> Vec<XattrEntry> {
         self.0.take().map(|xattrs| *xattrs).unwrap_or_default()
     }
+
+    /// Returns the stored xattrs as a slice.
+    fn as_slice(&self) -> &[XattrEntry] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns whether any xattr satisfies `predicate`.
+    fn any(&self, predicate: impl Fn(&XattrEntry) -> bool) -> bool {
+        self.as_slice().iter().any(predicate)
+    }
+
+    /// Inserts or replaces `entry` while maintaining canonical EROFS xattr order.
+    fn insert_sorted(&mut self, entry: XattrEntry) {
+        let entries = self.0.get_or_insert_with(Box::default);
+        entries.retain(|e| (e.name_index, &e.suffix) != (entry.name_index, &entry.suffix));
+        entries.push(entry);
+        XattrEntry::sort(entries);
+    }
 }
 
-/// Implements [From] for an xattr list, boxing it only when non-empty.
 impl From<Vec<XattrEntry>> for CompactXattrs {
     fn from(xattrs: Vec<XattrEntry>) -> Self {
         Self((!xattrs.is_empty()).then(|| Box::new(xattrs)))
@@ -113,12 +137,191 @@ impl TarNode {
 
     fn implicit_dir() -> Self {
         let mut dir = Self::root_dir();
-        dir.xattrs = vec![XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, b"1")].into();
+        dir.xattrs = vec![XattrEntry::new_nydus(NYDUS_XATTR_MERGE_DIR_IMPLICIT, b"1")].into();
         dir
     }
 
     fn is_dir(&self) -> bool {
         matches!(self.data, TarNodeData::Dir(_))
+    }
+
+    fn is_implicit_dir(&self) -> bool {
+        self.is_dir() && self.xattrs.any(XattrEntry::is_nydus_merge_dir_implicit)
+    }
+
+    fn is_promoted_dir(&self) -> bool {
+        self.is_dir()
+            && self
+                .xattrs
+                .any(|x| x.nydus_merge_dir_promoted_order().is_some())
+    }
+
+    fn children_mut(&mut self) -> &mut BTreeMap<Box<[u8]>, TarNode> {
+        let TarNodeData::Dir(children) = &mut self.data else {
+            unreachable!("expected directory node");
+        };
+        children
+    }
+
+    fn default_acl(&self) -> Option<&[u8]> {
+        acl::find_default(self.xattrs.as_slice())
+    }
+
+    /// Returns the child directory `name`, inserting an implicit directory when
+    /// missing or replacing a non-directory, and reports whether a fresh
+    /// implicit directory was created.
+    fn ensure_child_dir(&mut self, name: &[u8]) -> (&mut Self, bool) {
+        let parent_default_acl = self.default_acl().map(Vec::from);
+        let children = self.children_mut();
+        let make_implicit = || {
+            let mut dir = Self::implicit_dir();
+            if let Some(default_acl) = parent_default_acl.as_deref() {
+                let mut xattrs = dir.xattrs.take();
+                inherit_acls(&mut xattrs, default_acl, 0o755, true);
+                dir.xattrs = xattrs.into();
+            }
+            dir
+        };
+        let mut created = false;
+        if !children.contains_key(name) {
+            children.insert(name.into(), make_implicit());
+            created = true;
+        }
+        let child = children.get_mut(name).expect("inserted above");
+        if !child.is_dir() {
+            let had_whiteout = name.starts_with(OCI_WHITEOUT_PREFIX);
+            *child = make_implicit();
+            if had_whiteout {
+                child
+                    .xattrs
+                    .insert_sorted(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_DIR_WHITEOUT, b"1"));
+            }
+            created = true;
+        }
+        (child, created)
+    }
+
+    /// Walks down to `comps`, inserting implicit directories as needed.
+    fn ensure_dir(
+        &mut self,
+        orders: &mut TarOrderTracker,
+        comps: &[Vec<u8>],
+        order: u32,
+    ) -> &mut Self {
+        let mut current = self;
+        let mut path = Vec::with_capacity(comps.len());
+        for comp in comps {
+            path.push(comp.clone());
+            let (child, created) = current.ensure_child_dir(comp);
+            if created {
+                orders.record(&path, order);
+            }
+            current = child;
+        }
+        current
+    }
+
+    /// Looks up an existing node by path components.
+    fn find(&self, comps: &[Vec<u8>]) -> Option<&Self> {
+        let mut current = self;
+        for comp in comps {
+            let TarNodeData::Dir(children) = &current.data else {
+                return None;
+            };
+            current = children.get(comp.as_slice())?;
+        }
+        Some(current)
+    }
+
+    /// Looks up a mutable existing node by path components.
+    fn find_mut(&mut self, comps: &[Vec<u8>]) -> Option<&mut Self> {
+        let mut current = self;
+        for comp in comps {
+            let TarNodeData::Dir(children) = &mut current.data else {
+                return None;
+            };
+            current = children.get_mut(comp.as_slice())?;
+        }
+        Some(current)
+    }
+
+    /// Counts surviving hardlink names after archive replacements.
+    fn count_links(&self, counts: &mut HashMap<NonZeroU32, u32>) {
+        if let Some(group) = self.link_group {
+            *counts.entry(group).or_default() += 1;
+        }
+        if let TarNodeData::Dir(children) = &self.data {
+            for child in children.values() {
+                child.count_links(counts);
+            }
+        }
+    }
+
+    /// Applies surviving link counts, final hardlink metadata, and
+    /// cross-directory origin hints to every member of each hardlink group.
+    fn fixup_links(
+        &mut self,
+        counts: &HashMap<NonZeroU32, u32>,
+        groups: &LinkGroups,
+        live_origins: &HashSet<NonZeroU32>,
+    ) {
+        if let Some(group) = self.link_group {
+            if let Some(&count) = counts.get(&group) {
+                self.nlink = count;
+            }
+
+            if let Some(meta) = groups.meta.get(&group) {
+                self.mode = meta.mode;
+                self.uid = meta.uid;
+                self.gid = meta.gid;
+                self.mtime = meta.mtime;
+                self.mtime_nsec = meta.mtime_nsec;
+                self.xattrs = meta.xattrs.clone().into();
+            }
+
+            if groups.cross_dir.contains(&group) {
+                if let Some(origin) = groups.origin.get(&group) {
+                    if live_origins.contains(&group) {
+                        let encoded = origin.parent.join(&b'/');
+                        self.xattrs.insert_sorted(XattrEntry::new_nydus(
+                            NYDUS_XATTR_MERGE_LINK_ORIGIN,
+                            encoded,
+                        ));
+
+                        if let Some(order) = origin.order {
+                            self.xattrs.insert_sorted(XattrEntry::new_nydus(
+                                NYDUS_XATTR_MERGE_TAR_ORDER,
+                                order.to_le_bytes(),
+                            ));
+                        }
+                    } else {
+                        // The creating origin directory was removed later in this
+                        // layer; lock in the build-time inherited ACL as explicit.
+                        let mut xattrs = self.xattrs.take();
+                        acl::set_inherited_mask(&mut xattrs, 0);
+                        self.xattrs = xattrs.into();
+                    }
+                }
+            }
+        }
+
+        if let TarNodeData::Dir(children) = &mut self.data {
+            for child in children.values_mut() {
+                child.fixup_links(counts, groups, live_origins);
+            }
+        }
+    }
+
+    /// Drops `link_group` on hardlink targets whose siblings were all replaced.
+    fn clear_singleton_link_groups(&mut self) {
+        if self.nlink <= 1 {
+            self.link_group = None;
+        }
+        if let TarNodeData::Dir(children) = &mut self.data {
+            for child in children.values_mut() {
+                child.clear_singleton_link_groups();
+            }
+        }
     }
 }
 
@@ -176,114 +379,208 @@ impl TreeNode<()> for TarNode {
     }
 }
 
-/// Walks (creating implicit directories) down to the directory that will
-/// contain `comps`' last component. A non-directory on the way is one a
-/// global header removed, which an implicit directory replaces.
-fn ensure_dir<'a>(root: &'a mut TarNode, comps: &[Vec<u8>]) -> &'a mut TarNode {
-    let mut current = root;
-    for comp in comps {
-        let TarNodeData::Dir(children) = &mut current.data else {
-            unreachable!("ensure_dir only descends through directories");
-        };
-        current = child_dir(children, comp);
-    }
-    current
+/// Applies Linux default ACL inheritance from `parent_default_acl` onto a
+/// newly created node's `xattrs`, recording which ACLs were synthesized in
+/// `trusted.nydus.merge.acl.inherited`.
+fn inherit_acls(xattrs: &mut Vec<XattrEntry>, parent_default_acl: &[u8], mode: u16, is_dir: bool) {
+    let acl_clear = acl::clear_mask(xattrs);
+    let mut inherited = acl::inherited_mask(xattrs);
+    inherited |= acl::apply_inherited(xattrs, parent_default_acl, mode, is_dir, acl_clear);
+    acl::set_inherited_mask(xattrs, inherited);
+    XattrEntry::sort(xattrs);
 }
 
-/// Returns the directory `name` in `children`, inserting an implicit one
-/// when it is missing or replacing a non-directory in its place.
-fn child_dir<'a>(children: &'a mut BTreeMap<Box<[u8]>, TarNode>, name: &[u8]) -> &'a mut TarNode {
-    // Look up before inserting: the owned key is only allocated on a miss.
-    if !children.contains_key(name) {
-        children.insert(name.into(), TarNode::implicit_dir());
+/// Preserves previously inherited POSIX ACLs when an existing same-layer
+/// directory receives a later explicit header that neither sets nor clears
+/// them, chmod-adjusting any surviving inherited access ACL to `mode`.
+fn preserve_inherited_dir_acls(xattrs: &mut Vec<XattrEntry>, prev: &[XattrEntry], mode: u16) {
+    let prev_inherited = acl::inherited_mask(prev);
+    if prev_inherited == 0 {
+        return;
     }
-    let child = children.get_mut(name).expect("inserted above");
-    if !child.is_dir() {
-        *child = TarNode::implicit_dir();
+    let acl_clear = acl::clear_mask(xattrs);
+    let mut inherited = acl::inherited_mask(xattrs);
+    if prev_inherited & NYDUS_ACL_DEFAULT_BIT != 0
+        && acl_clear & NYDUS_ACL_DEFAULT_BIT == 0
+        && acl::find_default(xattrs).is_none()
+    {
+        if let Some(val) = acl::find_default(prev) {
+            xattrs.push(XattrEntry::new_posix_acl_default(val));
+            inherited |= NYDUS_ACL_DEFAULT_BIT;
+        }
     }
-    child
+    if prev_inherited & NYDUS_ACL_ACCESS_BIT != 0
+        && acl_clear & NYDUS_ACL_ACCESS_BIT == 0
+        && acl::find_access(xattrs).is_none()
+    {
+        if let Some(val) = acl::find_access(prev) {
+            if let Ok(PosixAccessAcl::Extended(updated)) = PosixAccessAcl::chmod(val, mode) {
+                xattrs.push(XattrEntry::new_posix_acl_access(updated));
+                inherited |= NYDUS_ACL_ACCESS_BIT;
+            }
+        }
+    }
+    acl::set_inherited_mask(xattrs, inherited);
+    XattrEntry::sort(xattrs);
 }
 
-/// Converts xattrs to EROFS entries, sorted for deterministic bootstraps.
-fn erofs_xattrs(xattrs: norm::Xattrs) -> Vec<XattrEntry> {
-    let mut entries: Vec<XattrEntry> = xattrs
-        .into_iter()
-        .filter_map(|(name, value)| XattrEntry::new(&name, value))
-        .collect();
-    entries.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
+/// Converts normalized tar xattrs to sorted EROFS entries.
+///
+/// Applies Linux `posix_acl_chmod` to extended access ACLs (matching
+/// containerd's `lsetxattr`-then-`lchmod` order) and records explicit clears
+/// or folded minimal access ACLs in `trusted.nydus.merge.acl.clear`.
+fn convert_erofs_xattrs(xattrs: Xattrs, mode: u16) -> Vec<XattrEntry> {
+    let mut entries = Vec::with_capacity(xattrs.len());
+    let mut acl_clear = 0u8;
+
+    for (name, value) in xattrs {
+        if name == POSIX_ACL_ACCESS_XATTR {
+            if value.is_empty() {
+                acl_clear |= NYDUS_ACL_ACCESS_BIT;
+                continue;
+            }
+
+            match PosixAccessAcl::chmod(&value, mode) {
+                Ok(PosixAccessAcl::Extended(updated)) => {
+                    entries.push(XattrEntry::new_posix_acl_access(updated));
+                    continue;
+                }
+                Ok(PosixAccessAcl::Minimal) => {
+                    acl_clear |= NYDUS_ACL_ACCESS_BIT;
+                    continue;
+                }
+                Err(_) => {}
+            }
+        }
+
+        if name == POSIX_ACL_DEFAULT_XATTR && value.is_empty() {
+            acl_clear |= NYDUS_ACL_DEFAULT_BIT;
+            continue;
+        }
+
+        if let Ok(entry) = XattrEntry::new(&name, value) {
+            entries.push(entry);
+        }
+    }
+
+    if acl_clear != 0 {
+        entries.push(XattrEntry::new_nydus(
+            NYDUS_XATTR_MERGE_ACL_CLEAR,
+            [acl_clear],
+        ));
+    }
+
+    XattrEntry::sort(&mut entries);
     entries
 }
 
-/// Looks up an existing node by path for hardlink resolution.
-fn find_node<'a>(root: &'a TarNode, comps: &[Vec<u8>]) -> Option<&'a TarNode> {
-    let mut current = root;
-    for comp in comps {
-        let TarNodeData::Dir(children) = &current.data else {
-            return None;
-        };
-        current = children.get(comp.as_slice())?;
-    }
-    Some(current)
-}
-
-fn find_node_mut<'a>(root: &'a mut TarNode, comps: &[Vec<u8>]) -> Option<&'a mut TarNode> {
-    let mut current = root;
-    for comp in comps {
-        let TarNodeData::Dir(children) = &mut current.data else {
-            return None;
-        };
-        current = children.get_mut(comp.as_slice())?;
-    }
-    Some(current)
-}
-
-/// Counts only hardlink names surviving archive entry replacements.
-fn count_links(node: &TarNode, counts: &mut HashMap<NonZeroU32, u32>) {
-    if let Some(group) = node.link_group {
-        *counts.entry(group).or_default() += 1;
-    }
-    if let TarNodeData::Dir(children) = &node.data {
-        for child in children.values() {
-            count_links(child, counts);
-        }
-    }
-}
-
-/// Gives every member of a hardlink group its surviving link count and the
-/// metadata the group's latest link member stamped.
-fn fixup_links(
-    node: &mut TarNode,
-    counts: &HashMap<NonZeroU32, u32>,
-    meta: &HashMap<NonZeroU32, LinkMeta>,
-) {
-    if let Some(group) = node.link_group {
-        if let Some(count) = counts.get(&group) {
-            node.nlink = *count;
-        }
-        if let Some(meta) = meta.get(&group) {
-            node.mode = meta.mode;
-            node.uid = meta.uid;
-            node.gid = meta.gid;
-            node.mtime = meta.mtime;
-            node.mtime_nsec = meta.mtime_nsec;
-            node.xattrs = meta.xattrs.clone().into();
-        }
-    }
-    if let TarNodeData::Dir(children) = &mut node.data {
-        for child in children.values_mut() {
-            fixup_links(child, counts, meta);
-        }
-    }
-}
-
-/// Hardlink groups of a layer: the next group id, and the inode metadata as
-/// the latest link member of each group left it.
+/// Tracks member arrival orders during `build_tar_layer_tree` without growing
+/// `TarNode` past its 64-byte cache-line budget.
+///
+/// Stamps `trusted.nydus.merge.tar.order` only under directories created
+/// implicitly and later promoted by an explicit `Kind::Dir` header in the same
+/// layer.
 #[derive(Default)]
-struct LinkGroups {
-    next: u32,
-    meta: HashMap<NonZeroU32, LinkMeta>,
+struct TarOrderTracker {
+    next_order: u32,
+    orders: HashMap<Vec<Vec<u8>>, u32>,
+    /// Promoted directory path -> arrival order of its initial implicit creation.
+    promoted_dirs: HashMap<Vec<Vec<u8>>, u32>,
 }
 
+impl TarOrderTracker {
+    /// Returns the next monotonically increasing arrival order.
+    fn next(&mut self) -> u32 {
+        self.next_order = self.next_order.saturating_add(1);
+        self.next_order
+    }
+
+    /// Returns the recorded arrival order for `path`.
+    fn order_of(&self, path: &[Vec<u8>]) -> Option<u32> {
+        self.orders.get(path).copied()
+    }
+
+    /// Records or updates the arrival order of `path`.
+    fn record(&mut self, path: &[Vec<u8>], order: u32) {
+        self.orders.insert(path.to_vec(), order);
+    }
+
+    /// Records `order` for an implicit directory only if not already recorded.
+    fn record_implicit(&mut self, path: &[Vec<u8>], order: u32) {
+        self.orders.entry(path.to_vec()).or_insert(order);
+    }
+
+    /// Removes recorded orders and promotion state under `path`.
+    fn prune(&mut self, path: &[Vec<u8>]) {
+        self.orders.retain(|p, _| !p.starts_with(path));
+        self.promoted_dirs.retain(|p, _| !p.starts_with(path));
+    }
+
+    /// Records promotion of an implicit directory and returns its original implicit order.
+    fn record_promoted(&mut self, path: &[Vec<u8>], order: u32) -> u32 {
+        let key = path.to_vec();
+        let implicit_order = *self
+            .promoted_dirs
+            .entry(key.clone())
+            .or_insert_with(|| self.orders.get(&key).copied().unwrap_or(order));
+        self.orders.insert(key, order);
+        implicit_order
+    }
+
+    /// Stamps `trusted.nydus.merge.tar.order` on entries affected by promoted directories.
+    fn stamp_xattrs(&self, root: &mut TarNode, groups: &LinkGroups) {
+        if self.promoted_dirs.is_empty() {
+            return;
+        }
+        let mut cur_path = Vec::new();
+        self.apply_stamps(root, &mut cur_path, false, groups);
+    }
+
+    fn apply_stamps(
+        &self,
+        node: &mut TarNode,
+        cur_path: &mut Vec<Vec<u8>>,
+        under_promoted: bool,
+        groups: &LinkGroups,
+    ) {
+        let TarNodeData::Dir(children) = &mut node.data else {
+            return;
+        };
+        for (name, child) in children.iter_mut() {
+            cur_path.push(name.to_vec());
+            let is_promoted = self.promoted_dirs.contains_key(cur_path);
+            let has_link_origin = child.xattrs.any(|x| x.nydus_merge_link_origin().is_some());
+            if (is_promoted || under_promoted) && !has_link_origin {
+                // Hardlink members share the inode's creation order.
+                let order = child
+                    .link_group
+                    .and_then(|g| groups.origin.get(&g).and_then(|o| o.order))
+                    .or_else(|| self.order_of(cur_path));
+                if let Some(order) = order {
+                    child.xattrs.insert_sorted(XattrEntry::new_nydus(
+                        NYDUS_XATTR_MERGE_TAR_ORDER,
+                        order.to_le_bytes(),
+                    ));
+                }
+            }
+            if child.is_dir() {
+                // An explicit non-promoted directory is a strict arrival barrier.
+                let child_under_promoted =
+                    is_promoted || (under_promoted && child.is_implicit_dir());
+                self.apply_stamps(child, cur_path, child_under_promoted, groups);
+            }
+            cur_path.pop();
+        }
+    }
+}
+
+/// Original creation directory and arrival order of a hardlink group.
+struct LinkOrigin {
+    parent: Vec<Vec<u8>>,
+    order: Option<u32>,
+}
+
+/// Latest metadata stamped onto a hardlink group.
 struct LinkMeta {
     mode: u16,
     uid: u32,
@@ -293,293 +590,607 @@ struct LinkMeta {
     xattrs: Vec<XattrEntry>,
 }
 
+/// Hardlink groups accumulated while streaming a tar layer.
+#[derive(Default)]
+struct LinkGroups {
+    next: u32,
+    meta: HashMap<NonZeroU32, LinkMeta>,
+    origin: HashMap<NonZeroU32, LinkOrigin>,
+    cross_dir: HashSet<NonZeroU32>,
+}
+
+/// Mutable tree and side-tables accumulated while streaming one tar layer.
+struct TarLayerState {
+    root: TarNode,
+    groups: LinkGroups,
+    orders: TarOrderTracker,
+}
+
+impl TarLayerState {
+    fn new() -> Self {
+        Self {
+            root: TarNode::root_dir(),
+            groups: LinkGroups::default(),
+            orders: TarOrderTracker::default(),
+        }
+    }
+
+    /// Applies one normalized member to the layer tree.
+    fn apply_member<W: Write>(
+        &mut self,
+        member: Member,
+        data: &mut dyn Read,
+        blob_writer: &mut BlobWriter<W>,
+        chunk_size_bits: u32,
+    ) -> Result<()> {
+        let Member {
+            path,
+            kind,
+            mode,
+            uid,
+            gid,
+            inherit_uid,
+            inherit_gid,
+            mtime,
+            mtime_nsec,
+            xattrs,
+        } = member;
+
+        match kind {
+            Kind::Remove => return self.apply_remove(&path),
+            Kind::Restamp => return self.apply_restamp(&path, mtime, mtime_nsec),
+            Kind::Whiteout => {
+                let order = self.orders.next();
+                return self.apply_whiteout(
+                    &path,
+                    uid,
+                    gid,
+                    mtime,
+                    mtime_nsec,
+                    order,
+                    blob_writer,
+                    chunk_size_bits,
+                );
+            }
+            _ => {}
+        }
+
+        let mut xattrs = convert_erofs_xattrs(xattrs, mode);
+        if !matches!(kind, Kind::ImplicitDir | Kind::Link(_)) {
+            let mut added = false;
+            if inherit_uid {
+                xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_UID_INHERIT, b"1"));
+                added = true;
+            }
+            if inherit_gid {
+                xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_GID_INHERIT, b"1"));
+                added = true;
+            }
+            if added {
+                XattrEntry::sort(&mut xattrs);
+            }
+        }
+
+        let order = self.orders.next();
+        if matches!(kind, Kind::Dir | Kind::ImplicitDir) {
+            self.apply_dir(
+                &path,
+                matches!(kind, Kind::ImplicitDir),
+                mode,
+                uid,
+                gid,
+                mtime,
+                mtime_nsec,
+                xattrs,
+                order,
+            );
+            return Ok(());
+        }
+
+        let (name, parent_comps) = path
+            .split_last()
+            .expect("normalized members are below the root");
+        let inherits_parent_acl = matches!(
+            kind,
+            Kind::Reg(_) | Kind::Char(_) | Kind::Block(_) | Kind::Fifo
+        );
+
+        let mut node = match kind {
+            Kind::Reg(size) => {
+                let data = if blob_writer.z_erofs_enabled() {
+                    TarNodeData::ZFile(blob_writer.write_reader_z(data, size)?)
+                } else {
+                    let chunks = blob_writer.write_reader_chunks(data, size)?;
+                    TarNodeData::File(Box::new(ChunkedFile {
+                        chunks,
+                        chunk_size_bits,
+                    }))
+                };
+
+                TarNode {
+                    mode: 0o100000 | (mode & 0o7777),
+                    uid,
+                    gid,
+                    size,
+                    mtime,
+                    mtime_nsec,
+                    nlink: 1,
+                    xattrs: xattrs.into(),
+                    link_group: None,
+                    data,
+                }
+            }
+            Kind::Link(target_comps) => self.apply_hardlink(
+                &target_comps,
+                parent_comps,
+                mode,
+                uid,
+                gid,
+                inherit_gid,
+                mtime,
+                mtime_nsec,
+                xattrs,
+            )?,
+            Kind::Symlink(target) => TarNode {
+                mode: 0o120000 | 0o777,
+                uid,
+                gid,
+                size: target.len() as u64,
+                mtime,
+                mtime_nsec,
+                nlink: 1,
+                xattrs: xattrs.into(),
+                link_group: None,
+                data: TarNodeData::Symlink(Box::new(target)),
+            },
+            Kind::Char(rdev) | Kind::Block(rdev) => TarNode {
+                mode: if matches!(kind, Kind::Char(_)) {
+                    0o020000
+                } else {
+                    0o060000
+                } | (mode & 0o7777),
+                uid,
+                gid,
+                size: 0,
+                mtime,
+                mtime_nsec,
+                nlink: 1,
+                xattrs: xattrs.into(),
+                link_group: None,
+                data: TarNodeData::Device { rdev },
+            },
+            Kind::Fifo => TarNode {
+                mode: 0o010000 | (mode & 0o7777),
+                uid,
+                gid,
+                size: 0,
+                mtime,
+                mtime_nsec,
+                nlink: 1,
+                xattrs: xattrs.into(),
+                link_group: None,
+                data: TarNodeData::Fifo,
+            },
+            Kind::Remove | Kind::Restamp | Kind::Whiteout | Kind::Dir | Kind::ImplicitDir => {
+                unreachable!("handled above")
+            }
+        };
+
+        let parent = self.root.ensure_dir(&mut self.orders, parent_comps, order);
+
+        if inherits_parent_acl {
+            if let Some(parent_default_acl) = parent.default_acl() {
+                let mut node_xattrs = node.xattrs.take();
+                inherit_acls(&mut node_xattrs, parent_default_acl, node.mode, false);
+                node.xattrs = node_xattrs.into();
+            }
+        }
+
+        if let Some(prev) = parent.children_mut().insert(name.as_slice().into(), node) {
+            if prev.is_dir() {
+                self.orders.prune(&path);
+            }
+        }
+
+        self.orders.record(&path, order);
+        Ok(())
+    }
+
+    /// Removes an earlier same-layer entry from the tree and order tracker.
+    fn apply_remove(&mut self, path: &[Vec<u8>]) -> Result<()> {
+        let (name, parent_comps) = path.split_last().expect("removal is below the root");
+        let parent = self.root.find_mut(parent_comps).ok_or_else(|| {
+            Error::InvalidParameter("removed member parent not found".to_string())
+        })?;
+        let TarNodeData::Dir(children) = &mut parent.data else {
+            return Err(Error::InvalidParameter(
+                "removed member parent is not a directory".to_string(),
+            ));
+        };
+        if children.remove(name.as_slice()).is_none() {
+            return Err(Error::InvalidParameter(
+                "removed member not found".to_string(),
+            ));
+        }
+        self.orders.prune(path);
+        Ok(())
+    }
+
+    /// Applies a deferred directory mtime restamp.
+    fn apply_restamp(&mut self, path: &[Vec<u8>], mtime: u64, mtime_nsec: u32) -> Result<()> {
+        let node = self
+            .root
+            .find_mut(path)
+            .ok_or_else(|| Error::InvalidParameter("restamped member not found".to_string()))?;
+        node.mtime = mtime;
+        node.mtime_nsec = mtime_nsec;
+        if let Some(meta) = node
+            .link_group
+            .and_then(|group| self.groups.meta.get_mut(&group))
+        {
+            meta.mtime = mtime;
+            meta.mtime_nsec = mtime_nsec;
+        }
+        Ok(())
+    }
+
+    /// Records an inert OCI whiteout marker or flags a whiteout-named directory.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_whiteout<W: Write>(
+        &mut self,
+        path: &[Vec<u8>],
+        uid: u32,
+        gid: u32,
+        mtime: u64,
+        mtime_nsec: u32,
+        order: u32,
+        blob_writer: &mut BlobWriter<W>,
+        chunk_size_bits: u32,
+    ) -> Result<()> {
+        let (name, parent_comps) = path.split_last().expect("whiteout is below the root");
+        let children = self
+            .root
+            .ensure_dir(&mut self.orders, parent_comps, order)
+            .children_mut();
+
+        match children.get_mut(name.as_slice()) {
+            Some(existing) if existing.is_dir() => {
+                if !existing.xattrs.any(XattrEntry::is_nydus_merge_dir_whiteout) {
+                    existing
+                        .xattrs
+                        .insert_sorted(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_DIR_WHITEOUT, b"1"));
+                }
+            }
+            _ => {
+                let data = if blob_writer.z_erofs_enabled() {
+                    TarNodeData::ZFile(blob_writer.write_reader_z(&mut std::io::empty(), 0)?)
+                } else {
+                    TarNodeData::File(Box::new(ChunkedFile {
+                        chunks: Vec::new(),
+                        chunk_size_bits,
+                    }))
+                };
+
+                children.insert(
+                    name.as_slice().into(),
+                    TarNode {
+                        mode: 0o100644,
+                        uid,
+                        gid,
+                        size: 0,
+                        mtime,
+                        mtime_nsec,
+                        nlink: 1,
+                        xattrs: CompactXattrs::default(),
+                        link_group: None,
+                        data,
+                    },
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Creates or updates an explicit or implicit directory entry.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_dir(
+        &mut self,
+        path: &[Vec<u8>],
+        is_implicit: bool,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        mtime: u64,
+        mtime_nsec: u32,
+        mut xattrs: Vec<XattrEntry>,
+        order: u32,
+    ) {
+        let (name, parent_comps) = path.split_last().expect("directory is below the root");
+        let parent = self.root.ensure_dir(&mut self.orders, parent_comps, order);
+        let parent_default_acl = parent.default_acl().map(Vec::from);
+        let (dir, created) = parent.ensure_child_dir(name);
+        let preserve_whiteout = dir.xattrs.any(XattrEntry::is_nydus_merge_dir_whiteout);
+        let was_implicit_or_promoted = !created && (dir.is_implicit_dir() || dir.is_promoted_dir());
+
+        dir.mode = 0o040000 | (mode & 0o7777);
+        dir.uid = uid;
+        dir.gid = gid;
+        dir.mtime = mtime;
+        dir.mtime_nsec = mtime_nsec;
+
+        if created {
+            if let Some(ref default_acl) = parent_default_acl {
+                inherit_acls(&mut xattrs, default_acl, mode, true);
+            }
+        } else {
+            preserve_inherited_dir_acls(&mut xattrs, dir.xattrs.as_slice(), mode);
+        }
+
+        if preserve_whiteout {
+            xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_DIR_WHITEOUT, b"1"));
+        }
+
+        if is_implicit {
+            xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_DIR_IMPLICIT, b"1"));
+            self.orders.record_implicit(path, order);
+        } else if was_implicit_or_promoted {
+            let implicit_order = self.orders.record_promoted(path, order);
+            xattrs.push(XattrEntry::new_nydus(
+                NYDUS_XATTR_MERGE_DIR_PROMOTED,
+                implicit_order.to_le_bytes(),
+            ));
+        } else {
+            self.orders.record(path, order);
+        }
+
+        if preserve_whiteout || is_implicit || was_implicit_or_promoted {
+            XattrEntry::sort(&mut xattrs);
+        }
+
+        dir.xattrs = xattrs.into();
+    }
+
+    /// Updates a hardlink target's shared inode metadata and returns a linked copy.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_hardlink(
+        &mut self,
+        target_comps: &[Vec<u8>],
+        parent_comps: &[Vec<u8>],
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        inherit_gid: bool,
+        mtime: u64,
+        mtime_nsec: u32,
+        xattrs: Vec<XattrEntry>,
+    ) -> Result<TarNode> {
+        let target = self
+            .root
+            .find_mut(target_comps)
+            .ok_or_else(|| Error::InvalidParameter("hardlink target not found".to_string()))?;
+        if target.is_dir() {
+            return Err(Error::InvalidParameter(
+                "hardlink to a directory".to_string(),
+            ));
+        }
+
+        let group = match target.link_group {
+            Some(group) => group,
+            None => {
+                self.groups.next += 1;
+                let group = NonZeroU32::new(self.groups.next).expect("group ids start at 1");
+                target.link_group = Some(group);
+                let target_parent = target_comps[..target_comps.len().saturating_sub(1)].to_vec();
+                let order = self.orders.order_of(target_comps);
+                self.groups.origin.insert(
+                    group,
+                    LinkOrigin {
+                        parent: target_parent,
+                        order,
+                    },
+                );
+                group
+            }
+        };
+        if let Some(origin) = self.groups.origin.get(&group) {
+            if origin.parent.as_slice() != parent_comps {
+                self.groups.cross_dir.insert(group);
+            }
+        }
+
+        let mut target_xattrs = if let Some(meta) = self.groups.meta.get(&group) {
+            target.mode = meta.mode;
+            target.uid = meta.uid;
+            target.gid = meta.gid;
+            target.mtime = meta.mtime;
+            target.mtime_nsec = meta.mtime_nsec;
+            meta.xattrs.clone()
+        } else {
+            target.xattrs.take()
+        };
+
+        let is_symlink = matches!(target.data, TarNodeData::Symlink(_));
+        if !is_symlink {
+            target.mode = (target.mode & 0o170000) | (mode & 0o7777);
+        }
+        target.uid = uid;
+        target.gid = gid;
+        target.mtime = mtime;
+        target.mtime_nsec = mtime_nsec;
+
+        merge_hardlink_xattrs(
+            &mut target_xattrs,
+            xattrs,
+            target.mode,
+            is_symlink,
+            inherit_gid,
+        );
+        self.groups.meta.insert(
+            group,
+            LinkMeta {
+                mode: target.mode,
+                uid,
+                gid,
+                mtime,
+                mtime_nsec,
+                xattrs: target_xattrs.clone(),
+            },
+        );
+        target.xattrs = target_xattrs.into();
+
+        Ok(TarNode {
+            mode: target.mode,
+            uid: target.uid,
+            gid: target.gid,
+            size: target.size,
+            mtime: target.mtime,
+            mtime_nsec: target.mtime_nsec,
+            nlink: 1,
+            xattrs: target.xattrs.clone(),
+            link_group: Some(group),
+            data: match &target.data {
+                TarNodeData::File(file) => TarNodeData::File(file.clone()),
+                TarNodeData::ZFile(zfile) => TarNodeData::ZFile(zfile.clone()),
+                TarNodeData::Symlink(target) => TarNodeData::Symlink(target.clone()),
+                TarNodeData::Device { rdev } => TarNodeData::Device { rdev: *rdev },
+                TarNodeData::Fifo => TarNodeData::Fifo,
+                TarNodeData::Dir(_) => unreachable!("hardlinks to directories are rejected above"),
+            },
+        })
+    }
+
+    /// Finalizes hardlinks, arrival-order hints, and root mtime before flattening.
+    fn finish(mut self) -> Result<Vec<InodeInfo>> {
+        let live_origins: HashSet<NonZeroU32> = self
+            .groups
+            .cross_dir
+            .iter()
+            .copied()
+            .filter(|group| {
+                self.groups.origin.get(group).is_some_and(|origin| {
+                    self.root.find(&origin.parent).is_some_and(TarNode::is_dir)
+                })
+            })
+            .collect();
+        let mut link_counts = HashMap::new();
+        self.root.count_links(&mut link_counts);
+        self.root
+            .fixup_links(&link_counts, &self.groups, &live_origins);
+
+        // `stamp_xattrs` reads `link_group` on surviving singletons whose
+        // original alias was replaced, so `clear_singleton_link_groups` runs after.
+        self.orders.stamp_xattrs(&mut self.root, &self.groups);
+        self.root.clear_singleton_link_groups();
+
+        self.root.mtime = 0;
+        self.root.mtime_nsec = 0;
+
+        flatten_tree(self.root, &mut ())
+    }
+}
+
+/// Merges a hardlink member's xattrs onto the shared inode's xattrs,
+/// matching containerd's `lchown` (`ATTR_KILL_PRIV`), `lsetxattr`, and `lchmod`
+/// order.
+fn merge_hardlink_xattrs(
+    target_xattrs: &mut Vec<XattrEntry>,
+    member_xattrs: Vec<XattrEntry>,
+    target_mode: u16,
+    is_symlink: bool,
+    inherit_gid: bool,
+) {
+    let new_acl_clear = acl::clear_mask(&member_xattrs);
+    let new_has_access_acl = acl::find_access(&member_xattrs).is_some();
+    let mut merged_acl_clear = acl::clear_mask(target_xattrs);
+    let mut merged_acl_inherited = acl::inherited_mask(target_xattrs);
+
+    if new_has_access_acl {
+        merged_acl_clear &= !NYDUS_ACL_ACCESS_BIT;
+        merged_acl_inherited &= !NYDUS_ACL_ACCESS_BIT;
+    }
+
+    if new_acl_clear & NYDUS_ACL_ACCESS_BIT != 0 {
+        merged_acl_inherited &= !NYDUS_ACL_ACCESS_BIT;
+    }
+
+    merged_acl_clear |= new_acl_clear;
+
+    target_xattrs.retain(|x| {
+        let key = (x.name_index, x.suffix.as_slice());
+        key != (EROFS_XATTR_INDEX_SECURITY, XATTR_CAPABILITY_SUFFIX)
+            && x.nydus_merge_acl_clear_mask().is_none()
+            && x.nydus_merge_acl_inherited_mask().is_none()
+            && !x.is_nydus_merge_gid_inherit()
+            && !(new_acl_clear & NYDUS_ACL_ACCESS_BIT != 0 && x.is_posix_acl_access())
+            && !member_xattrs
+                .iter()
+                .any(|new| key == (new.name_index, new.suffix.as_slice()))
+    });
+
+    target_xattrs.extend(
+        member_xattrs
+            .into_iter()
+            .filter(|x| x.nydus_merge_acl_clear_mask().is_none()),
+    );
+
+    if inherit_gid {
+        target_xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_GID_INHERIT, b"1"));
+    }
+
+    if !is_symlink && acl::chmod_in_xattrs(target_xattrs, target_mode) {
+        merged_acl_clear |= NYDUS_ACL_ACCESS_BIT;
+        merged_acl_inherited &= !NYDUS_ACL_ACCESS_BIT;
+    }
+
+    if merged_acl_clear != 0 {
+        target_xattrs.push(XattrEntry::new_nydus(
+            NYDUS_XATTR_MERGE_ACL_CLEAR,
+            [merged_acl_clear],
+        ));
+    }
+
+    acl::set_inherited_mask(target_xattrs, merged_acl_inherited);
+    XattrEntry::sort(target_xattrs);
+}
+
 /// Consumes one OCI layer tarball (gzip or plain) and returns the flattened
 /// inode table, streaming regular-file contents into `blob_writer` as each
-/// tar member is read. OCI whiteout entries (`.wh.*`) are kept as regular
-/// files, exactly like a directory source, for `merge` to apply across
-/// layers.
+/// tar member is read.
 pub fn build_tar_layer_tree<W: Write>(
     layer: &Path,
     blob_writer: &mut BlobWriter<W>,
     chunk_size: u32,
 ) -> Result<Vec<InodeInfo>> {
     let chunk_size_bits = chunk_size.trailing_zeros();
-    let mut root = TarNode::root_dir();
-    let mut groups = LinkGroups::default();
-    let mut link_counts = HashMap::new();
-
+    let mut state = TarLayerState::new();
     let reader = open_layer(layer)?;
-    norm::normalize(reader, |member, data| {
-        apply_member(
-            &mut root,
-            member,
-            data,
-            blob_writer,
-            chunk_size_bits,
-            &mut groups,
-        )
+    tar_normalize::normalize(reader, |member, data| {
+        state.apply_member(member, data, blob_writer, chunk_size_bits)
     })
     .with_context(|| format!("failed to apply layer: {}", layer.display()))?;
-
-    count_links(&root, &mut link_counts);
-    fixup_links(&mut root, &link_counts, &groups.meta);
-    // Same normalization as the directory builder: the root mtime reflects
-    // staging time, not content, and would break reproducibility.
-    root.mtime = 0;
-    let mut inodes = flatten_tree(root, &mut ())?;
-    if let Some(root) = inodes.first_mut() {
-        root.mtime = 0;
-        root.mtime_nsec = 0;
-    }
-    Ok(inodes)
+    state.finish()
 }
 
 /// Opens a layer file, transparently decompressing gzip (sniffed by magic).
 /// Never seeks, so FIFOs work: the sniffed bytes are chained back in front.
+/// Checks both the 3-byte gzip DEFLATE header (`1f 8b 08`) and that the first
+/// 512-byte block is not itself a valid tar header.
 fn open_layer(path: &Path) -> Result<Box<dyn Read>> {
     let mut file =
         File::open(path).with_context(|| format!("failed to open layer: {}", path.display()))?;
-    let mut magic = [0u8; 2];
-    let mut filled = 0;
-    while filled < 2 {
-        let n = file
-            .read(&mut magic[filled..])
-            .with_context(|| format!("failed to read layer: {}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-    }
-    let head = std::io::Cursor::new(magic[..filled].to_vec());
+    let mut peek = [0u8; BLOCK];
+    let filled = read_full(&mut file, &mut peek)
+        .with_context(|| format!("failed to read layer: {}", path.display()))?;
+    let is_gzip = peek[..filled].starts_with(&GZIP_DEFLATE_MAGIC)
+        && !(filled == BLOCK && is_valid_tar_header_block(&peek));
+    let head = std::io::Cursor::new(peek[..filled].to_vec());
     let buffered = BufReader::with_capacity(1 << 20, head.chain(file));
-    if filled == 2 && magic == [0x1f, 0x8b] {
+    if is_gzip {
         Ok(Box::new(MultiGzDecoder::new(buffered)))
     } else {
         Ok(Box::new(buffered))
     }
-}
-
-/// Applies a single normalized member to the in-memory tree, streaming file
-/// data into the blob writer.
-fn apply_member<W: Write>(
-    root: &mut TarNode,
-    member: Member,
-    data: &mut dyn Read,
-    blob_writer: &mut BlobWriter<W>,
-    chunk_size_bits: u32,
-    groups: &mut LinkGroups,
-) -> Result<()> {
-    let Member {
-        path,
-        kind,
-        mode,
-        uid,
-        gid,
-        mtime,
-        mtime_nsec,
-        xattrs,
-    } = member;
-    let mut xattrs = erofs_xattrs(xattrs);
-    let (name, parent_comps) = path
-        .split_last()
-        .expect("normalized members are below the root");
-
-    let node = match kind {
-        Kind::Restamp => {
-            let node = find_node_mut(root, &path)
-                .ok_or_else(|| Error::InvalidParameter("restamped member not found".to_string()))?;
-            node.mtime = mtime;
-            node.mtime_nsec = mtime_nsec;
-            if let Some(meta) = node
-                .link_group
-                .and_then(|group| groups.meta.get_mut(&group))
-            {
-                meta.mtime = mtime;
-                meta.mtime_nsec = mtime_nsec;
-            }
-            return Ok(());
-        }
-        Kind::Dir | Kind::ImplicitDir => {
-            let is_implicit = matches!(kind, Kind::ImplicitDir);
-            let parent = ensure_dir(root, parent_comps);
-            let TarNodeData::Dir(children) = &mut parent.data else {
-                unreachable!("ensure_dir returns a directory");
-            };
-            let dir = child_dir(children, name);
-            dir.mode = 0o040000 | (mode & 0o7777);
-            dir.uid = uid;
-            dir.gid = gid;
-            dir.mtime = mtime;
-            dir.mtime_nsec = mtime_nsec;
-            if is_implicit {
-                xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, b"1"));
-                xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
-            }
-            dir.xattrs = xattrs.into();
-            return Ok(());
-        }
-        Kind::Reg(size) => {
-            // Stream the file data into the blob right now; this is where
-            // aligned placement happens for the streaming path too.
-            let data = if blob_writer.z_erofs_enabled() {
-                TarNodeData::ZFile(blob_writer.write_reader_z(data, size)?)
-            } else {
-                let chunks = blob_writer.write_reader_chunks(data, size)?;
-                TarNodeData::File(Box::new(ChunkedFile {
-                    chunks,
-                    chunk_size_bits,
-                }))
-            };
-            TarNode {
-                mode: 0o100000 | (mode & 0o7777),
-                uid,
-                gid,
-                size,
-                mtime,
-                mtime_nsec,
-                nlink: 1,
-                xattrs: xattrs.into(),
-                link_group: None,
-                data,
-            }
-        }
-        Kind::Link(target_comps) => {
-            // Assign (or reuse) the target's hardlink group, then insert a
-            // full copy so the group survives even if the target is later
-            // replaced by an upper layer.
-            let target = find_node_mut(root, &target_comps)
-                .ok_or_else(|| Error::InvalidParameter("hardlink target not found".to_string()))?;
-            if target.is_dir() {
-                return Err(Error::InvalidParameter(
-                    "hardlink to a directory".to_string(),
-                ));
-            }
-            let group = match target.link_group {
-                Some(group) => group,
-                None => {
-                    groups.next += 1;
-                    let group = NonZeroU32::new(groups.next).expect("group ids start at 1");
-                    target.link_group = Some(group);
-                    group
-                }
-            };
-            // Each link is a separate copy; the inode as the group's latest
-            // link member left it is the one this member updates.
-            let mut target_xattrs = if let Some(meta) = groups.meta.get(&group) {
-                target.mode = meta.mode;
-                target.uid = meta.uid;
-                target.gid = meta.gid;
-                target.mtime = meta.mtime;
-                target.mtime_nsec = meta.mtime_nsec;
-                meta.xattrs.clone()
-            } else {
-                target.xattrs.take()
-            };
-            // As containerd applies it, the link member's metadata lands on
-            // the shared inode; chmod does not apply to a symlink. Its lchown
-            // runs first and, on a non-directory, always kills file
-            // capabilities (ATTR_KILL_PRIV), even as root with an unchanged
-            // owner; the member's own xattrs are set afterwards, so only a
-            // capability the member itself carries survives.
-            target_xattrs.retain(|x| {
-                let key = (x.name_index, x.suffix.as_slice());
-                key != (EROFS_XATTR_INDEX_SECURITY, XATTR_CAPABILITY_SUFFIX)
-                    && !xattrs
-                        .iter()
-                        .any(|new| key == (new.name_index, new.suffix.as_slice()))
-            });
-            if !matches!(target.data, TarNodeData::Symlink(_)) {
-                target.mode = (target.mode & 0o170000) | (mode & 0o7777);
-            }
-            target.uid = uid;
-            target.gid = gid;
-            target.mtime = mtime;
-            target.mtime_nsec = mtime_nsec;
-            target_xattrs.extend(xattrs);
-            target_xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
-            groups.meta.insert(
-                group,
-                LinkMeta {
-                    mode: target.mode,
-                    uid,
-                    gid,
-                    mtime,
-                    mtime_nsec,
-                    xattrs: target_xattrs.clone(),
-                },
-            );
-            target.xattrs = target_xattrs.into();
-            let target = find_node(root, &target_comps).expect("target exists");
-            TarNode {
-                mode: target.mode,
-                uid: target.uid,
-                gid: target.gid,
-                size: target.size,
-                mtime: target.mtime,
-                mtime_nsec: target.mtime_nsec,
-                nlink: 1,
-                xattrs: target.xattrs.clone(),
-                link_group: Some(group),
-                data: match &target.data {
-                    TarNodeData::File(file) => TarNodeData::File(file.clone()),
-                    TarNodeData::ZFile(zfile) => TarNodeData::ZFile(zfile.clone()),
-                    TarNodeData::Symlink(target) => TarNodeData::Symlink(target.clone()),
-                    TarNodeData::Device { rdev } => TarNodeData::Device { rdev: *rdev },
-                    TarNodeData::Fifo => TarNodeData::Fifo,
-                    TarNodeData::Dir(_) => {
-                        unreachable!("hardlinks to directories are rejected above")
-                    }
-                },
-            }
-        }
-        Kind::Symlink(target) => TarNode {
-            mode: 0o120000 | 0o777,
-            uid,
-            gid,
-            size: target.len() as u64,
-            mtime,
-            mtime_nsec,
-            nlink: 1,
-            xattrs: xattrs.into(),
-            link_group: None,
-            data: TarNodeData::Symlink(Box::new(target)),
-        },
-        Kind::Char(rdev) | Kind::Block(rdev) => TarNode {
-            mode: if matches!(kind, Kind::Char(_)) {
-                0o020000
-            } else {
-                0o060000
-            } | (mode & 0o7777),
-            uid,
-            gid,
-            size: 0,
-            mtime,
-            mtime_nsec,
-            nlink: 1,
-            xattrs: xattrs.into(),
-            link_group: None,
-            data: TarNodeData::Device { rdev },
-        },
-        Kind::Fifo => TarNode {
-            mode: 0o010000 | (mode & 0o7777),
-            uid,
-            gid,
-            size: 0,
-            mtime,
-            mtime_nsec,
-            nlink: 1,
-            xattrs: xattrs.into(),
-            link_group: None,
-            data: TarNodeData::Fifo,
-        },
-    };
-
-    let parent = ensure_dir(root, parent_comps);
-    let TarNodeData::Dir(children) = &mut parent.data else {
-        unreachable!("ensure_dir returns a directory");
-    };
-    children.insert(name.as_slice().into(), node);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -606,8 +1217,6 @@ mod tests {
         header
     }
 
-    /// Appends a PAX extended header carrying the given `SCHILY.xattr.*`
-    /// records ahead of the next entry.
     fn append_pax_xattrs(builder: &mut tar::Builder<Vec<u8>>, xattrs: &[(&str, &[u8])]) {
         let mut body = Vec::new();
         for (name, value) in xattrs {
@@ -617,7 +1226,6 @@ mod tests {
                 b"\n".to_vec(),
             ]
             .concat();
-            // PAX records are "<len> key=value\n" where len counts itself.
             let mut len = record.len() + 1;
             len += len.to_string().len();
             if len.to_string().len() + record.len() + 1 != len {
@@ -678,7 +1286,6 @@ mod tests {
         let (usr_ref, _) = child(&inodes, 0, "usr");
         assert_eq!(usr_ref.file_type, EROFS_FT_DIR);
         let (_, usr) = child(&inodes, 0, "usr");
-        // Implicit directories get root-owned 0755.
         assert_eq!(usr.mode & 0o7777, 0o755);
         assert_eq!((usr.uid, usr.gid), (0, 0));
         let bin_index = child(&inodes, usr_ref.inode_index, "bin").0.inode_index;
@@ -707,7 +1314,6 @@ mod tests {
             panic!("empty must be chunk based");
         };
         assert!(chunk_index_entries.is_empty());
-        // Root mtime is normalized for reproducibility.
         assert_eq!(inodes[0].mtime, 0);
     }
 
@@ -725,7 +1331,6 @@ mod tests {
         builder.append(&h, &b""[..]).unwrap();
         let inodes = build(&builder.into_inner().unwrap()).unwrap();
 
-        // Apply ignores the root member.
         assert_eq!(inodes[0].mode, 0o040755);
         assert_eq!((inodes[0].uid, inodes[0].gid), (0, 0));
         let a = child(&inodes, 0, "a").0.inode_index;
@@ -803,7 +1408,6 @@ mod tests {
             h.set_cksum();
             builder.append(&h, &b""[..]).unwrap();
         }
-        // Linking through "file" again must not revert what "b" set via "a".
         let mut h = header(tar::EntryType::Link, "c", 0, 0o600);
         h.set_link_name("file").unwrap();
         h.set_cksum();
@@ -952,7 +1556,6 @@ mod tests {
         assert_eq!(pipe_ref.file_type, EROFS_FT_FIFO);
         assert!(matches!(pipe.data, InodeData::FifoOrSocket));
 
-        // Whiteouts survive as plain regular files for `merge`.
         let etc = child(&inodes, 0, "etc").0.inode_index;
         assert_eq!(
             child(&inodes, etc, ".wh.old.conf").0.file_type,
@@ -1070,7 +1673,6 @@ mod tests {
         assert_eq!(child(&inodes, 0, "f").1.size, 3);
 
         let mut builder = tar::Builder::new(Vec::new());
-        // 'V' is a GNU volume header: a valid entry nydus has no use for.
         let mut h = header(tar::EntryType::new(b'V'), "volume", 0, 0o644);
         h.set_cksum();
         builder.append(&h, &b""[..]).unwrap();
@@ -1079,5 +1681,286 @@ mod tests {
             .expect("must fail");
         let report = err.report().to_string();
         assert!(report.contains("unsupported tar entry type"), "{report}");
+    }
+
+    #[test]
+    fn plain_tar_with_gzip_magic_filename_is_not_misidentified_as_gzip() {
+        let mut block = [0u8; 512];
+        let name = b"\x1f\x8b\x08not-gzip";
+        block[..name.len()].copy_from_slice(name);
+        block[100..108].copy_from_slice(b"0000644\0");
+        block[108..116].copy_from_slice(b"0000000\0");
+        block[116..124].copy_from_slice(b"0000000\0");
+        block[124..136].copy_from_slice(b"00000000003\0");
+        block[136..148].copy_from_slice(b"14524313000\0");
+        block[148..156].fill(b' ');
+        block[156] = b'0';
+        block[257..263].copy_from_slice(b"ustar\0");
+        block[263..265].copy_from_slice(b"00");
+        let sum: u32 = block.iter().map(|&b| u32::from(b)).sum();
+        let cksum = format!("{sum:06o}\0 ");
+        block[148..156].copy_from_slice(cksum.as_bytes());
+
+        let mut tar_bytes = Vec::with_capacity(2048);
+        tar_bytes.extend_from_slice(&block);
+        let mut data_block = [0u8; 512];
+        data_block[..3].copy_from_slice(b"abc");
+        tar_bytes.extend_from_slice(&data_block);
+        tar_bytes.extend_from_slice(&[0u8; 1024]);
+
+        let inodes = build(&tar_bytes).unwrap();
+        let InodeData::Directory(dir) = &inodes[0].data else {
+            panic!("root must be directory");
+        };
+        let entry = dir
+            .children
+            .iter()
+            .find(|c| c.name == name)
+            .expect("plain tar file starting with gzip magic must be parsed");
+        assert_eq!(inodes[entry.inode_index].size, 3);
+    }
+
+    #[test]
+    fn direct_tar_build_chmods_extended_access_acl_to_final_mode() {
+        let acl_mask7 = acl::encode_acl(&[
+            (0x01, 7, u32::MAX),
+            (0x02, 7, 1000),
+            (0x04, 5, u32::MAX),
+            (0x10, 7, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ]);
+        let acl_minimal = acl::encode_acl(&[
+            (0x01, 7, u32::MAX),
+            (0x04, 5, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ]);
+        let want_dir_acl = acl::encode_acl(&[
+            (0x01, 7, u32::MAX),
+            (0x02, 7, 1000),
+            (0x04, 5, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ]);
+        let want_file_acl = acl::encode_acl(&[
+            (0x01, 6, u32::MAX),
+            (0x02, 7, 1000),
+            (0x04, 5, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ]);
+        let want_link_acl = acl::encode_acl(&[
+            (0x01, 6, u32::MAX),
+            (0x02, 7, 1000),
+            (0x04, 5, u32::MAX),
+            (0x10, 0, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ]);
+
+        let mut builder = tar::Builder::new(Vec::new());
+        append_pax_xattrs(&mut builder, &[("system.posix_acl_access", &acl_mask7)]);
+        let mut h = header(tar::EntryType::Directory, "d/", 0, 0o740);
+        h.set_cksum();
+        builder.append(&h, std::io::empty()).unwrap();
+
+        append_pax_xattrs(&mut builder, &[("system.posix_acl_access", &acl_mask7)]);
+        let mut h = header(tar::EntryType::Regular, "f", 1, 0o640);
+        h.set_cksum();
+        builder.append(&h, b"x".as_slice()).unwrap();
+
+        append_pax_xattrs(&mut builder, &[("system.posix_acl_access", &acl_mask7)]);
+        let mut h = header(tar::EntryType::Regular, "src", 1, 0o640);
+        h.set_cksum();
+        builder.append(&h, b"y".as_slice()).unwrap();
+        let mut h = header(tar::EntryType::Link, "lnk", 0, 0o600);
+        h.set_link_name("src").unwrap();
+        h.set_cksum();
+        builder.append(&h, std::io::empty()).unwrap();
+
+        append_pax_xattrs(&mut builder, &[("system.posix_acl_access", &acl_minimal)]);
+        let mut h = header(tar::EntryType::Regular, "min", 1, 0o640);
+        h.set_cksum();
+        builder.append(&h, b"z".as_slice()).unwrap();
+
+        let inodes = build(&builder.into_inner().unwrap()).unwrap();
+        let access_acl =
+            |name: &str| acl::find_access(&child(&inodes, 0, name).1.xattrs).map(Vec::from);
+        assert_eq!(access_acl("d"), Some(want_dir_acl));
+        assert_eq!(access_acl("f"), Some(want_file_acl));
+        assert_eq!(access_acl("src"), Some(want_link_acl.clone()));
+        assert_eq!(access_acl("lnk"), Some(want_link_acl));
+        assert_eq!(access_acl("min"), None);
+    }
+
+    #[test]
+    fn direct_tar_build_inherits_parent_default_acl_across_files_hardlinks_and_subdirs() {
+        let default_acl = acl::encode_acl(&[
+            (0x01, 7, u32::MAX),
+            (0x02, 7, 1000),
+            (0x04, 5, u32::MAX),
+            (0x10, 7, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ]);
+        let want_link_mask2 = acl::encode_acl(&[
+            (0x01, 6, u32::MAX),
+            (0x02, 7, 1000),
+            (0x04, 5, u32::MAX),
+            (0x10, 2, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ]);
+        let want_implicit_dir_acc = acl::encode_acl(&[
+            (0x01, 7, u32::MAX),
+            (0x02, 7, 1000),
+            (0x04, 5, u32::MAX),
+            (0x10, 5, u32::MAX),
+            (0x20, 5, u32::MAX),
+        ]);
+        let want_file_0644 = acl::encode_acl(&[
+            (0x01, 6, u32::MAX),
+            (0x02, 7, 1000),
+            (0x04, 5, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 4, u32::MAX),
+        ]);
+        let want_late_dir_0740 = acl::encode_acl(&[
+            (0x01, 7, u32::MAX),
+            (0x02, 7, 1000),
+            (0x04, 5, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ]);
+
+        let mut builder = tar::Builder::new(Vec::new());
+        append_pax_xattrs(&mut builder, &[("system.posix_acl_default", &default_acl)]);
+        let mut h = header(tar::EntryType::Directory, "d/", 0, 0o750);
+        h.set_cksum();
+        builder.append(&h, std::io::empty()).unwrap();
+
+        let mut h = header(tar::EntryType::Regular, "d/new", 1, 0o644);
+        h.set_cksum();
+        builder.append(&h, b"a".as_slice()).unwrap();
+        let mut h = header(tar::EntryType::Link, "d/link", 0, 0o620);
+        h.set_link_name("d/new").unwrap();
+        h.set_cksum();
+        builder.append(&h, std::io::empty()).unwrap();
+
+        let mut h = header(tar::EntryType::Regular, "d/sub/f", 1, 0o644);
+        h.set_cksum();
+        builder.append(&h, b"b".as_slice()).unwrap();
+
+        let mut h = header(tar::EntryType::Regular, "d/late/before", 1, 0o644);
+        h.set_cksum();
+        builder.append(&h, b"c".as_slice()).unwrap();
+        let mut h = header(tar::EntryType::Directory, "d/late/", 0, 0o740);
+        h.set_cksum();
+        builder.append(&h, std::io::empty()).unwrap();
+
+        append_pax_xattrs(
+            &mut builder,
+            &[
+                ("system.posix_acl_default", b""),
+                ("system.posix_acl_access", b""),
+            ],
+        );
+        let mut h = header(tar::EntryType::Directory, "d/cleared/", 0, 0o740);
+        h.set_cksum();
+        builder.append(&h, std::io::empty()).unwrap();
+        let mut h = header(tar::EntryType::Regular, "d/cleared/child", 1, 0o644);
+        h.set_cksum();
+        builder.append(&h, b"d".as_slice()).unwrap();
+
+        let inodes = build(&builder.into_inner().unwrap()).unwrap();
+        let (d_ref, _) = child(&inodes, 0, "d");
+        let d_idx = d_ref.inode_index;
+        let (_, new_inode) = child(&inodes, d_idx, "new");
+        let (_, link_inode) = child(&inodes, d_idx, "link");
+        assert_eq!(new_inode.mode & 0o7777, 0o620);
+        assert_eq!(
+            acl::find_access(&new_inode.xattrs),
+            Some(want_link_mask2.as_slice())
+        );
+        assert_eq!(
+            acl::find_access(&link_inode.xattrs),
+            Some(want_link_mask2.as_slice())
+        );
+
+        let (sub_ref, sub_inode) = child(&inodes, d_idx, "sub");
+        assert_eq!(
+            acl::find_default(&sub_inode.xattrs),
+            Some(default_acl.as_slice())
+        );
+        assert_eq!(
+            acl::find_access(&sub_inode.xattrs),
+            Some(want_implicit_dir_acc.as_slice())
+        );
+        let (_, sub_f) = child(&inodes, sub_ref.inode_index, "f");
+        assert_eq!(
+            acl::find_access(&sub_f.xattrs),
+            Some(want_file_0644.as_slice())
+        );
+
+        let (_, late_inode) = child(&inodes, d_idx, "late");
+        assert_eq!(
+            acl::find_default(&late_inode.xattrs),
+            Some(default_acl.as_slice())
+        );
+        assert_eq!(
+            acl::find_access(&late_inode.xattrs),
+            Some(want_late_dir_0740.as_slice())
+        );
+
+        let (cleared_ref, cleared_inode) = child(&inodes, d_idx, "cleared");
+        assert_eq!(acl::find_default(&cleared_inode.xattrs), None);
+        assert_eq!(acl::find_access(&cleared_inode.xattrs), None);
+        let (_, cleared_child) = child(&inodes, cleared_ref.inode_index, "child");
+        assert_eq!(acl::find_access(&cleared_child.xattrs), None);
+    }
+
+    #[test]
+    fn whiteout_named_dirs_preserve_dir_whiteout_in_both_orders() {
+        let mut builder = tar::Builder::new(Vec::new());
+
+        let mut h = header(tar::EntryType::Directory, ".wh.first/", 0, 0o700);
+        h.set_cksum();
+        builder.append(&h, std::io::empty()).unwrap();
+        let mut h = header(tar::EntryType::Regular, ".wh.first/child", 1, 0o644);
+        h.set_cksum();
+        builder.append(&h, b"a".as_slice()).unwrap();
+
+        let mut h = header(tar::EntryType::Regular, ".wh.second/child", 1, 0o644);
+        h.set_cksum();
+        builder.append(&h, b"b".as_slice()).unwrap();
+        let mut h = header(tar::EntryType::Regular, ".wh.second", 0, 0o644);
+        h.set_cksum();
+        builder.append(&h, std::io::empty()).unwrap();
+
+        let mut h = header(tar::EntryType::Regular, ".wh.onlydir/child", 1, 0o644);
+        h.set_cksum();
+        builder.append(&h, b"c".as_slice()).unwrap();
+
+        let inodes = build(&builder.into_inner().unwrap()).unwrap();
+        for name in [".wh.first", ".wh.second"] {
+            let (entry, inode) = child(&inodes, 0, name);
+            assert_eq!(entry.file_type, EROFS_FT_DIR);
+            assert_eq!(inode.mode & 0o7777, 0o755);
+            assert!(inode
+                .xattrs
+                .iter()
+                .any(XattrEntry::is_nydus_merge_dir_implicit));
+            assert!(inode
+                .xattrs
+                .iter()
+                .any(XattrEntry::is_nydus_merge_dir_whiteout));
+            let _ = child(&inodes, entry.inode_index, "child");
+        }
+        let (only_ref, only_inode) = child(&inodes, 0, ".wh.onlydir");
+        assert_eq!(only_ref.file_type, EROFS_FT_DIR);
+        assert!(only_inode
+            .xattrs
+            .iter()
+            .any(XattrEntry::is_nydus_merge_dir_implicit));
+        assert!(!only_inode
+            .xattrs
+            .iter()
+            .any(XattrEntry::is_nydus_merge_dir_whiteout));
     }
 }

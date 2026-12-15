@@ -1,6 +1,8 @@
 package kernel
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -147,9 +149,25 @@ type overlayLower struct {
 	hasUUID bool
 }
 
-var overlayLowers = []overlayLower{
-	{name: "EROFS", adapter: mount.Kernel{}, hasUUID: true},
-	{name: "FUSE", adapter: mount.FUSE{}, hasUUID: false},
+var (
+	fuseLower = overlayLower{name: "FUSE", adapter: mount.FUSE{}, hasUUID: false}
+
+	overlayLowers = []overlayLower{
+		{name: "EROFS", adapter: mount.Kernel{}, hasUUID: true},
+		fuseLower,
+	}
+)
+
+func bigTestPayloads(seed uint32) (compBig, randBig []byte) {
+	compBig = make([]byte, 192*1024)
+	for i := range compBig {
+		compBig[i] = byte('A' + (i/4096)%26)
+	}
+	randBig = make([]byte, 192*1024)
+	for i := range randBig {
+		randBig[i] = byte((uint32(i)*2654435761 + seed) >> 11)
+	}
+	return compBig, randBig
 }
 
 func (l overlayLower) require(t testing.TB) {
@@ -171,12 +189,16 @@ func (l overlayLower) mount(t testing.TB, img fixture.Image) string {
 
 func (l overlayLower) build(t testing.TB, name string, populate func(src string)) (fixture.Image, string) {
 	t.Helper()
-	layout := fixture.MustLayout(t, overlayLowerLayout)
+
+	return l.buildWith(t, name, overlayLowerLayout, populate)
+}
+
+func (l overlayLower) buildWith(t testing.TB, name, layoutName string, populate func(src string)) (fixture.Image, string) {
+	t.Helper()
+	layout := fixture.MustLayout(t, layoutName)
 	dir := filepath.Join(env.WorkDir(t), name)
 	src := filepath.Join(dir, "src")
-	if !assert.NoError(t, os.MkdirAll(src, 0o755)) {
-		t.FailNow()
-	}
+	require.NoError(t, os.MkdirAll(src, 0o755))
 
 	populate(src)
 	img := fixture.BuildImage(t, dir, src, layout)
@@ -218,6 +240,92 @@ func assertDirentInos(t *testing.T, dir string) {
 		}
 
 		assert.Equal(t, st.Ino, entry.Ino)
+	}
+}
+
+// assertReadOnlyDirectIO verifies O_RDONLY|O_DIRECT reads through o against
+// want at offsets (warm and after drop_caches) without copying up into o.upper.
+// When allowCompressedEINVAL is true (kernel z_erofs compressed lower), EINVAL
+// is accepted only if o.lowers[0] itself returns EINVAL.
+func (o *overlayMount) assertReadOnlyDirectIO(
+	t *testing.T,
+	relPath string,
+	want []byte,
+	offsets []int,
+	allowCompressedEINVAL bool,
+) {
+	t.Helper()
+	buf := fstest.AlignedBuffer(t, 16*1024)
+	fd, err := unix.Open(filepath.Join(o.merged, relPath), unix.O_RDONLY|unix.O_DIRECT|unix.O_CLOEXEC, 0)
+	if allowCompressedEINVAL && errors.Is(err, unix.EINVAL) {
+		probeFD, perr := unix.Open(filepath.Join(o.lowers[0], relPath), unix.O_RDONLY|unix.O_DIRECT|unix.O_CLOEXEC, 0)
+		if probeFD >= 0 {
+			_ = unix.Close(probeFD)
+		}
+		assert.ErrorIs(t, perr, unix.EINVAL)
+		_, stErr := os.Lstat(filepath.Join(o.upper, relPath))
+		assert.ErrorIs(t, stErr, os.ErrNotExist, "%s should remain uncopied in lowerdir", relPath)
+		return
+	}
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, unix.Close(fd)) }()
+
+	for _, pass := range []string{"warm", "after-drop-caches"} {
+		if pass == "after-drop-caches" {
+			fstest.DropCaches(t, "3")
+		}
+		for _, off := range offsets {
+			n, rerr := unix.Pread(fd, buf, int64(off))
+			require.NoError(t, rerr, "%s (%s) at off %d", relPath, pass, off)
+			require.Equal(t, len(buf), n)
+			assert.True(t, bytes.Equal(want[off:off+n], buf[:n]), "%s (%s) mismatch at off %d", relPath, pass, off)
+		}
+	}
+
+	_, stErr := os.Lstat(filepath.Join(o.upper, relPath))
+	assert.ErrorIs(t, stErr, os.ErrNotExist, "O_RDONLY|O_DIRECT must not copy up %s", relPath)
+}
+
+// copyFileRange copies size bytes from srcPath to dstPath via copy_file_range.
+// Returns false if the kernel returns EXDEV on the first cross-sb call.
+func copyFileRange(t testing.TB, srcPath, dstPath string, size int) bool {
+	t.Helper()
+	srcFD, err := unix.Open(srcPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, unix.Close(srcFD)) }()
+
+	dstFD, err := unix.Open(dstPath, unix.O_RDWR|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC, 0o644)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, unix.Close(dstFD)) }()
+
+	var roff, woff int64
+	for roff < int64(size) {
+		n, cerr := unix.CopyFileRange(srcFD, &roff, dstFD, &woff, size-int(roff), 0)
+		if roff == 0 && errors.Is(cerr, unix.EXDEV) {
+			return false
+		}
+		require.NoError(t, cerr)
+		require.Positive(t, n)
+	}
+
+	return true
+}
+
+func sendfileRange(t testing.TB, srcPath, dstPath string, off int64, size int) {
+	t.Helper()
+	srcFD, err := unix.Open(srcPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, unix.Close(srcFD)) }()
+
+	dstFD, err := unix.Open(dstPath, unix.O_RDWR|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC, 0o644)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, unix.Close(dstFD)) }()
+
+	for rem := size; rem > 0; {
+		n, serr := unix.Sendfile(dstFD, srcFD, &off, rem)
+		require.NoError(t, serr)
+		require.Positive(t, n)
+		rem -= n
 	}
 }
 

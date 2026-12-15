@@ -29,6 +29,13 @@ pub struct RawDirEntry {
     pub name: Vec<u8>,
 }
 
+impl RawDirEntry {
+    /// Returns whether this entry is `.` or `..`.
+    pub fn is_dot(&self) -> bool {
+        self.name == b"." || self.name == b".."
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RawBlobInfo {
     /// 1-based index of the blob in the bootstrap device table.

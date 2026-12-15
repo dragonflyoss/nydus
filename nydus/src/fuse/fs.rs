@@ -15,13 +15,19 @@ use fuser::{
 
 use nydus_format::erofs::{
     ErofsInode, XattrEntry, EROFS_FT_BLKDEV, EROFS_FT_CHRDEV, EROFS_FT_DIR, EROFS_FT_FIFO,
-    EROFS_FT_REG_FILE, EROFS_FT_SOCK, EROFS_FT_SYMLINK, EROFS_UUID_SIZE,
+    EROFS_FT_REG_FILE, EROFS_FT_SOCK, EROFS_FT_SYMLINK, EROFS_INODE_COMPRESSED_FULL,
+    EROFS_UUID_SIZE,
 };
 use nydus_telemetry::metrics;
 
 use nydus_core::ErofsReader;
 
 const FUSE_ROOT_ID: u64 = 1;
+
+/// Synthetic FUSE inode number for `nid == 0` when `root_nid != 0`, avoiding
+/// collision with `FUSE_ROOT_ID` while keeping `nid + 1` for all other nids.
+const NID_ZERO_INO: u64 = u64::MAX;
+
 const EROFS_FUSE_TIMEOUT: Duration = Duration::from_secs(86400 * 365 * 10);
 
 /// Longest name EROFS can encode, reported through statfs and enforced in
@@ -43,6 +49,7 @@ pub struct ErofsFs {
     no_opendir: AtomicBool,
     no_xattr: bool,
     inode_generation: Generation,
+    total_blocks: u64,
 }
 
 impl ErofsFs {
@@ -50,11 +57,17 @@ impl ErofsFs {
         let sb = reader.superblock();
         let root_nid = sb.root_nid();
         let inode_generation = Generation(u64::from(derive_inode_generation(&sb.uuid)));
+        let total_blocks = reader
+            .blob_infos()?
+            .iter()
+            .fold(sb.blocks(), |acc, info| acc.saturating_add(info.blocks));
+
         let root = reader.inode(root_nid)?;
         let no_xattr = reader
             .read_xattrs(root_nid, &root)?
             .iter()
             .any(|entry| entry.is_nydus_no_xattr() && entry.value == b"1");
+
         Ok(Self {
             metrics: reader.metrics().clone(),
             reader,
@@ -63,6 +76,7 @@ impl ErofsFs {
             no_opendir: AtomicBool::new(false),
             no_xattr,
             inode_generation,
+            total_blocks,
         })
     }
 
@@ -91,16 +105,22 @@ impl ErofsFs {
     }
 
     fn ino_to_nid(&self, ino: u64) -> u64 {
+        let root_nid = self.reader.superblock().root_nid();
         if ino == FUSE_ROOT_ID {
-            self.reader.superblock().root_nid()
+            root_nid
+        } else if ino == NID_ZERO_INO && root_nid != 0 {
+            0
         } else {
-            ino - FUSE_ROOT_ID
+            ino.saturating_sub(FUSE_ROOT_ID)
         }
     }
 
     fn nid_to_ino(&self, nid: u64) -> u64 {
-        if nid == self.reader.superblock().root_nid() {
+        let root_nid = self.reader.superblock().root_nid();
+        if nid == root_nid {
             FUSE_ROOT_ID
+        } else if nid == 0 {
+            NID_ZERO_INO
         } else {
             // A nid no inode can have, from a damaged dirent, must not wrap.
             nid.saturating_add(FUSE_ROOT_ID)
@@ -114,12 +134,20 @@ impl ErofsFs {
         let mtime_secs = inode.mtime(sb.epoch());
         let mtime_nsec = inode.mtime_nsec(sb.fixed_nsec());
         let size = inode.size();
-        // Multiply last so that no `i_size` overflows.
-        let blocks = size.div_ceil(block_size) * (block_size / 512);
-        let time = erofs_time(mtime_secs, mtime_nsec);
-
         let mode = inode.mode() as u32;
         let kind = mode_to_kind(mode);
+        // Multiply last so that no `i_size` overflows. For z_erofs compressed
+        // regular files, match the kernel EROFS driver (`fs/erofs/inode.c`)
+        // which reports compressed block count (`i_u`) scaled to 512B sectors.
+        let data_blocks = if inode.data_layout() == EROFS_INODE_COMPRESSED_FULL
+            && (mode & libc::S_IFMT) == libc::S_IFREG
+        {
+            u64::from(inode.i_u())
+        } else {
+            size.div_ceil(block_size)
+        };
+        let blocks = data_blocks * (block_size / 512);
+        let time = erofs_time(mtime_secs, mtime_nsec);
         let rdev =
             if (mode & libc::S_IFMT) == libc::S_IFCHR || (mode & libc::S_IFMT) == libc::S_IFBLK {
                 inode.rdev()
@@ -188,6 +216,10 @@ impl ErofsFs {
         let nid = self.ino_to_nid(ino.0);
         let vi = self.reader.inode(nid)?;
         self.reader.for_each_dir_entry_from(nid, &vi, offset, cb)
+    }
+
+    fn should_hide_xattr(ino: u64, entry: &XattrEntry) -> bool {
+        (ino == FUSE_ROOT_ID && entry.is_nydus()) || entry.is_nydus_merge()
     }
 }
 
@@ -293,10 +325,6 @@ fn erofs_ft_to_kind(ft: u8) -> FileType {
     }
 }
 
-fn should_hide_xattr(ino: u64, entry: &XattrEntry) -> bool {
-    (ino == FUSE_ROOT_ID && entry.is_nydus()) || entry.is_nydus_dir_implicit()
-}
-
 /// Derives a deterministic 32-bit FUSE inode generation from the EROFS
 /// superblock UUID.
 ///
@@ -332,6 +360,9 @@ impl Filesystem for ErofsFs {
         // Let the kernel resolve the file handle of an inode it evicted, by
         // looking up "." on it.
         let _ = config.add_capabilities(InitFlags::FUSE_EXPORT_SUPPORT);
+        // Allow idmapped mounts (mount_setattr MOUNT_ATTR_IDMAP) on this
+        // read-only DefaultPermissions + allow_other filesystem.
+        let _ = config.add_capabilities(InitFlags::FUSE_ALLOW_IDMAP);
         // Let the kernel enforce POSIX ACL xattrs served by getxattr when
         // xattrs are enabled.
         if !self.no_xattr {
@@ -643,7 +674,7 @@ impl Filesystem for ErofsFs {
         let sb = self.reader.superblock();
         let block_size = 1u64 << sb.blkszbits;
         reply.statfs(
-            sb.blocks(),
+            self.total_blocks,
             0,
             0,
             sb.inos(),
@@ -698,9 +729,9 @@ impl Filesystem for ErofsFs {
                 return;
             }
         };
-        let found = xattrs
-            .iter()
-            .find(|entry| entry.name() == name.as_bytes() && !should_hide_xattr(ino.0, entry));
+        let found = xattrs.iter().find(|entry| {
+            entry.name() == name.as_bytes() && !Self::should_hide_xattr(ino.0, entry)
+        });
         if let Some(entry) = found {
             if size == 0 {
                 reply.size(entry.value.len() as u32);
@@ -721,10 +752,20 @@ impl Filesystem for ErofsFs {
 
     fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
         let mut m = FsOpMetric::new(&self.metrics.fs, metrics::FsOp::Listxattr);
+
         if self.no_xattr {
-            reply.error(Errno::ENOSYS);
+            // Return an empty xattr list rather than ENOSYS/EOPNOTSUPP so
+            // tools (`tar --xattrs`, `rsync -X`, `getfattr`) and OverlayFS
+            // lower-only paths match kernel EROFS semantics, while `getxattr`
+            // keeps the zero-round-trip ENOSYS fast path on hot paths.
+            if size == 0 {
+                reply.size(0);
+            } else {
+                reply.data(&[]);
+            }
             return;
         }
+
         let nid = self.ino_to_nid(ino.0);
         let vi = match self.reader.inode(nid) {
             Ok(vi) => vi,
@@ -734,6 +775,7 @@ impl Filesystem for ErofsFs {
                 return;
             }
         };
+
         let xattrs = match self.reader.read_xattrs(nid, &vi) {
             Ok(x) => x,
             Err(err) => {
@@ -746,7 +788,7 @@ impl Filesystem for ErofsFs {
         // Build null-separated list of xattr names
         let mut names_buf: Vec<u8> = Vec::new();
         for entry in &xattrs {
-            if should_hide_xattr(ino.0, entry) {
+            if Self::should_hide_xattr(ino.0, entry) {
                 continue;
             }
             names_buf.extend_from_slice(&entry.name());
@@ -835,8 +877,47 @@ mod tests {
             assert_eq!(filesystem.no_xattr, expected);
         }
         let marker = XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"1");
-        assert!(should_hide_xattr(FUSE_ROOT_ID, &marker));
-        assert!(!should_hide_xattr(FUSE_ROOT_ID + 1, &marker));
+        assert!(ErofsFs::should_hide_xattr(FUSE_ROOT_ID, &marker));
+        assert!(!ErofsFs::should_hide_xattr(FUSE_ROOT_ID + 1, &marker));
+
+        let merge_hint =
+            XattrEntry::new_nydus(nydus_format::erofs::NYDUS_XATTR_MERGE_DIR_IMPLICIT, b"1");
+        assert!(ErofsFs::should_hide_xattr(FUSE_ROOT_ID, &merge_hint));
+        assert!(ErofsFs::should_hide_xattr(FUSE_ROOT_ID + 1, &merge_hint));
+    }
+
+    #[test]
+    fn total_blocks_and_nid_zero_mapping_handle_device_slots() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("child"), b"").unwrap();
+        let mut writer = crate::build::plain_blob_writer(
+            fs::File::create(directory.path().join("data")).unwrap(),
+            EROFS_BLOCK_SIZE,
+        );
+        let mut inodes =
+            build_tree(&source, &mut writer, EROFS_BLOCK_SIZE, &HashSet::new()).unwrap();
+        writer.finish().unwrap();
+        resolve_chunk_addrs(&mut inodes, &writer).unwrap();
+
+        let bootstrap = directory.path().join("bootstrap");
+        let slot = nydus_format::erofs::ErofsDeviceSlot::with_blob_id(123, &[0x55; 32]).unwrap();
+        let bytes = BootstrapBuilder::new(&mut inodes)
+            .device_slots(&[slot])
+            .build()
+            .unwrap();
+        fs::write(&bootstrap, bytes).unwrap();
+        let reader = Arc::new(ErofsReader::open_metadata_only(&bootstrap).unwrap());
+        let expected_blocks = reader.superblock().blocks() + 123;
+        let filesystem = ErofsFs::new(reader).unwrap();
+
+        assert_eq!(filesystem.total_blocks, expected_blocks);
+        if filesystem.reader.superblock().root_nid() != 0 {
+            assert_eq!(filesystem.nid_to_ino(0), NID_ZERO_INO);
+            assert_eq!(filesystem.ino_to_nid(NID_ZERO_INO), 0);
+        }
+        assert_eq!(filesystem.ino_to_nid(0), 0);
     }
 
     #[test]

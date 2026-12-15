@@ -3,6 +3,9 @@ package nydusify
 import (
 	"archive/tar"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -129,6 +132,15 @@ func (r ref) pull(t testing.TB, want []fstest.Entry) fixture.Image {
 
 func bootstrapEntries(t testing.TB, img v1.Image) map[string][]byte {
 	t.Helper()
+	entries, _ := inspectBootstrapTar(t, img)
+
+	return entries
+}
+
+// inspectBootstrapTar reads the bootstrap layer tar, asserting unique entry
+// names and returning its contents alongside the recomputed uncompressed SHA-256.
+func inspectBootstrapTar(t testing.TB, img v1.Image) (map[string][]byte, v1.Hash) {
+	t.Helper()
 	layers, err := img.Layers()
 	if !assert.NoError(t, err) {
 		t.FailNow()
@@ -141,33 +153,43 @@ func bootstrapEntries(t testing.TB, img v1.Image) map[string][]byte {
 	if !assert.NoError(t, err) {
 		t.FailNow()
 	}
-
 	defer func() { assert.NoError(t, r.Close()) }()
+
 	gz, err := gzip.NewReader(r)
 	if !assert.NoError(t, err) {
 		t.FailNow()
 	}
-
 	defer func() { assert.NoError(t, gz.Close()) }()
-	tr := tar.NewReader(gz)
+
+	h := sha256.New()
+	stream := io.TeeReader(gz, h)
+	tr := tar.NewReader(stream)
 	entries := map[string][]byte{}
 
 	for {
-		h, err := tr.Next()
-		if err == io.EOF {
-			return entries
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
 		}
 		if !assert.NoError(t, err) {
 			t.FailNow()
 		}
 
+		assert.NotContains(t, entries, hdr.Name, "duplicate entry %q in bootstrap tar", hdr.Name)
 		data, err := io.ReadAll(tr)
 		if !assert.NoError(t, err) {
 			t.FailNow()
 		}
 
-		entries[h.Name] = data
+		entries[hdr.Name] = data
 	}
+
+	// Drain trailing tar EOF padding so the digest covers every uncompressed byte.
+	if _, err := io.Copy(io.Discard, stream); !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
+	return entries, v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(h.Sum(nil))}
 }
 
 func writeFile(t testing.TB, r io.ReadCloser, dst string) {
