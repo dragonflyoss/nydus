@@ -28,6 +28,7 @@ func TestFstestsReadOnlyLower(t *testing.T) {
 		t.Run(lower.name, func(t *testing.T) {
 			t.Parallel()
 			lower.require(t)
+			lower.guardDropCaches(t)
 			t.Run("overlay002", func(t *testing.T) { fstestsPwriteFsync(t, lower) })
 			t.Run("overlay003", func(t *testing.T) { fstestsWhiteoutAliases(t, lower) })
 			t.Run("overlay004", func(t *testing.T) { fstestsModeOnlyCopyUp(t, lower) })
