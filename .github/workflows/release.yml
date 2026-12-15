@@ -23,22 +23,34 @@ env:
 
 jobs:
   build-binaries:
-    name: Build binaries (${{ matrix.arch }})
+    name: Build binaries (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: amd64
-            runner: ubuntu-24.04
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            arch: amd64
+          - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: arm64
+          - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
+            arch: arm64
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+          cache-on-failure: true
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -46,10 +58,10 @@ jobs:
           toolchain: 1.88.0
           targets: ${{ matrix.target }}
 
-      - name: Setup Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install cross-compilation tools
+        uses: taiki-e/setup-cross-toolchain-action@0375eb1d01bea430aa3202965839a7092960a23b # v1.43.1
         with:
-          cache-on-failure: true
+          target: ${{ matrix.target }}
 
       - name: Install protoc
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
@@ -64,16 +76,7 @@ jobs:
             nydusify/go.sum
             nydus-snapshotter/go.sum
 
-      - name: Install musl toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools musl-dev pkg-config perl make file
-
       - name: Build nydus
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           cargo build --locked -p nydus --release \
             --target ${{ matrix.target }} \
@@ -96,22 +99,26 @@ jobs:
         run: make build-snapshotter VERSION="${RELEASE_TAG}"
 
       - name: Package release tarball
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          mkdir nydus-static
-          cp target/${{ matrix.target }}/release/nydus nydusify/nydusify nydus-snapshotter/bin/nydus-snapshotter config/registry.example.yaml nydus-static/
-          for bin in nydus-static/nydus nydus-static/nydusify nydus-static/nydus-snapshotter; do
-            file "${bin}" | grep -Eq 'statically linked|static-pie linked'
-            "./${bin}" --help > /dev/null
+          dirname="nydus-${RELEASE_TAG}-${TARGET}"
+          mkdir "${dirname}"
+          cp "target/${TARGET}/release/nydus" nydusify/nydusify nydus-snapshotter/bin/nydus-snapshotter config/registry.example.yaml "${dirname}/"
+          for bin in nydus nydusify nydus-snapshotter; do
+            if [[ "${TARGET}" == *-musl ]]; then
+              file "${dirname}/${bin}" | grep -Eq 'statically linked|static-pie linked'
+            fi
+            "./${dirname}/${bin}" --help > /dev/null
           done
-          tarball="nydus-static-${RELEASE_TAG}-linux-${{ matrix.arch }}.tgz"
-          tar cf - nydus-static | gzip > "${tarball}"
-          sha256sum "${tarball}" > "${tarball}.sha256sum"
-          echo "tarball=${tarball}" >> "${GITHUB_ENV}"
+          tar -czf "${dirname}.tar.gz" "${dirname}"
+          sha256sum "${dirname}.tar.gz" > "${dirname}.tar.gz.sha256sum"
+          echo "tarball=${dirname}.tar.gz" >> "${GITHUB_ENV}"
 
       - name: Upload release tarball
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: nydus-release-tarball-linux-${{ matrix.arch }}
+          name: nydus-release-tarball-${{ matrix.target }}
           path: |
             ${{ env.tarball }}
             ${{ env.tarball }}.sha256sum
@@ -140,7 +147,7 @@ jobs:
           body: |
             ## Downloads
 
-            - **GitHub**: see **Assets** below (`nydus`, `nydusify`, `nydus-snapshotter` static binaries)
+            - **GitHub**: see **Assets** below, `*-unknown-linux-musl` (static) and `*-unknown-linux-gnu` (glibc, built on Ubuntu 24.04)
             - **Mirror**: [npmmirror](https://registry.npmmirror.com/binary.html?path=nydus/${{ github.ref_name }}/) (synced within a few hours)
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') }}
