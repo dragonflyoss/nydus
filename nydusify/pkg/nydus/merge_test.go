@@ -213,15 +213,12 @@ func TestMerge(t *testing.T) {
 		{
 			name: "merge repeated chunked layer A -> whiteout -> A",
 			layers: func(t *testing.T, workDir string) ([]Layer, map[string][]byte) {
-				writeFile := func(name, content string) func(string) {
-					return func(dir string) {
-						if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
-							t.Fatal(err)
-						}
-					}
-				}
-				layerA, metaA := mockLayer(t, workDir, "zstd", writeFile("keep.txt", "restored payload"))
-				layerWh, metaWh := mockLayer(t, workDir, "zstd", writeFile(".wh.keep.txt", ""))
+				layerA, metaA := mockLayer(t, workDir, "zstd", func(dir string) {
+					assert.NoError(t, os.WriteFile(filepath.Join(dir, "keep.txt"), []byte("restored payload"), 0o644))
+				})
+				layerWh, metaWh := mockLayer(t, workDir, "zstd", func(dir string) {
+					assert.NoError(t, os.WriteFile(filepath.Join(dir, ".wh.keep.txt"), nil, 0o644))
+				})
 
 				metas := map[string][]byte{}
 				if len(metaA) > 0 {

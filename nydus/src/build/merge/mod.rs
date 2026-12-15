@@ -18,7 +18,9 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use nydus_core::build::bootstrap::{place_z_device_slots, BootstrapBuilder, ZRelocation};
+use nydus_core::build::bootstrap::{
+    fit_z_devices_past_bootstrap, place_z_device_slots, BootstrapBuilder, ZRelocation,
+};
 use nydus_core::build::inode::{
     choose_epoch, flatten_tree, packed_inode, set_root_prefetch_blobs_xattr,
 };
@@ -37,6 +39,57 @@ fn release_freed_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::malloc_trim(0);
+    }
+}
+
+/// Deduplicated EROFS device table accumulated across merged chunk-based layers.
+#[derive(Default)]
+struct DeviceTable {
+    slots: Vec<ErofsDeviceSlot>,
+    indexes: HashMap<[u8; EROFS_BLOB_ID_SIZE], u16>,
+}
+
+impl DeviceTable {
+    /// Registers the single external blob of `reader` under its full-blob
+    /// `source_blob_id` and returns the local-to-global device-index map.
+    fn register(
+        &mut self,
+        reader: &ErofsReader,
+        source_blob_id: [u8; EROFS_BLOB_ID_SIZE],
+    ) -> Result<HashMap<u16, u16>> {
+        let infos = reader.blob_infos()?;
+        let [info] = infos else {
+            return Err(if infos.is_empty() {
+                Error::InvalidImage("merge source does not contain an external blob".to_string())
+            } else {
+                Error::Unsupported(
+                    "merge source currently supports exactly one external blob".to_string(),
+                )
+            });
+        };
+
+        // Store the full-blob digest (the merge source file name) rather than the
+        // embedded data digest so registry backends address the blob consistently.
+        let global_blob_index = if let Some(&existing) = self.indexes.get(&source_blob_id) {
+            existing
+        } else {
+            let next = u16::try_from(self.slots.len())
+                .ok()
+                .and_then(|count| count.checked_add(1))
+                .ok_or_else(|| Error::Overflow("merge device count exceeds u16".to_string()))?;
+            self.slots
+                .push(ErofsDeviceSlot::with_blob_id(info.blocks, &source_blob_id)?);
+            self.indexes.insert(source_blob_id, next);
+            next
+        };
+
+        let mut device_id_map = HashMap::with_capacity(1);
+        device_id_map.insert(info.blob_index, global_blob_index);
+        Ok(device_id_map)
+    }
+
+    fn slots(&self) -> &[ErofsDeviceSlot] {
+        &self.slots
     }
 }
 
@@ -126,26 +179,31 @@ pub fn merge_image(
         return Ok(ChunkDedupStats::default());
     }
 
-    let mut device_slots = Vec::new();
-    let mut blob_indexes = HashMap::new();
+    let mut device_table = DeviceTable::default();
     let mut layers = Vec::with_capacity(sources.len());
     let mut deduplicator = ChunkDeduplicator::default();
 
     for (layer_id, (source, reader)) in sources.iter().zip(readers).enumerate() {
-        let source_blob_id = parse_source_blob_id(source)
-            .with_context(|| format!("invalid merge source: {}", source.display()))?;
-        let footer = validate_single_layer_blob_source(source, &reader)?;
-        let is_empty_raw_device = footer.is_raw_device() && reader.blob_infos()?[0].blocks == 0;
+        let source_blob_id = BlobId::from_file_name(source)
+            .with_context(|| format!("invalid merge source: {}", source.display()))?
+            .into_bytes();
+        let footer = BlobFooter::from_blob_path(source).with_context(|| {
+            format!(
+                "merge source must be a full blob file: {}",
+                source.display()
+            )
+        })?;
+        let [blob_info] = reader.blob_infos()? else {
+            return Err(Error::InvalidImage(
+                "merge source must contain exactly one external blob".to_string(),
+            ));
+        };
+        let is_empty_raw_device = footer.is_raw_device() && blob_info.blocks == 0;
 
         let (device_id_map, deduplicated_chunks) = if is_empty_raw_device {
             (HashMap::new(), HashMap::new())
         } else {
-            let device_id_map = register_blobs(
-                &reader,
-                source_blob_id,
-                &mut device_slots,
-                &mut blob_indexes,
-            )?;
+            let device_id_map = device_table.register(&reader, source_blob_id)?;
 
             let deduplicated_chunks = match BlobMetadata::from_blob_path(source)
                 .with_context(|| format!("failed to load blob meta: {}", source.display()))?
@@ -178,14 +236,14 @@ pub fn merge_image(
     release_freed_heap();
 
     let epoch = choose_epoch(&inodes);
-    let blob_count = u16::try_from(device_slots.len())
+    let blob_count = u16::try_from(device_table.slots().len())
         .map_err(|err| Error::Overflow(format!("device slot count exceeds u16: {err}")))?;
     let prefetch_blob_indexes: Vec<u16> = (1..=blob_count).collect();
     set_root_prefetch_blobs_xattr(&mut inodes[0], &prefetch_blob_indexes)?;
 
     BootstrapBuilder::new(&mut inodes)
         .epoch(epoch)
-        .device_slots(&device_slots)
+        .device_slots(device_table.slots())
         .flattened()
         .write_to(writer)?;
     Ok(deduplicator.stats)
@@ -301,14 +359,13 @@ pub(crate) fn rewrite_bootstrap_with_ondemand_blob(
             .ok_or_else(|| Error::Overflow("z device byte range overflow".to_string()))?;
 
         place_z_device_slots(&mut device_slots[blob_infos.len()..], end_bytes)?;
+        fit_z_devices_past_bootstrap(&mut inodes, epoch, &mut device_slots)?;
 
-        return z_erofs::build_z_bootstrap(
-            &mut inodes,
-            epoch,
-            &mut device_slots,
-            cfgs,
-            packed_index,
-        );
+        return BootstrapBuilder::new(&mut inodes)
+            .epoch(epoch)
+            .device_slots(&device_slots)
+            .z_erofs(cfgs, packed_index)
+            .build();
     }
 
     BootstrapBuilder::new(&mut inodes)
@@ -316,66 +373,4 @@ pub(crate) fn rewrite_bootstrap_with_ondemand_blob(
         .device_slots(&device_slots)
         .flattened()
         .build()
-}
-
-fn register_blobs(
-    reader: &ErofsReader,
-    source_blob_id: [u8; EROFS_BLOB_ID_SIZE],
-    device_slots: &mut Vec<ErofsDeviceSlot>,
-    blob_indexes: &mut HashMap<[u8; EROFS_BLOB_ID_SIZE], u16>,
-) -> Result<HashMap<u16, u16>> {
-    let infos = reader.blob_infos()?;
-    let [info] = infos else {
-        return Err(if infos.is_empty() {
-            Error::InvalidImage("merge source does not contain an external blob".to_string())
-        } else {
-            Error::Unsupported(
-                "merge source currently supports exactly one external blob".to_string(),
-            )
-        });
-    };
-
-    // Store the full-blob digest (the merge source file name) rather than the
-    // embedded data digest so registry backends address the blob consistently.
-    let global_blob_index = if let Some(&existing) = blob_indexes.get(&source_blob_id) {
-        existing
-    } else {
-        let next = u16::try_from(device_slots.len())
-            .ok()
-            .and_then(|count| count.checked_add(1))
-            .ok_or_else(|| Error::Overflow("merge device count exceeds u16".to_string()))?;
-        device_slots.push(ErofsDeviceSlot::with_blob_id(info.blocks, &source_blob_id)?);
-        blob_indexes.insert(source_blob_id, next);
-        next
-    };
-
-    let mut device_id_map = HashMap::with_capacity(1);
-    device_id_map.insert(info.blob_index, global_blob_index);
-    Ok(device_id_map)
-}
-
-fn parse_source_blob_id(path: &Path) -> Result<[u8; EROFS_BLOB_ID_SIZE]> {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            Error::InvalidParameter(
-                "merge source file name must be valid UTF-8 sha256 hex".to_string(),
-            )
-        })?;
-    file_name
-        .parse::<BlobId>()
-        .map(BlobId::into_bytes)
-        .context("merge source file name must be a sha256 hex string")
-}
-
-fn validate_single_layer_blob_source(path: &Path, reader: &ErofsReader) -> Result<BlobFooter> {
-    let footer = BlobFooter::from_blob_path(path)
-        .with_context(|| format!("merge source must be a full blob file: {}", path.display()))?;
-    if reader.blob_infos()?.len() != 1 {
-        return Err(Error::InvalidImage(
-            "merge source must contain exactly one external blob".to_string(),
-        ));
-    }
-    Ok(footer)
 }

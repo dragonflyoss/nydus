@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
@@ -342,72 +343,51 @@ func runOverlayCopyUp(t *testing.T, lower overlayLower) {
 		fstest.DropCaches(t, "3")
 
 		f, err := os.Open(mp)
-		if !assert.NoError(t, err) {
-			t.FailNow()
-		}
-
+		require.NoError(t, err)
 		defer func() { _ = f.Close() }()
 
 		fi, err := f.Stat()
-		if !assert.NoError(t, err) {
-			t.FailNow()
-		}
-
+		require.NoError(t, err)
 		assert.Equal(t, totalSize+1, fi.Size())
 
-		checkAt := func(off int64, want []byte) {
-			buf := make([]byte, len(want))
-			_, rerr := f.ReadAt(buf, off)
-			if !assert.NoError(t, rerr) {
-				t.FailNow()
-			}
-
-			assert.Equal(t, want, buf)
-		}
-
-		checkAt(0, []byte("HEAD64M"))
-		checkAt(16<<20, make([]byte, 4096))
-		checkAt(32<<20, []byte("MID32M"))
-		checkAt(totalSize-7, []byte("TAIL64M!"))
-
-		// Stream-verify EVERY byte of the 64 MiB sparse file so both 32 MiB
+		// Stream-verify every byte of the 64 MiB sparse file so both 32 MiB
 		// holes are confirmed all-zero rather than only sampled.
+		markers := []struct {
+			start int64
+			want  []byte
+		}{
+			{0, []byte("HEAD64M")},
+			{32 << 20, []byte("MID32M")},
+			{totalSize - 7, []byte("TAIL64M!")},
+		}
 		buf := make([]byte, 1<<20)
 		zeroBuf := make([]byte, 1<<20)
 		for off := int64(0); off < totalSize+1; off += int64(len(buf)) {
 			n := int(min(int64(len(buf)), totalSize+1-off))
-			if _, rerr := io.ReadFull(io.NewSectionReader(f, off, int64(n)), buf[:n]); !assert.NoError(t, rerr) {
-				t.FailNow()
-			}
-			// Mask out the three non-zero marker ranges before comparing against zeros.
-			checkSpan := func(start int64, want []byte) {
-				end := start + int64(len(want))
-				if end <= off || start >= off+int64(n) {
-					return
+			_, rerr := io.ReadFull(io.NewSectionReader(f, off, int64(n)), buf[:n])
+			require.NoError(t, rerr)
+			for _, m := range markers {
+				end := m.start + int64(len(m.want))
+				if end <= off || m.start >= off+int64(n) {
+					continue
 				}
-				lo := max(start, off)
+				lo := max(m.start, off)
 				hi := min(end, off+int64(n))
-				assert.Equal(t, want[lo-start:hi-start], buf[lo-off:hi-off])
+				assert.Equal(t, m.want[lo-m.start:hi-m.start], buf[lo-off:hi-off])
 				clear(buf[lo-off : hi-off])
 			}
-			checkSpan(0, []byte("HEAD64M"))
-			checkSpan(32<<20, []byte("MID32M"))
-			checkSpan(totalSize-7, []byte("TAIL64M!"))
 			assert.True(t, bytes.Equal(buf[:n], zeroBuf[:n]), "non-zero byte inside sparse hole at offset %d", off)
 		}
 
-		// Lower file must remain untouched after upper copy-up.
-		lowerFile, lerr := os.Open(filepath.Join(sparseLower, "sparse64m"))
-		if !assert.NoError(t, lerr) {
-			t.FailNow()
-		}
-		defer func() { _ = lowerFile.Close() }()
-		lfi, lerr := lowerFile.Stat()
-		if assert.NoError(t, lerr) {
+		lowerFile, err := os.Open(filepath.Join(sparseLower, "sparse64m"))
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, lowerFile.Close()) }()
+		lfi, err := lowerFile.Stat()
+		if assert.NoError(t, err) {
 			assert.Equal(t, totalSize, lfi.Size())
 		}
 		tailBuf := make([]byte, 7)
-		if _, lerr := lowerFile.ReadAt(tailBuf, totalSize-7); assert.NoError(t, lerr) {
+		if _, err := lowerFile.ReadAt(tailBuf, totalSize-7); assert.NoError(t, err) {
 			assert.Equal(t, []byte("TAIL64M"), tailBuf)
 		}
 	})
@@ -438,32 +418,20 @@ func runOverlayCopyUp(t *testing.T, lower overlayLower) {
 			{name: "over_4g", size: fourGiB + 4096, midOff: fourGiB - 4},
 		}
 
-		workDir := filepath.Join(env.WorkDir(t), "ov_4g_copyup")
-		srcDir := filepath.Join(workDir, "src")
-		if !assert.NoError(t, os.MkdirAll(srcDir, 0o755)) {
-			t.FailNow()
-		}
-		for _, tc := range cases {
-			p := filepath.Join(srcDir, tc.name)
-			f, err := os.Create(p)
-			if !assert.NoError(t, err) {
-				t.FailNow()
+		_, bigLower := lower.buildWith(t, "ov_4g_copyup", "erofs-none", func(srcDir string) {
+			for _, tc := range cases {
+				f, err := os.Create(filepath.Join(srcDir, tc.name))
+				require.NoError(t, err)
+				_, err = f.WriteAt([]byte("HEAD4G!!"), 0)
+				require.NoError(t, err)
+				_, err = f.WriteAt([]byte("MID4G!!!"), tc.midOff)
+				require.NoError(t, err)
+				_, err = f.WriteAt([]byte("TAIL4G!!"), tc.size-8)
+				require.NoError(t, err)
+				require.NoError(t, f.Truncate(tc.size))
+				require.NoError(t, f.Close())
 			}
-			if _, err = f.WriteAt([]byte("HEAD4G!!"), 0); !assert.NoError(t, err) {
-				t.FailNow()
-			}
-			if _, err = f.WriteAt([]byte("MID4G!!!"), tc.midOff); !assert.NoError(t, err) {
-				t.FailNow()
-			}
-			if _, err = f.WriteAt([]byte("TAIL4G!!"), tc.size-8); !assert.NoError(t, err) {
-				t.FailNow()
-			}
-			if !assert.NoError(t, f.Truncate(tc.size)) || !assert.NoError(t, f.Close()) {
-				t.FailNow()
-			}
-		}
-		img := fixture.BuildImage(t, workDir, srcDir, fixture.MustLayout(t, "erofs-none"))
-		bigLower := lower.mount(t, img)
+		})
 
 		// Copy up each size sequentially and remove the upper copy immediately
 		// after verification so peak upper disk usage stays bounded to ~4 GiB.
@@ -474,31 +442,30 @@ func runOverlayCopyUp(t *testing.T, lower overlayLower) {
 			fstest.DropCaches(t, "3")
 
 			f, err := os.Open(mp)
-			if !assert.NoError(t, err) {
-				t.FailNow()
-			}
+			require.NoError(t, err)
 			fi, err := f.Stat()
 			if assert.NoError(t, err) {
 				assert.Equal(t, tc.size+1, fi.Size(), tc.name)
 			}
-			checkAt := func(off int64, want []byte) {
-				buf := make([]byte, len(want))
-				_, rerr := f.ReadAt(buf, off)
-				if assert.NoError(t, rerr, "%s@%d", tc.name, off) {
-					assert.Equal(t, want, buf, "%s@%d", tc.name, off)
+			for _, check := range []struct {
+				off  int64
+				want []byte
+			}{
+				{0, []byte("HEAD4G!!")},
+				{1 << 30, make([]byte, 4096)},
+				{tc.midOff, []byte("MID4G!!!")},
+				{tc.size - 8, []byte("TAIL4G!!!")},
+			} {
+				buf := make([]byte, len(check.want))
+				if _, rerr := f.ReadAt(buf, check.off); assert.NoError(t, rerr, "%s@%d", tc.name, check.off) {
+					assert.Equal(t, check.want, buf, "%s@%d", tc.name, check.off)
 				}
 			}
-			checkAt(0, []byte("HEAD4G!!"))
-			checkAt(1<<30, make([]byte, 4096))
-			checkAt(tc.midOff, []byte("MID4G!!!"))
-			checkAt(tc.size-8, []byte("TAIL4G!!!"))
 			assert.NoError(t, f.Close())
 
-			// Confirm the lower file is untouched.
-			lf, lerr := os.Open(filepath.Join(bigLower, tc.name))
-			if assert.NoError(t, lerr) {
-				lfi, serr := lf.Stat()
-				if assert.NoError(t, serr) {
+			lf, err := os.Open(filepath.Join(bigLower, tc.name))
+			if assert.NoError(t, err) {
+				if lfi, serr := lf.Stat(); assert.NoError(t, serr) {
 					assert.Equal(t, tc.size, lfi.Size(), tc.name)
 				}
 				tail := make([]byte, 8)
@@ -508,7 +475,6 @@ func runOverlayCopyUp(t *testing.T, lower overlayLower) {
 				assert.NoError(t, lf.Close())
 			}
 
-			// Reclaim upper file space before copying up the next 4 GiB file.
 			mount.Unmount(ov.merged)
 			_ = os.Remove(filepath.Join(ov.upper, tc.name))
 		}
@@ -576,6 +542,7 @@ func runOverlayCopyUp(t *testing.T, lower overlayLower) {
 		t.Parallel()
 		ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=off")
 		p := filepath.Join(ov.merged, "acl_enforce")
+		inherited := filepath.Join(ov.merged, "acl_def_dir", "child")
 
 		// Before copy-up: UID 10001 is granted read by lower POSIX ACL; UID 10002 is denied.
 		assert.NoError(t, proc.RunAsFSID(t, 10001, 10001, func() error {
@@ -592,26 +559,19 @@ func runOverlayCopyUp(t *testing.T, lower overlayLower) {
 		}), unix.EACCES)
 
 		// chmod(0600) triggers copy-up and clears ACL_MASK to ---, revoking UID 10001.
-		if !assert.NoError(t, os.Chmod(p, 0o600)) {
-			t.FailNow()
+		require.NoError(t, os.Chmod(p, 0o600))
+		for pass := range 2 {
+			if pass == 1 {
+				fstest.DropCaches(t, "3")
+			}
+			assert.ErrorIs(t, proc.RunAsFSID(t, 10001, 10001, func() error {
+				_, err := os.ReadFile(p)
+				return err
+			}), unix.EACCES)
 		}
-		assert.ErrorIs(t, proc.RunAsFSID(t, 10001, 10001, func() error {
-			_, err := os.ReadFile(p)
-			return err
-		}), unix.EACCES)
 
-		fstest.DropCaches(t, "3")
-		assert.ErrorIs(t, proc.RunAsFSID(t, 10001, 10001, func() error {
-			_, err := os.ReadFile(p)
-			return err
-		}), unix.EACCES)
-
-		// New file created under lower dir with default ACL inherits u:10001 access
-		// while still denying unrelated UID 10002.
-		inherited := filepath.Join(ov.merged, "acl_def_dir", "child")
-		if !assert.NoError(t, os.WriteFile(inherited, []byte("from-default-acl"), 0o640)) {
-			t.FailNow()
-		}
+		// New file created under lower dir with default ACL inherits u:10001 access.
+		require.NoError(t, os.WriteFile(inherited, []byte("from-default-acl"), 0o640))
 		assert.NoError(t, proc.RunAsFSID(t, 10001, 10001, func() error {
 			data, err := os.ReadFile(inherited)
 			if err != nil {

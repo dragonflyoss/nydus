@@ -685,12 +685,17 @@ fn merge_accepts_full_blob_when_file_size_matches_primary_image() {
         }
         file_blocks = rebuilt_blocks;
     };
-    fs::write(&path, blob).unwrap();
+    let merge_source = dir
+        .path()
+        .join(BlobId::new([0x11; EROFS_BLOB_ID_SIZE]).to_hex());
+    fs::write(&merge_source, blob).unwrap();
 
-    let reader = ErofsReader::open_metadata_only(&path).unwrap();
+    let reader = ErofsReader::open_metadata_only(&merge_source).unwrap();
     assert_eq!(reader.superblock().blocks(), u64::from(file_blocks));
     assert!(reader.blob_infos().unwrap()[0].blocks > 0);
-    validate_single_layer_blob_source(&path, &reader).unwrap();
+    let mut merged = Vec::new();
+    merge_image(&[merge_source], WhiteoutSpec::Oci, &mut merged).unwrap();
+    assert!(!merged.is_empty());
 }
 
 #[test]
@@ -1063,18 +1068,11 @@ fn build_and_single_layer_merge_produce_identical_inodes() {
     let merge_source = dir.path().join(hex::encode(image.full_blob_digest));
     fs::rename(&blob_path, &merge_source).unwrap();
 
-    let source_blob_id = parse_source_blob_id(&merge_source).unwrap();
-    let mut device_slots = Vec::new();
-    let mut blob_indexes = HashMap::new();
+    let source_blob_id = BlobId::from_file_name(&merge_source).unwrap().into_bytes();
+    let mut device_table = DeviceTable::default();
     let reader = ErofsReader::open_metadata_only(&merge_source).unwrap();
-    validate_single_layer_blob_source(&merge_source, &reader).unwrap();
-    let local_to_global = register_blobs(
-        &reader,
-        source_blob_id,
-        &mut device_slots,
-        &mut blob_indexes,
-    )
-    .unwrap();
+    BlobFooter::from_blob_path(&merge_source).unwrap();
+    let local_to_global = device_table.register(&reader, source_blob_id).unwrap();
     let layers = [MergeLayer::new(
         0,
         reader,
@@ -1200,7 +1198,7 @@ fn build_and_single_layer_merge_produce_identical_inodes() {
     assert_eq!(directories, 3);
 
     let merged_bytes = BootstrapBuilder::new(&mut merged)
-        .device_slots(&device_slots)
+        .device_slots(device_table.slots())
         .flattened()
         .build()
         .unwrap();
@@ -1283,19 +1281,12 @@ fn merge_preserves_hardlink_groups_across_layers() {
         build_layer(&upper, "upper.blob"),
     ];
 
-    let mut device_slots = Vec::new();
-    let mut blob_indexes = HashMap::new();
+    let mut device_table = DeviceTable::default();
     let mut layers = Vec::new();
     for (layer_id, source) in sources.iter().enumerate() {
-        let source_blob_id = parse_source_blob_id(source).unwrap();
+        let source_blob_id = BlobId::from_file_name(source).unwrap().into_bytes();
         let reader = ErofsReader::open_metadata_only(source).unwrap();
-        let local_to_global = register_blobs(
-            &reader,
-            source_blob_id,
-            &mut device_slots,
-            &mut blob_indexes,
-        )
-        .unwrap();
+        let local_to_global = device_table.register(&reader, source_blob_id).unwrap();
         layers.push(MergeLayer::new(
             layer_id as u32,
             reader,

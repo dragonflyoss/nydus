@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type recordingTB struct {
@@ -47,8 +48,9 @@ func runWithRecorder(t *testing.T, fn func(tb testing.TB)) bool {
 	return rec.failed
 }
 
-func TestVerifyMountLargeFileContentMismatch(t *testing.T) {
-	t.Parallel()
+func writeLargeSparseFile(t *testing.T, dir string, tailByte byte) {
+	t.Helper()
+	require := require.New(t)
 	const (
 		fileSize  = fullReadLimit + 8192
 		tailOff   = fullReadLimit + 4096
@@ -56,52 +58,50 @@ func TestVerifyMountLargeFileContentMismatch(t *testing.T) {
 	)
 	mtime := time.Unix(1700000000, 0)
 
-	writeLarge := func(dir string, tailByte byte) {
-		path := filepath.Join(dir, "large.bin")
-		f, err := os.Create(path)
-		if !assert.NoError(t, err) {
-			t.FailNow()
-		}
-		if !assert.NoError(t, f.Truncate(fileSize)) {
-			_ = f.Close()
-			t.FailNow()
-		}
-		head := make([]byte, chunkSize)
-		head[0] = 'H'
-		if _, err := f.WriteAt(head, 0); !assert.NoError(t, err) {
-			_ = f.Close()
-			t.FailNow()
-		}
-		tail := make([]byte, chunkSize)
-		tail[0] = tailByte
-		if _, err := f.WriteAt(tail, tailOff); !assert.NoError(t, err) {
-			_ = f.Close()
-			t.FailNow()
-		}
-		if !assert.NoError(t, f.Close()) {
-			t.FailNow()
-		}
-		if !assert.NoError(t, os.Chmod(path, 0o644)) {
-			t.FailNow()
-		}
-		if !assert.NoError(t, os.Chtimes(path, mtime, mtime)) {
-			t.FailNow()
-		}
-	}
+	path := filepath.Join(dir, "large.bin")
+	f, err := os.Create(path)
+	require.NoError(err)
+	defer func() { _ = f.Close() }()
 
+	require.NoError(f.Truncate(fileSize))
+	head := make([]byte, chunkSize)
+	head[0] = 'H'
+	_, err = f.WriteAt(head, 0)
+	require.NoError(err)
+
+	tail := make([]byte, chunkSize)
+	tail[0] = tailByte
+	_, err = f.WriteAt(tail, tailOff)
+	require.NoError(err)
+
+	require.NoError(f.Close())
+	require.NoError(os.Chmod(path, 0o644))
+	require.NoError(os.Chtimes(path, mtime, mtime))
+}
+
+func TestVerifyMountLargeFileContentMismatch(t *testing.T) {
+	t.Parallel()
 	wantDir := t.TempDir()
 	gotDir := t.TempDir()
-	writeLarge(wantDir, 'A')
-	writeLarge(gotDir, 'A')
-
+	writeLargeSparseFile(t, wantDir, 'A')
 	want := ScanSource(t, wantDir)
-	assert.False(t, runWithRecorder(t, func(tb testing.TB) {
-		VerifyMount(tb, gotDir, want, CompareOptions{Nlink: true})
-	}), "identical >64MiB trees must pass VerifyMount")
 
-	// Corrupt a single byte past 64 MiB while keeping all metadata identical.
-	writeLarge(gotDir, 'B')
-	assert.True(t, runWithRecorder(t, func(tb testing.TB) {
-		VerifyMount(tb, gotDir, want, CompareOptions{Nlink: true})
-	}), "content mismatch past 64 MiB must fail VerifyMount")
+	tests := []struct {
+		name     string
+		tailByte byte
+		wantFail bool
+	}{
+		{name: "identical past 64MiB passes", tailByte: 'A', wantFail: false},
+		{name: "single byte mismatch past 64MiB fails", tailByte: 'B', wantFail: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			writeLargeSparseFile(t, gotDir, tc.tailByte)
+			failed := runWithRecorder(t, func(tb testing.TB) {
+				VerifyMount(tb, gotDir, want, CompareOptions{Nlink: true})
+			})
+			assert.Equal(t, tc.wantFail, failed)
+		})
+	}
 }

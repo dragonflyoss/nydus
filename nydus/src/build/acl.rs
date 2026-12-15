@@ -52,6 +52,62 @@ pub(super) enum PosixAccessAcl {
     Minimal,
 }
 
+impl PosixAccessAcl {
+    /// Applies Linux `posix_acl_chmod` and minimal-ACL folding to a POSIX v2 ACL payload.
+    pub(super) fn chmod(acl: &[u8], mode: u16) -> Result<Self> {
+        if acl == POSIX_ACL_V2_HEADER {
+            return Ok(Self::Minimal);
+        }
+
+        validate_v2_payload(acl)?;
+
+        let mut out = acl.to_vec();
+        let mut has_extended = false;
+        let mut user_obj = 0usize;
+        let mut group_obj = 0usize;
+        let mut other = 0usize;
+
+        for chunk in out[POSIX_ACL_V2_HEADER.len()..].chunks_exact_mut(POSIX_ACL_ENTRY_SIZE) {
+            let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
+            match tag {
+                ACL_USER_OBJ => {
+                    user_obj += 1;
+                    chunk[2..4].copy_from_slice(&((mode >> 6) & 7).to_le_bytes());
+                }
+                ACL_GROUP_OBJ => {
+                    group_obj += 1;
+                }
+                ACL_USER | ACL_GROUP => has_extended = true,
+                ACL_MASK => {
+                    has_extended = true;
+                    chunk[2..4].copy_from_slice(&((mode >> 3) & 7).to_le_bytes());
+                }
+                ACL_OTHER => {
+                    other += 1;
+                    chunk[2..4].copy_from_slice(&(mode & 7).to_le_bytes());
+                }
+                _ => {
+                    return Err(Error::InvalidParameter(format!(
+                        "unknown POSIX ACL entry tag {tag:#x}"
+                    )));
+                }
+            }
+        }
+
+        if has_extended {
+            return Ok(Self::Extended(out));
+        }
+
+        if user_obj == 1 && group_obj == 1 && other == 1 {
+            return Ok(Self::Minimal);
+        }
+
+        Err(Error::InvalidParameter(format!(
+            "malformed minimal POSIX ACL entries (user_obj={user_obj}, group_obj={group_obj}, other={other})"
+        )))
+    }
+}
+
 /// Returns whether `value` represents an explicit POSIX ACL clear (empty bytes
 /// or a 0-entry v2 header).
 pub(super) fn is_clear_value(value: &[u8]) -> bool {
@@ -85,7 +141,7 @@ pub(super) fn validate_v2_payload(value: &[u8]) -> Result<()> {
 }
 
 /// Returns the value of `system.posix_acl_access` in `xattrs` if present.
-pub(super) fn find_access_acl(xattrs: &[XattrEntry]) -> Option<&[u8]> {
+pub(super) fn find_access(xattrs: &[XattrEntry]) -> Option<&[u8]> {
     xattrs
         .iter()
         .find(|entry| entry.is_posix_acl_access())
@@ -93,7 +149,7 @@ pub(super) fn find_access_acl(xattrs: &[XattrEntry]) -> Option<&[u8]> {
 }
 
 /// Returns the value of `system.posix_acl_default` in `xattrs` if present.
-pub(super) fn find_default_acl(xattrs: &[XattrEntry]) -> Option<&[u8]> {
+pub(super) fn find_default(xattrs: &[XattrEntry]) -> Option<&[u8]> {
     xattrs
         .iter()
         .find(|entry| entry.is_posix_acl_default())
@@ -101,7 +157,7 @@ pub(super) fn find_default_acl(xattrs: &[XattrEntry]) -> Option<&[u8]> {
 }
 
 /// Returns the `trusted.nydus.merge.acl.clear` bitmask recorded in `xattrs`, or `0`.
-pub(super) fn acl_clear_mask(xattrs: &[XattrEntry]) -> u8 {
+pub(super) fn clear_mask(xattrs: &[XattrEntry]) -> u8 {
     xattrs
         .iter()
         .find_map(XattrEntry::nydus_merge_acl_clear_mask)
@@ -109,7 +165,7 @@ pub(super) fn acl_clear_mask(xattrs: &[XattrEntry]) -> u8 {
 }
 
 /// Returns the `trusted.nydus.merge.acl.inherited` bitmask recorded in `xattrs`, or `0`.
-pub(super) fn acl_inherited_mask(xattrs: &[XattrEntry]) -> u8 {
+pub(super) fn inherited_mask(xattrs: &[XattrEntry]) -> u8 {
     xattrs
         .iter()
         .find_map(XattrEntry::nydus_merge_acl_inherited_mask)
@@ -117,7 +173,7 @@ pub(super) fn acl_inherited_mask(xattrs: &[XattrEntry]) -> u8 {
 }
 
 /// Replaces or removes the `trusted.nydus.merge.acl.inherited` marker in `xattrs`.
-pub(super) fn set_acl_inherited_mask(xattrs: &mut Vec<XattrEntry>, mask: u8) {
+pub(super) fn set_inherited_mask(xattrs: &mut Vec<XattrEntry>, mask: u8) {
     xattrs.retain(|entry| entry.nydus_merge_acl_inherited_mask().is_none());
     if mask != 0 {
         xattrs.push(XattrEntry::new_nydus(
@@ -131,12 +187,12 @@ pub(super) fn set_acl_inherited_mask(xattrs: &mut Vec<XattrEntry>, mask: u8) {
 /// `system.posix_acl_access` entry in `xattrs`.
 ///
 /// Returns `true` when a minimal access ACL was folded into mode bits and removed.
-pub(super) fn chmod_access_acl_in_xattrs(xattrs: &mut Vec<XattrEntry>, mode: u16) -> bool {
+pub(super) fn chmod_in_xattrs(xattrs: &mut Vec<XattrEntry>, mode: u16) -> bool {
     let Some(idx) = xattrs.iter().position(XattrEntry::is_posix_acl_access) else {
         return false;
     };
 
-    match chmod_access_acl(&xattrs[idx].value, mode) {
+    match PosixAccessAcl::chmod(&xattrs[idx].value, mode) {
         Ok(PosixAccessAcl::Extended(updated)) => {
             xattrs[idx].value = updated;
             false
@@ -154,7 +210,7 @@ pub(super) fn chmod_access_acl_in_xattrs(xattrs: &mut Vec<XattrEntry>, mode: u16
 ///
 /// Returns a bitmask of [`NYDUS_ACL_ACCESS_BIT`] / [`NYDUS_ACL_DEFAULT_BIT`] for
 /// the ACLs newly inserted.
-pub(super) fn apply_inherited_acls(
+pub(super) fn apply_inherited(
     xattrs: &mut Vec<XattrEntry>,
     parent_default_acl: &[u8],
     mode: u16,
@@ -163,13 +219,14 @@ pub(super) fn apply_inherited_acls(
 ) -> u8 {
     let mut synthesized = 0u8;
 
-    if is_dir && acl_clear & NYDUS_ACL_DEFAULT_BIT == 0 && find_default_acl(xattrs).is_none() {
+    if is_dir && acl_clear & NYDUS_ACL_DEFAULT_BIT == 0 && find_default(xattrs).is_none() {
         xattrs.push(XattrEntry::new_posix_acl_default(parent_default_acl));
         synthesized |= NYDUS_ACL_DEFAULT_BIT;
     }
 
-    if acl_clear & NYDUS_ACL_ACCESS_BIT == 0 && find_access_acl(xattrs).is_none() {
-        if let Ok(PosixAccessAcl::Extended(access_acl)) = chmod_access_acl(parent_default_acl, mode)
+    if acl_clear & NYDUS_ACL_ACCESS_BIT == 0 && find_access(xattrs).is_none() {
+        if let Ok(PosixAccessAcl::Extended(access_acl)) =
+            PosixAccessAcl::chmod(parent_default_acl, mode)
         {
             xattrs.push(XattrEntry::new_posix_acl_access(access_acl));
             synthesized |= NYDUS_ACL_ACCESS_BIT;
@@ -177,60 +234,6 @@ pub(super) fn apply_inherited_acls(
     }
 
     synthesized
-}
-
-/// Applies Linux `posix_acl_chmod` and minimal-ACL folding to a POSIX v2 ACL payload.
-pub(super) fn chmod_access_acl(acl: &[u8], mode: u16) -> Result<PosixAccessAcl> {
-    if acl == POSIX_ACL_V2_HEADER {
-        return Ok(PosixAccessAcl::Minimal);
-    }
-
-    validate_v2_payload(acl)?;
-
-    let mut out = acl.to_vec();
-    let mut has_extended = false;
-    let mut user_obj = 0usize;
-    let mut group_obj = 0usize;
-    let mut other = 0usize;
-
-    for chunk in out[POSIX_ACL_V2_HEADER.len()..].chunks_exact_mut(POSIX_ACL_ENTRY_SIZE) {
-        let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
-        match tag {
-            ACL_USER_OBJ => {
-                user_obj += 1;
-                chunk[2..4].copy_from_slice(&((mode >> 6) & 7).to_le_bytes());
-            }
-            ACL_GROUP_OBJ => {
-                group_obj += 1;
-            }
-            ACL_USER | ACL_GROUP => has_extended = true,
-            ACL_MASK => {
-                has_extended = true;
-                chunk[2..4].copy_from_slice(&((mode >> 3) & 7).to_le_bytes());
-            }
-            ACL_OTHER => {
-                other += 1;
-                chunk[2..4].copy_from_slice(&(mode & 7).to_le_bytes());
-            }
-            _ => {
-                return Err(Error::InvalidParameter(format!(
-                    "unknown POSIX ACL entry tag {tag:#x}"
-                )));
-            }
-        }
-    }
-
-    if has_extended {
-        return Ok(PosixAccessAcl::Extended(out));
-    }
-
-    if user_obj == 1 && group_obj == 1 && other == 1 {
-        return Ok(PosixAccessAcl::Minimal);
-    }
-
-    Err(Error::InvalidParameter(format!(
-        "malformed minimal POSIX ACL entries (user_obj={user_obj}, group_obj={group_obj}, other={other})"
-    )))
 }
 
 #[cfg(test)]
@@ -321,7 +324,7 @@ mod tests {
 
         for (acl, mode, expected) in test_cases {
             assert_eq!(
-                chmod_access_acl(&acl, mode).map_err(|err| err.to_string()),
+                PosixAccessAcl::chmod(&acl, mode).map_err(|err| err.to_string()),
                 expected.map_err(String::from)
             );
         }
@@ -402,22 +405,22 @@ mod tests {
 
         for (mode, is_dir, acl_clear, expected_mask, expect_default, expect_access) in test_cases {
             let mut xattrs = Vec::new();
-            let mask = apply_inherited_acls(&mut xattrs, &parent_default, mode, is_dir, acl_clear);
+            let mask = apply_inherited(&mut xattrs, &parent_default, mode, is_dir, acl_clear);
 
             assert_eq!(mask, expected_mask);
-            assert_eq!(find_default_acl(&xattrs).is_some(), expect_default);
-            assert_eq!(find_access_acl(&xattrs).is_some(), expect_access);
+            assert_eq!(find_default(&xattrs).is_some(), expect_default);
+            assert_eq!(find_access(&xattrs).is_some(), expect_access);
         }
     }
 
     #[test]
-    fn set_acl_inherited_mask_replaces_and_clears_existing_marker() {
+    fn set_inherited_mask_replaces_and_clears_existing_marker() {
         let mut xattrs = Vec::new();
-        set_acl_inherited_mask(&mut xattrs, NYDUS_ACL_ACCESS_BIT);
-        assert_eq!(acl_inherited_mask(&xattrs), NYDUS_ACL_ACCESS_BIT);
+        set_inherited_mask(&mut xattrs, NYDUS_ACL_ACCESS_BIT);
+        assert_eq!(inherited_mask(&xattrs), NYDUS_ACL_ACCESS_BIT);
 
-        set_acl_inherited_mask(&mut xattrs, 0);
-        assert_eq!(acl_inherited_mask(&xattrs), 0);
+        set_inherited_mask(&mut xattrs, 0);
+        assert_eq!(inherited_mask(&xattrs), 0);
         assert!(xattrs.is_empty());
     }
 }

@@ -8,11 +8,7 @@
 //! [`super::merge`] to interpret across layers, and the in-memory tree is
 //! flattened via [`flatten_tree`] to match the directory builder.
 
-use super::acl::{
-    self, acl_clear_mask, acl_inherited_mask, chmod_access_acl, chmod_access_acl_in_xattrs,
-    find_access_acl, find_default_acl, set_acl_inherited_mask, PosixAccessAcl,
-    POSIX_ACL_ACCESS_XATTR, POSIX_ACL_DEFAULT_XATTR,
-};
+use super::acl::{self, PosixAccessAcl, POSIX_ACL_ACCESS_XATTR, POSIX_ACL_DEFAULT_XATTR};
 use super::path::OCI_WHITEOUT_PREFIX;
 use super::tar_normalize::{
     self, is_valid_tar_header_block, read_full, Kind, Member, Xattrs, BLOCK,
@@ -166,6 +162,167 @@ impl TarNode {
         };
         children
     }
+
+    fn default_acl(&self) -> Option<&[u8]> {
+        acl::find_default(self.xattrs.as_slice())
+    }
+
+    /// Returns the child directory `name`, inserting an implicit directory when
+    /// missing or replacing a non-directory, and reports whether a fresh
+    /// implicit directory was created.
+    fn ensure_child_dir(&mut self, name: &[u8]) -> (&mut Self, bool) {
+        let parent_default_acl = self.default_acl().map(Vec::from);
+        let children = self.children_mut();
+        let make_implicit = || {
+            let mut dir = Self::implicit_dir();
+            if let Some(default_acl) = parent_default_acl.as_deref() {
+                let mut xattrs = dir.xattrs.take();
+                inherit_acls(&mut xattrs, default_acl, 0o755, true);
+                dir.xattrs = xattrs.into();
+            }
+            dir
+        };
+        let mut created = false;
+        if !children.contains_key(name) {
+            children.insert(name.into(), make_implicit());
+            created = true;
+        }
+        let child = children.get_mut(name).expect("inserted above");
+        if !child.is_dir() {
+            let had_whiteout = name.starts_with(OCI_WHITEOUT_PREFIX);
+            *child = make_implicit();
+            if had_whiteout {
+                child
+                    .xattrs
+                    .insert_sorted(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_DIR_WHITEOUT, b"1"));
+            }
+            created = true;
+        }
+        (child, created)
+    }
+
+    /// Walks down to `comps`, inserting implicit directories as needed.
+    fn ensure_dir(
+        &mut self,
+        orders: &mut TarOrderTracker,
+        comps: &[Vec<u8>],
+        order: u32,
+    ) -> &mut Self {
+        let mut current = self;
+        let mut path = Vec::with_capacity(comps.len());
+        for comp in comps {
+            path.push(comp.clone());
+            let (child, created) = current.ensure_child_dir(comp);
+            if created {
+                orders.record(&path, order);
+            }
+            current = child;
+        }
+        current
+    }
+
+    /// Looks up an existing node by path components.
+    fn find(&self, comps: &[Vec<u8>]) -> Option<&Self> {
+        let mut current = self;
+        for comp in comps {
+            let TarNodeData::Dir(children) = &current.data else {
+                return None;
+            };
+            current = children.get(comp.as_slice())?;
+        }
+        Some(current)
+    }
+
+    /// Looks up a mutable existing node by path components.
+    fn find_mut(&mut self, comps: &[Vec<u8>]) -> Option<&mut Self> {
+        let mut current = self;
+        for comp in comps {
+            let TarNodeData::Dir(children) = &mut current.data else {
+                return None;
+            };
+            current = children.get_mut(comp.as_slice())?;
+        }
+        Some(current)
+    }
+
+    /// Counts surviving hardlink names after archive replacements.
+    fn count_links(&self, counts: &mut HashMap<NonZeroU32, u32>) {
+        if let Some(group) = self.link_group {
+            *counts.entry(group).or_default() += 1;
+        }
+        if let TarNodeData::Dir(children) = &self.data {
+            for child in children.values() {
+                child.count_links(counts);
+            }
+        }
+    }
+
+    /// Applies surviving link counts, final hardlink metadata, and
+    /// cross-directory origin hints to every member of each hardlink group.
+    fn fixup_links(
+        &mut self,
+        counts: &HashMap<NonZeroU32, u32>,
+        groups: &LinkGroups,
+        live_origins: &HashSet<NonZeroU32>,
+    ) {
+        if let Some(group) = self.link_group {
+            if let Some(&count) = counts.get(&group) {
+                self.nlink = count;
+            }
+
+            if let Some(meta) = groups.meta.get(&group) {
+                self.mode = meta.mode;
+                self.uid = meta.uid;
+                self.gid = meta.gid;
+                self.mtime = meta.mtime;
+                self.mtime_nsec = meta.mtime_nsec;
+                self.xattrs = meta.xattrs.clone().into();
+            }
+
+            if groups.cross_dir.contains(&group) {
+                if let Some(origin) = groups.origin.get(&group) {
+                    if live_origins.contains(&group) {
+                        let encoded = origin.parent.join(&b'/');
+                        self.xattrs.insert_sorted(XattrEntry::new_nydus(
+                            NYDUS_XATTR_MERGE_LINK_ORIGIN,
+                            encoded,
+                        ));
+
+                        if let Some(order) = origin.order {
+                            self.xattrs.insert_sorted(XattrEntry::new_nydus(
+                                NYDUS_XATTR_MERGE_TAR_ORDER,
+                                order.to_le_bytes(),
+                            ));
+                        }
+                    } else {
+                        // The creating origin directory was removed later in this
+                        // layer; lock in the build-time inherited ACL as explicit.
+                        let mut xattrs = self.xattrs.take();
+                        acl::set_inherited_mask(&mut xattrs, 0);
+                        self.xattrs = xattrs.into();
+                    }
+                }
+            }
+        }
+
+        if let TarNodeData::Dir(children) = &mut self.data {
+            for child in children.values_mut() {
+                child.fixup_links(counts, groups, live_origins);
+            }
+        }
+    }
+
+    /// Drops `link_group` on hardlink targets whose siblings were all replaced.
+    fn clear_singleton_link_groups(&mut self) {
+        if self.nlink <= 1 {
+            self.link_group = None;
+        }
+        if let TarNodeData::Dir(children) = &mut self.data {
+            for child in children.values_mut() {
+                child.clear_singleton_link_groups();
+            }
+        }
+    }
 }
 
 impl TreeNode<()> for TarNode {
@@ -222,18 +379,14 @@ impl TreeNode<()> for TarNode {
     }
 }
 
-fn default_acl_of(node: &TarNode) -> Option<&[u8]> {
-    find_default_acl(node.xattrs.as_slice())
-}
-
 /// Applies Linux default ACL inheritance from `parent_default_acl` onto a
 /// newly created node's `xattrs`, recording which ACLs were synthesized in
 /// `trusted.nydus.merge.acl.inherited`.
 fn inherit_acls(xattrs: &mut Vec<XattrEntry>, parent_default_acl: &[u8], mode: u16, is_dir: bool) {
-    let acl_clear = acl_clear_mask(xattrs);
-    let mut inherited = acl_inherited_mask(xattrs);
-    inherited |= acl::apply_inherited_acls(xattrs, parent_default_acl, mode, is_dir, acl_clear);
-    set_acl_inherited_mask(xattrs, inherited);
+    let acl_clear = acl::clear_mask(xattrs);
+    let mut inherited = acl::inherited_mask(xattrs);
+    inherited |= acl::apply_inherited(xattrs, parent_default_acl, mode, is_dir, acl_clear);
+    acl::set_inherited_mask(xattrs, inherited);
     XattrEntry::sort(xattrs);
 }
 
@@ -241,70 +394,34 @@ fn inherit_acls(xattrs: &mut Vec<XattrEntry>, parent_default_acl: &[u8], mode: u
 /// directory receives a later explicit header that neither sets nor clears
 /// them, chmod-adjusting any surviving inherited access ACL to `mode`.
 fn preserve_inherited_dir_acls(xattrs: &mut Vec<XattrEntry>, prev: &[XattrEntry], mode: u16) {
-    let prev_inherited = acl_inherited_mask(prev);
+    let prev_inherited = acl::inherited_mask(prev);
     if prev_inherited == 0 {
         return;
     }
-    let acl_clear = acl_clear_mask(xattrs);
-    let mut inherited = acl_inherited_mask(xattrs);
+    let acl_clear = acl::clear_mask(xattrs);
+    let mut inherited = acl::inherited_mask(xattrs);
     if prev_inherited & NYDUS_ACL_DEFAULT_BIT != 0
         && acl_clear & NYDUS_ACL_DEFAULT_BIT == 0
-        && find_default_acl(xattrs).is_none()
+        && acl::find_default(xattrs).is_none()
     {
-        if let Some(val) = find_default_acl(prev) {
+        if let Some(val) = acl::find_default(prev) {
             xattrs.push(XattrEntry::new_posix_acl_default(val));
             inherited |= NYDUS_ACL_DEFAULT_BIT;
         }
     }
     if prev_inherited & NYDUS_ACL_ACCESS_BIT != 0
         && acl_clear & NYDUS_ACL_ACCESS_BIT == 0
-        && find_access_acl(xattrs).is_none()
+        && acl::find_access(xattrs).is_none()
     {
-        if let Some(val) = find_access_acl(prev) {
-            if let Ok(PosixAccessAcl::Extended(updated)) = chmod_access_acl(val, mode) {
+        if let Some(val) = acl::find_access(prev) {
+            if let Ok(PosixAccessAcl::Extended(updated)) = PosixAccessAcl::chmod(val, mode) {
                 xattrs.push(XattrEntry::new_posix_acl_access(updated));
                 inherited |= NYDUS_ACL_ACCESS_BIT;
             }
         }
     }
-    set_acl_inherited_mask(xattrs, inherited);
+    acl::set_inherited_mask(xattrs, inherited);
     XattrEntry::sort(xattrs);
-}
-
-/// Returns the directory `name` in `children`, inserting an implicit directory
-/// when missing or replacing a non-directory, and reports whether a fresh
-/// implicit directory was created.
-fn ensure_child_dir<'a>(
-    children: &'a mut BTreeMap<Box<[u8]>, TarNode>,
-    name: &[u8],
-    parent_default_acl: Option<&[u8]>,
-) -> (&'a mut TarNode, bool) {
-    let make_implicit = || {
-        let mut dir = TarNode::implicit_dir();
-        if let Some(default_acl) = parent_default_acl {
-            let mut xattrs = dir.xattrs.take();
-            inherit_acls(&mut xattrs, default_acl, 0o755, true);
-            dir.xattrs = xattrs.into();
-        }
-        dir
-    };
-    let mut created = false;
-    if !children.contains_key(name) {
-        children.insert(name.into(), make_implicit());
-        created = true;
-    }
-    let child = children.get_mut(name).expect("inserted above");
-    if !child.is_dir() {
-        let had_whiteout = name.starts_with(OCI_WHITEOUT_PREFIX);
-        *child = make_implicit();
-        if had_whiteout {
-            child
-                .xattrs
-                .insert_sorted(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_DIR_WHITEOUT, b"1"));
-        }
-        created = true;
-    }
-    (child, created)
 }
 
 /// Converts normalized tar xattrs to sorted EROFS entries.
@@ -323,7 +440,7 @@ fn convert_erofs_xattrs(xattrs: Xattrs, mode: u16) -> Vec<XattrEntry> {
                 continue;
             }
 
-            match chmod_access_acl(&value, mode) {
+            match PosixAccessAcl::chmod(&value, mode) {
                 Ok(PosixAccessAcl::Extended(updated)) => {
                     entries.push(XattrEntry::new_posix_acl_access(updated));
                     continue;
@@ -355,109 +472,6 @@ fn convert_erofs_xattrs(xattrs: Xattrs, mode: u16) -> Vec<XattrEntry> {
 
     XattrEntry::sort(&mut entries);
     entries
-}
-
-/// Looks up an existing node by path components.
-fn find_node<'a>(root: &'a TarNode, comps: &[Vec<u8>]) -> Option<&'a TarNode> {
-    let mut current = root;
-    for comp in comps {
-        let TarNodeData::Dir(children) = &current.data else {
-            return None;
-        };
-        current = children.get(comp.as_slice())?;
-    }
-    Some(current)
-}
-
-/// Looks up a mutable existing node by path components.
-fn find_node_mut<'a>(root: &'a mut TarNode, comps: &[Vec<u8>]) -> Option<&'a mut TarNode> {
-    let mut current = root;
-    for comp in comps {
-        let TarNodeData::Dir(children) = &mut current.data else {
-            return None;
-        };
-        current = children.get_mut(comp.as_slice())?;
-    }
-    Some(current)
-}
-
-/// Counts surviving hardlink names after archive replacements.
-fn count_links(node: &TarNode, counts: &mut HashMap<NonZeroU32, u32>) {
-    if let Some(group) = node.link_group {
-        *counts.entry(group).or_default() += 1;
-    }
-    if let TarNodeData::Dir(children) = &node.data {
-        for child in children.values() {
-            count_links(child, counts);
-        }
-    }
-}
-
-/// Applies surviving link counts, final hardlink metadata, and cross-directory
-/// origin hints to every member of each hardlink group.
-fn fixup_links(
-    node: &mut TarNode,
-    counts: &HashMap<NonZeroU32, u32>,
-    groups: &LinkGroups,
-    live_origins: &HashSet<NonZeroU32>,
-) {
-    if let Some(group) = node.link_group {
-        if let Some(&count) = counts.get(&group) {
-            node.nlink = count;
-        }
-
-        if let Some(meta) = groups.meta.get(&group) {
-            node.mode = meta.mode;
-            node.uid = meta.uid;
-            node.gid = meta.gid;
-            node.mtime = meta.mtime;
-            node.mtime_nsec = meta.mtime_nsec;
-            node.xattrs = meta.xattrs.clone().into();
-        }
-
-        if groups.cross_dir.contains(&group) {
-            if let Some(origin) = groups.origin.get(&group) {
-                if live_origins.contains(&group) {
-                    let encoded = origin.parent.join(&b'/');
-                    node.xattrs.insert_sorted(XattrEntry::new_nydus(
-                        NYDUS_XATTR_MERGE_LINK_ORIGIN,
-                        encoded,
-                    ));
-
-                    if let Some(order) = origin.order {
-                        node.xattrs.insert_sorted(XattrEntry::new_nydus(
-                            NYDUS_XATTR_MERGE_TAR_ORDER,
-                            order.to_le_bytes(),
-                        ));
-                    }
-                } else {
-                    // The creating origin directory was removed later in this
-                    // layer; lock in the build-time inherited ACL as explicit.
-                    let mut xattrs = node.xattrs.take();
-                    set_acl_inherited_mask(&mut xattrs, 0);
-                    node.xattrs = xattrs.into();
-                }
-            }
-        }
-    }
-
-    if let TarNodeData::Dir(children) = &mut node.data {
-        for child in children.values_mut() {
-            fixup_links(child, counts, groups, live_origins);
-        }
-    }
-}
-
-/// Drops `link_group` on hardlink targets whose siblings were all replaced.
-fn clear_singleton_link_groups(node: &mut TarNode) {
-    if node.nlink <= 1 {
-        node.link_group = None;
-    }
-    if let TarNodeData::Dir(children) = &mut node.data {
-        for child in children.values_mut() {
-            clear_singleton_link_groups(child);
-        }
-    }
 }
 
 /// Tracks member arrival orders during `build_tar_layer_tree` without growing
@@ -590,28 +604,6 @@ struct TarLayerState {
     root: TarNode,
     groups: LinkGroups,
     orders: TarOrderTracker,
-}
-
-/// Walks down to `comps`, inserting implicit directories as needed.
-fn ensure_dir<'a>(
-    root: &'a mut TarNode,
-    orders: &mut TarOrderTracker,
-    comps: &[Vec<u8>],
-    order: u32,
-) -> &'a mut TarNode {
-    let mut current = root;
-    let mut path = Vec::with_capacity(comps.len());
-    for comp in comps {
-        path.push(comp.clone());
-        let parent_default_acl = default_acl_of(current).map(Vec::from);
-        let (child, created) =
-            ensure_child_dir(current.children_mut(), comp, parent_default_acl.as_deref());
-        if created {
-            orders.record(&path, order);
-        }
-        current = child;
-    }
-    current
 }
 
 impl TarLayerState {
@@ -784,10 +776,10 @@ impl TarLayerState {
             }
         };
 
-        let parent = ensure_dir(&mut self.root, &mut self.orders, parent_comps, order);
+        let parent = self.root.ensure_dir(&mut self.orders, parent_comps, order);
 
         if inherits_parent_acl {
-            if let Some(parent_default_acl) = default_acl_of(parent) {
+            if let Some(parent_default_acl) = parent.default_acl() {
                 let mut node_xattrs = node.xattrs.take();
                 inherit_acls(&mut node_xattrs, parent_default_acl, node.mode, false);
                 node.xattrs = node_xattrs.into();
@@ -807,7 +799,7 @@ impl TarLayerState {
     /// Removes an earlier same-layer entry from the tree and order tracker.
     fn apply_remove(&mut self, path: &[Vec<u8>]) -> Result<()> {
         let (name, parent_comps) = path.split_last().expect("removal is below the root");
-        let parent = find_node_mut(&mut self.root, parent_comps).ok_or_else(|| {
+        let parent = self.root.find_mut(parent_comps).ok_or_else(|| {
             Error::InvalidParameter("removed member parent not found".to_string())
         })?;
         let TarNodeData::Dir(children) = &mut parent.data else {
@@ -826,7 +818,9 @@ impl TarLayerState {
 
     /// Applies a deferred directory mtime restamp.
     fn apply_restamp(&mut self, path: &[Vec<u8>], mtime: u64, mtime_nsec: u32) -> Result<()> {
-        let node = find_node_mut(&mut self.root, path)
+        let node = self
+            .root
+            .find_mut(path)
             .ok_or_else(|| Error::InvalidParameter("restamped member not found".to_string()))?;
         node.mtime = mtime;
         node.mtime_nsec = mtime_nsec;
@@ -854,8 +848,10 @@ impl TarLayerState {
         chunk_size_bits: u32,
     ) -> Result<()> {
         let (name, parent_comps) = path.split_last().expect("whiteout is below the root");
-        let children =
-            ensure_dir(&mut self.root, &mut self.orders, parent_comps, order).children_mut();
+        let children = self
+            .root
+            .ensure_dir(&mut self.orders, parent_comps, order)
+            .children_mut();
 
         match children.get_mut(name.as_slice()) {
             Some(existing) if existing.is_dir() => {
@@ -911,10 +907,9 @@ impl TarLayerState {
         order: u32,
     ) {
         let (name, parent_comps) = path.split_last().expect("directory is below the root");
-        let parent = ensure_dir(&mut self.root, &mut self.orders, parent_comps, order);
-        let parent_default_acl = default_acl_of(parent).map(Vec::from);
-        let (dir, created) =
-            ensure_child_dir(parent.children_mut(), name, parent_default_acl.as_deref());
+        let parent = self.root.ensure_dir(&mut self.orders, parent_comps, order);
+        let parent_default_acl = parent.default_acl().map(Vec::from);
+        let (dir, created) = parent.ensure_child_dir(name);
         let preserve_whiteout = dir.xattrs.any(XattrEntry::is_nydus_merge_dir_whiteout);
         let was_implicit_or_promoted = !created && (dir.is_implicit_dir() || dir.is_promoted_dir());
 
@@ -970,7 +965,9 @@ impl TarLayerState {
         mtime_nsec: u32,
         xattrs: Vec<XattrEntry>,
     ) -> Result<TarNode> {
-        let target = find_node_mut(&mut self.root, target_comps)
+        let target = self
+            .root
+            .find_mut(target_comps)
             .ok_or_else(|| Error::InvalidParameter("hardlink target not found".to_string()))?;
         if target.is_dir() {
             return Err(Error::InvalidParameter(
@@ -1072,18 +1069,19 @@ impl TarLayerState {
             .copied()
             .filter(|group| {
                 self.groups.origin.get(group).is_some_and(|origin| {
-                    find_node(&self.root, &origin.parent).is_some_and(TarNode::is_dir)
+                    self.root.find(&origin.parent).is_some_and(TarNode::is_dir)
                 })
             })
             .collect();
         let mut link_counts = HashMap::new();
-        count_links(&self.root, &mut link_counts);
-        fixup_links(&mut self.root, &link_counts, &self.groups, &live_origins);
+        self.root.count_links(&mut link_counts);
+        self.root
+            .fixup_links(&link_counts, &self.groups, &live_origins);
 
         // `stamp_xattrs` reads `link_group` on surviving singletons whose
         // original alias was replaced, so `clear_singleton_link_groups` runs after.
         self.orders.stamp_xattrs(&mut self.root, &self.groups);
-        clear_singleton_link_groups(&mut self.root);
+        self.root.clear_singleton_link_groups();
 
         self.root.mtime = 0;
         self.root.mtime_nsec = 0;
@@ -1102,10 +1100,10 @@ fn merge_hardlink_xattrs(
     is_symlink: bool,
     inherit_gid: bool,
 ) {
-    let new_acl_clear = acl_clear_mask(&member_xattrs);
-    let new_has_access_acl = find_access_acl(&member_xattrs).is_some();
-    let mut merged_acl_clear = acl_clear_mask(target_xattrs);
-    let mut merged_acl_inherited = acl_inherited_mask(target_xattrs);
+    let new_acl_clear = acl::clear_mask(&member_xattrs);
+    let new_has_access_acl = acl::find_access(&member_xattrs).is_some();
+    let mut merged_acl_clear = acl::clear_mask(target_xattrs);
+    let mut merged_acl_inherited = acl::inherited_mask(target_xattrs);
 
     if new_has_access_acl {
         merged_acl_clear &= !NYDUS_ACL_ACCESS_BIT;
@@ -1140,7 +1138,7 @@ fn merge_hardlink_xattrs(
         target_xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_GID_INHERIT, b"1"));
     }
 
-    if !is_symlink && chmod_access_acl_in_xattrs(target_xattrs, target_mode) {
+    if !is_symlink && acl::chmod_in_xattrs(target_xattrs, target_mode) {
         merged_acl_clear |= NYDUS_ACL_ACCESS_BIT;
         merged_acl_inherited &= !NYDUS_ACL_ACCESS_BIT;
     }
@@ -1152,7 +1150,7 @@ fn merge_hardlink_xattrs(
         ));
     }
 
-    set_acl_inherited_mask(target_xattrs, merged_acl_inherited);
+    acl::set_inherited_mask(target_xattrs, merged_acl_inherited);
     XattrEntry::sort(target_xattrs);
 }
 
@@ -1785,7 +1783,7 @@ mod tests {
 
         let inodes = build(&builder.into_inner().unwrap()).unwrap();
         let access_acl =
-            |name: &str| find_access_acl(&child(&inodes, 0, name).1.xattrs).map(Vec::from);
+            |name: &str| acl::find_access(&child(&inodes, 0, name).1.xattrs).map(Vec::from);
         assert_eq!(access_acl("d"), Some(want_dir_acl));
         assert_eq!(access_acl("f"), Some(want_file_acl));
         assert_eq!(access_acl("src"), Some(want_link_acl.clone()));
@@ -1877,44 +1875,44 @@ mod tests {
         let (_, link_inode) = child(&inodes, d_idx, "link");
         assert_eq!(new_inode.mode & 0o7777, 0o620);
         assert_eq!(
-            find_access_acl(&new_inode.xattrs),
+            acl::find_access(&new_inode.xattrs),
             Some(want_link_mask2.as_slice())
         );
         assert_eq!(
-            find_access_acl(&link_inode.xattrs),
+            acl::find_access(&link_inode.xattrs),
             Some(want_link_mask2.as_slice())
         );
 
         let (sub_ref, sub_inode) = child(&inodes, d_idx, "sub");
         assert_eq!(
-            find_default_acl(&sub_inode.xattrs),
+            acl::find_default(&sub_inode.xattrs),
             Some(default_acl.as_slice())
         );
         assert_eq!(
-            find_access_acl(&sub_inode.xattrs),
+            acl::find_access(&sub_inode.xattrs),
             Some(want_implicit_dir_acc.as_slice())
         );
         let (_, sub_f) = child(&inodes, sub_ref.inode_index, "f");
         assert_eq!(
-            find_access_acl(&sub_f.xattrs),
+            acl::find_access(&sub_f.xattrs),
             Some(want_file_0644.as_slice())
         );
 
         let (_, late_inode) = child(&inodes, d_idx, "late");
         assert_eq!(
-            find_default_acl(&late_inode.xattrs),
+            acl::find_default(&late_inode.xattrs),
             Some(default_acl.as_slice())
         );
         assert_eq!(
-            find_access_acl(&late_inode.xattrs),
+            acl::find_access(&late_inode.xattrs),
             Some(want_late_dir_0740.as_slice())
         );
 
         let (cleared_ref, cleared_inode) = child(&inodes, d_idx, "cleared");
-        assert_eq!(find_default_acl(&cleared_inode.xattrs), None);
-        assert_eq!(find_access_acl(&cleared_inode.xattrs), None);
+        assert_eq!(acl::find_default(&cleared_inode.xattrs), None);
+        assert_eq!(acl::find_access(&cleared_inode.xattrs), None);
         let (_, cleared_child) = child(&inodes, cleared_ref.inode_index, "child");
-        assert_eq!(find_access_acl(&cleared_child.xattrs), None);
+        assert_eq!(acl::find_access(&cleared_child.xattrs), None);
     }
 
     #[test]

@@ -113,6 +113,11 @@ pub(super) fn split_components(path: &[u8]) -> Vec<&[u8]> {
         .collect()
 }
 
+/// Splits a `/`-separated byte path into owned non-empty components.
+pub(super) fn split_owned_components(path: &[u8]) -> Vec<Vec<u8>> {
+    split_components(path).into_iter().map(Vec::from).collect()
+}
+
 /// Resolves `path` within a root through symlinks returned by `lstat`, matching
 /// containerd continuity's `fs.RootPath` (iterative `walkLinks`, 255-link budget).
 ///
@@ -216,6 +221,10 @@ mod tests {
 
         assert_eq!(join(&[b"/", b"a", b"../b"]), b"/b");
         assert_eq!(split_components(b"/a//b/"), vec![&b"a"[..], &b"b"[..]]);
+        assert_eq!(
+            split_owned_components(b"/a//b/"),
+            vec![b"a".to_vec(), b"b".to_vec()]
+        );
     }
 
     #[test]

@@ -9,11 +9,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
@@ -27,11 +29,22 @@ func buildTarBytes(t *testing.T, write func(tw *tar.Writer)) []byte {
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	write(tw)
-	if !assert.NoError(t, tw.Close()) {
-		t.FailNow()
-	}
+	require.NoError(t, tw.Close())
 
 	return buf.Bytes()
+}
+
+func writeTarReg(t *testing.T, tw *tar.Writer, name string, body []byte, mtime time.Time) {
+	t.Helper()
+	require.NoError(t, tw.WriteHeader(&tar.Header{
+		Name:     name,
+		Typeflag: tar.TypeReg,
+		Mode:     0o644,
+		Size:     int64(len(body)),
+		ModTime:  mtime,
+	}))
+	_, err := tw.Write(body)
+	require.NoError(t, err)
 }
 
 // TestMergedMultiLayerOverlay exercises a real multi-layer merged EROFS image
@@ -49,48 +62,41 @@ func TestMergedMultiLayerOverlay(t *testing.T) {
 	l1Frag := bytes.Repeat([]byte("l1-frag-"), 700)
 	l2Frag := bytes.Repeat([]byte("l2-frag-"), 800)
 
-	writeReg := func(tw *tar.Writer, name string, body []byte) {
-		assert.NoError(t, tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body)), ModTime: mtime}))
-		_, err := tw.Write(body)
-		assert.NoError(t, err)
-	}
-
 	l0 := buildTarBytes(t, func(tw *tar.Writer) {
 		for _, d := range []string{"usr/", "usr/bin/", "lower_dir/"} {
-			assert.NoError(t, tw.WriteHeader(&tar.Header{Name: d, Typeflag: tar.TypeDir, Mode: 0o755, ModTime: mtime}))
+			require.NoError(t, tw.WriteHeader(&tar.Header{Name: d, Typeflag: tar.TypeDir, Mode: 0o755, ModTime: mtime}))
 		}
-		assert.NoError(t, tw.WriteHeader(&tar.Header{Name: "bin", Typeflag: tar.TypeSymlink, Linkname: "usr/bin", Mode: 0o777, ModTime: mtime}))
+		require.NoError(t, tw.WriteHeader(&tar.Header{Name: "bin", Typeflag: tar.TypeSymlink, Linkname: "usr/bin", Mode: 0o777, ModTime: mtime}))
 
-		writeReg(tw, "usr/bin/base_tool", l0Frag)
-		writeReg(tw, "usr/bin/obsolete", []byte("bye"))
-		writeReg(tw, "big_comp.bin", compBig)
-		writeReg(tw, "hl1", l0Frag)
-		assert.NoError(t, tw.WriteHeader(&tar.Header{Name: "hl2", Typeflag: tar.TypeLink, Linkname: "hl1", Mode: 0o644, ModTime: mtime}))
-		writeReg(tw, "lower_dir/item", []byte("inside-lower-dir"))
+		writeTarReg(t, tw, "usr/bin/base_tool", l0Frag, mtime)
+		writeTarReg(t, tw, "usr/bin/obsolete", []byte("bye"), mtime)
+		writeTarReg(t, tw, "big_comp.bin", compBig, mtime)
+		writeTarReg(t, tw, "hl1", l0Frag, mtime)
+		require.NoError(t, tw.WriteHeader(&tar.Header{Name: "hl2", Typeflag: tar.TypeLink, Linkname: "hl1", Mode: 0o644, ModTime: mtime}))
+		writeTarReg(t, tw, "lower_dir/item", []byte("inside-lower-dir"), mtime)
 	})
 
 	l1 := buildTarBytes(t, func(tw *tar.Writer) {
-		// Write into canonical `usr/bin/` (accessible through lower `bin -> usr/bin`)
-		// and white out `obsolete`, matching real OCI overlayfs diffs.
-		writeReg(tw, "usr/bin/upper_tool", l1Frag)
-		writeReg(tw, "usr/bin/.wh.obsolete", nil)
-		writeReg(tw, "big_rand.bin", randBig)
+		writeTarReg(t, tw, "usr/bin/upper_tool", l1Frag, mtime)
+		writeTarReg(t, tw, "usr/bin/.wh.obsolete", nil, mtime)
+		writeTarReg(t, tw, "big_rand.bin", randBig, mtime)
 	})
 
 	l2 := buildTarBytes(t, func(tw *tar.Writer) {
-		writeReg(tw, "layer2_frag.txt", l2Frag)
+		writeTarReg(t, tw, "layer2_frag.txt", l2Frag, mtime)
 	})
 
 	for _, lower := range overlayLowers {
 		t.Run(lower.name, func(t *testing.T) {
 			t.Parallel()
+			assert := assert.New(t)
+			require := require.New(t)
 			lower.require(t)
 
 			work := env.WorkDir(t)
 			blobDir := filepath.Join(work, "blobs")
-			if !assert.NoError(t, os.MkdirAll(blobDir, 0o755)) {
-				t.FailNow()
-			}
+			require.NoError(os.MkdirAll(blobDir, 0o755))
+
 			var blobs []string
 			for i, data := range [][]byte{l0, l1, l2} {
 				b, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, fmt.Sprintf("l%d.boot", i)), bytes.NewReader(data), layout)
@@ -107,30 +113,22 @@ func TestMergedMultiLayerOverlay(t *testing.T) {
 				Merged:    true,
 			}
 			lowerDir := lower.mount(t, img)
-			// Production containerd mounts OverlayFS with `index=off`.
 			ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=off")
 
-			// 1. Verify merged tree contents across all 3 devices & concatenated packed_inode.
-			gotBase, err := os.ReadFile(filepath.Join(ov.merged, "bin/base_tool"))
-			assert.NoError(t, err)
-			assert.Equal(t, l0Frag, gotBase)
+			for rel, want := range map[string][]byte{
+				"bin/base_tool":      l0Frag,
+				"usr/bin/upper_tool": l1Frag,
+				"layer2_frag.txt":    l2Frag,
+			} {
+				got, err := os.ReadFile(filepath.Join(ov.merged, rel))
+				if assert.NoError(err, rel) {
+					assert.Equal(want, got, rel)
+				}
+			}
 
-			gotUpper, err := os.ReadFile(filepath.Join(ov.merged, "usr/bin/upper_tool"))
-			assert.NoError(t, err)
-			assert.Equal(t, l1Frag, gotUpper)
+			_, err := os.Lstat(filepath.Join(ov.merged, "usr/bin/obsolete"))
+			assert.ErrorIs(err, os.ErrNotExist)
 
-			gotL2, err := os.ReadFile(filepath.Join(ov.merged, "layer2_frag.txt"))
-			assert.NoError(t, err)
-			assert.Equal(t, l2Frag, gotL2)
-
-			_, err = os.Lstat(filepath.Join(ov.merged, "usr/bin/obsolete"))
-			assert.ErrorIs(t, err, os.ErrNotExist)
-
-			// 2. O_RDONLY | O_DIRECT on uncopied multi-layer big-pcluster files (no copy-up).
-			//    Only compressed kernel EROFS lowers may lack O_DIRECT support on
-			//    upstream kernels; probe the lower mount independently per file so
-			//    FUSE or supported kernels never silently skip on EINVAL.
-			isKernelEROFS := mount.TraitsOf(lower.adapter).Daemonless
 			for _, tc := range []struct {
 				name string
 				want []byte
@@ -139,117 +137,78 @@ func TestMergedMultiLayerOverlay(t *testing.T) {
 				{name: "big_rand.bin", want: randBig},
 			} {
 				t.Run("DirectIO/"+tc.name, func(t *testing.T) {
-					assertOverlayReadOnlyDirectIO(
-						t, ov, lowerDir, tc.name, tc.want,
+					ov.assertReadOnlyDirectIO(
+						t, tc.name, tc.want,
 						[]int{0, 60 * 1024, 64 * 1024, 128 * 1024},
-						isKernelEROFS,
+						mount.TraitsOf(lower.adapter).Daemonless,
 					)
 				})
 			}
 
-			// 3. copy_file_range (or sendfile fallback when kernel returns EXDEV for
-			//    cross-sb lower->upper copy_file_range on Linux 5.12..5.18) from
-			//    multi-device lower compressed file to upperdir.
-			srcFD, err := unix.Open(filepath.Join(ov.merged, "big_comp.bin"), unix.O_RDONLY|unix.O_CLOEXEC, 0)
-			if !assert.NoError(t, err) {
-				t.FailNow()
-			}
+			srcPath := filepath.Join(ov.merged, "big_comp.bin")
 			dstPath := filepath.Join(ov.merged, "copied_from_multi_lower.bin")
-			dstFD, err := unix.Open(dstPath, unix.O_RDWR|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC, 0o644)
-			if !assert.NoError(t, err) {
-				_ = unix.Close(srcFD)
-				t.FailNow()
+			if !copyFileRange(t, srcPath, dstPath, len(compBig)) {
+				sendfileRange(t, srcPath, dstPath, 0, len(compBig))
 			}
-			var roff, woff int64
-			cfrEXDEV := false
-			for roff < int64(len(compBig)) {
-				n, cerr := unix.CopyFileRange(srcFD, &roff, dstFD, &woff, len(compBig)-int(roff), 0)
-				if roff == 0 && errors.Is(cerr, unix.EXDEV) {
-					cfrEXDEV = true
-					break
-				}
-				if !assert.NoError(t, cerr) || !assert.Positive(t, n) {
-					break
-				}
-			}
-			if cfrEXDEV {
-				var sfOff int64
-				for sfOff < int64(len(compBig)) {
-					n, serr := unix.Sendfile(dstFD, srcFD, &sfOff, len(compBig)-int(sfOff))
-					if !assert.NoError(t, serr) || !assert.Positive(t, n) {
-						break
-					}
-				}
-			}
-			_ = unix.Close(dstFD)
-			_ = unix.Close(srcFD)
 
 			fstest.DropCaches(t, "3")
 			gotCopied, err := os.ReadFile(dstPath)
-			assert.NoError(t, err)
-			assert.True(t, bytes.Equal(compBig, gotCopied))
+			assert.NoError(err)
+			assert.True(bytes.Equal(compBig, gotCopied))
 			_, stErr := os.Lstat(filepath.Join(ov.upper, "big_comp.bin"))
-			assert.ErrorIs(t, stErr, os.ErrNotExist, "zero-copy read must not copy up lower source")
+			assert.ErrorIs(stErr, os.ErrNotExist)
 
-			// 4. Production index=off semantics:
-			//    - Modifying one hardlink copies it up independently (breaks link).
-			//    - Renaming a lower directory returns EXDEV unless redirect_dir=on is enabled.
 			appendFile(t, filepath.Join(ov.merged, "hl1"), "-mutated")
 			gotHL1, err := os.ReadFile(filepath.Join(ov.merged, "hl1"))
-			assert.NoError(t, err)
-			assert.Equal(t, append(append([]byte{}, l0Frag...), []byte("-mutated")...), gotHL1)
+			assert.NoError(err)
+			assert.Equal(slices.Concat(l0Frag, []byte("-mutated")), gotHL1)
 
 			gotHL2, err := os.ReadFile(filepath.Join(ov.merged, "hl2"))
-			assert.NoError(t, err)
-			assert.Equal(t, l0Frag, gotHL2, "with index=off, hl2 retains lower data")
+			assert.NoError(err)
+			assert.Equal(l0Frag, gotHL2)
 
-			// Test lower dir rename under explicit index=off,redirect_dir=off.
 			ovNoRedir := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=off,redirect_dir=off")
-			assert.ErrorIs(t, os.Rename(filepath.Join(ovNoRedir.merged, "lower_dir"), filepath.Join(ovNoRedir.merged, "renamed_dir")), unix.EXDEV)
+			assert.ErrorIs(os.Rename(filepath.Join(ovNoRedir.merged, "lower_dir"), filepath.Join(ovNoRedir.merged, "renamed_dir")), unix.EXDEV)
 		})
 	}
 }
 
 // TestFUSENoXattrWithOverlay verifies that a zero-xattr image (which sets
-// trusted.nydus.no_xattr=1: FUSE returns empty list for listxattr and
-// ENOSYS/EOPNOTSUPP for getxattr) works cleanly as an OverlayFS lowerdir:
-// lower-only listxattr, reads, copy-ups, and new user.*/security.capability
-// xattrs on the upperdir all succeed.
+// trusted.nydus.no_xattr=1) works cleanly as an OverlayFS lowerdir.
 func TestFUSENoXattrWithOverlay(t *testing.T) {
 	t.Parallel()
+	assert := assert.New(t)
 	fuseLower.require(t)
 
 	_, lowerDir := fuseLower.build(t, "fuse_noxattr", func(src string) {
-		if !assert.NoError(t, os.WriteFile(filepath.Join(src, "plain.txt"), []byte("no-xattrs-here"), 0o644)) {
-			t.FailNow()
-		}
+		require.NoError(t, os.WriteFile(filepath.Join(src, "plain.txt"), []byte("no-xattrs-here"), 0o644))
 	})
 
-	n, lerr := unix.Llistxattr(filepath.Join(lowerDir, "plain.txt"), nil)
-	assert.NoError(t, lerr)
-	assert.Zero(t, n)
-	_, gerr := unix.Lgetxattr(filepath.Join(lowerDir, "plain.txt"), "user.missing", nil)
-	assert.ErrorIs(t, gerr, unix.EOPNOTSUPP)
+	n, err := unix.Llistxattr(filepath.Join(lowerDir, "plain.txt"), nil)
+	assert.NoError(err)
+	assert.Zero(n)
+	_, err = unix.Lgetxattr(filepath.Join(lowerDir, "plain.txt"), "user.missing", nil)
+	assert.ErrorIs(err, unix.EOPNOTSUPP)
 
 	ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=off")
 	p := filepath.Join(ov.merged, "plain.txt")
-	n, lerr = unix.Llistxattr(p, nil)
-	assert.NoError(t, lerr)
-	assert.Zero(t, n)
+	n, err = unix.Llistxattr(p, nil)
+	assert.NoError(err)
+	assert.Zero(n)
 	got, err := os.ReadFile(p)
-	assert.NoError(t, err)
-	assert.Equal(t, "no-xattrs-here", string(got))
+	assert.NoError(err)
+	assert.Equal("no-xattrs-here", string(got))
 
-	assert.NoError(t, unix.Lsetxattr(p, "user.added", []byte("from-upper"), 0))
-	assert.Equal(t, []byte("from-upper"), fstest.Xattr(t, p, "user.added"))
+	assert.NoError(unix.Lsetxattr(p, "user.added", []byte("from-upper"), 0))
+	assert.Equal([]byte("from-upper"), fstest.Xattr(t, p, "user.added"))
 
 	capNetBind := fstest.EncodeFileCaps(1<<unix.CAP_NET_BIND_SERVICE, 0)
-	assert.NoError(t, unix.Lsetxattr(p, "security.capability", capNetBind, 0))
-	assert.Equal(t, capNetBind, fstest.Xattr(t, p, "security.capability"))
+	assert.NoError(unix.Lsetxattr(p, "security.capability", capNetBind, 0))
+	assert.Equal(capNetBind, fstest.Xattr(t, p, "security.capability"))
 
 	fstest.DropCaches(t, "3")
-	assert.Equal(t, []byte("from-upper"), fstest.Xattr(t, p, "user.added"))
-	assert.Equal(t, capNetBind, fstest.Xattr(t, p, "security.capability"))
+	assert.Equal([]byte("from-upper"), fstest.Xattr(t, p, "user.added"))
+	assert.Equal(capNetBind, fstest.Xattr(t, p, "security.capability"))
 }
 
 // TestIDMappedMount verifies `open_tree(OPEN_TREE_CLONE)` +
@@ -263,18 +222,16 @@ func TestIDMappedMount(t *testing.T) {
 	for _, lower := range overlayLowers {
 		t.Run(lower.name, func(t *testing.T) {
 			t.Parallel()
+			assert := assert.New(t)
+			require := require.New(t)
 			lower.require(t)
 
 			_, mnt := lower.build(t, "idmap", func(src string) {
 				p := filepath.Join(src, "owned")
-				if !assert.NoError(t, os.WriteFile(p, []byte("idmap-ok"), 0o644)) ||
-					!assert.NoError(t, os.Lchown(p, 1000, 2000)) {
-					t.FailNow()
-				}
+				require.NoError(os.WriteFile(p, []byte("idmap-ok"), 0o644))
+				require.NoError(os.Lchown(p, 1000, 2000))
 			})
 
-			// Spawn a helper process inside a mapped user namespace so we can
-			// pass its `/proc/<pid>/ns/user` fd to `mount_setattr(MOUNT_ATTR_IDMAP)`.
 			cmd := exec.Command("/bin/sh", "-c", "echo ready; read _")
 			cmd.SysProcAttr = &syscall.SysProcAttr{
 				Cloneflags: unix.CLONE_NEWUSER,
@@ -287,13 +244,9 @@ func TestIDMappedMount(t *testing.T) {
 				},
 			}
 			stdin, err := cmd.StdinPipe()
-			if !assert.NoError(t, err) {
-				t.FailNow()
-			}
+			require.NoError(err)
 			stdout, err := cmd.StdoutPipe()
-			if !assert.NoError(t, err) {
-				t.FailNow()
-			}
+			require.NoError(err)
 			if err := cmd.Start(); err != nil {
 				env.Skipf(t, "CLONE_NEWUSER helper unavailable: %v", err)
 			}
@@ -309,18 +262,14 @@ func TestIDMappedMount(t *testing.T) {
 			}
 
 			usernsFD, err := unix.Open(fmt.Sprintf("/proc/%d/ns/user", cmd.Process.Pid), unix.O_RDONLY|unix.O_CLOEXEC, 0)
-			if !assert.NoError(t, err) {
-				t.FailNow()
-			}
+			require.NoError(err)
 			defer func() { _ = unix.Close(usernsFD) }()
 
 			treeFD, err := unix.OpenTree(unix.AT_FDCWD, mnt, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
 			if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) {
 				t.Skipf("open_tree(OPEN_TREE_CLONE) unsupported on this kernel: %v", err)
 			}
-			if !assert.NoError(t, err) {
-				t.FailNow()
-			}
+			require.NoError(err)
 			defer func() { _ = unix.Close(treeFD) }()
 
 			attr := &unix.MountAttr{
@@ -331,29 +280,22 @@ func TestIDMappedMount(t *testing.T) {
 				if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) {
 					t.Skipf("MOUNT_ATTR_IDMAP unsupported on %s on this kernel: %v", lower.name, err)
 				}
-				assert.NoError(t, err)
-				t.FailNow()
+				require.NoError(err)
 			}
 
 			target := filepath.Join(env.WorkDir(t), "idmapped")
-			if !assert.NoError(t, os.MkdirAll(target, 0o755)) {
-				t.FailNow()
-			}
-			if !assert.NoError(t, unix.MoveMount(treeFD, "", unix.AT_FDCWD, target, unix.MOVE_MOUNT_F_EMPTY_PATH)) {
-				t.FailNow()
-			}
+			require.NoError(os.MkdirAll(target, 0o755))
+			require.NoError(unix.MoveMount(treeFD, "", unix.AT_FDCWD, target, unix.MOVE_MOUNT_F_EMPTY_PATH))
 			t.Cleanup(func() { mount.Unmount(target) })
 
 			var st unix.Stat_t
-			if !assert.NoError(t, unix.Lstat(filepath.Join(target, "owned"), &st)) {
-				t.FailNow()
-			}
-			assert.Equal(t, uint32(101000), st.Uid)
-			assert.Equal(t, uint32(202000), st.Gid)
+			require.NoError(unix.Lstat(filepath.Join(target, "owned"), &st))
+			assert.Equal(uint32(101000), st.Uid)
+			assert.Equal(uint32(202000), st.Gid)
 
 			data, err := os.ReadFile(filepath.Join(target, "owned"))
-			assert.NoError(t, err)
-			assert.Equal(t, "idmap-ok", string(data))
+			assert.NoError(err)
+			assert.Equal("idmap-ok", string(data))
 		})
 	}
 }

@@ -15,15 +15,6 @@ import (
 	"github.com/pkg/errors"
 )
 
-// validateBootstrapEntryName reports an error if name is not a plain single
-// path component suitable for placement under image/ in a bootstrap tar.
-func validateBootstrapEntryName(name string) error {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
-		return errors.Errorf("invalid bootstrap tar entry name %q", name)
-	}
-	return nil
-}
-
 // WriteBootstrapTar writes the `image/` directory, the `image/image.boot` file,
 // one `image/<full_blob_sha256>.blob.meta` entry per layer, and optionally
 // extra appended files into tw. The caller owns tw and must close it.
@@ -41,8 +32,8 @@ func validateBootstrapTarEntries(blobMetas []BlobMetaFile, appendFiles []AppendF
 	seenMetas := make(map[string][]byte, len(blobMetas))
 	uniqueMetas := make([]BlobMetaFile, 0, len(blobMetas))
 	for _, meta := range blobMetas {
-		if err := validateBootstrapEntryName(meta.Name); err != nil {
-			return nil, err
+		if meta.Name == "" || meta.Name == "." || meta.Name == ".." || strings.ContainsAny(meta.Name, "/\x00") {
+			return nil, errors.Errorf("invalid bootstrap tar entry name %q", meta.Name)
 		}
 		if prev, exists := seenMetas[meta.Name]; exists {
 			if !bytes.Equal(prev, meta.Data) {
@@ -59,8 +50,8 @@ func validateBootstrapTarEntries(blobMetas []BlobMetaFile, appendFiles []AppendF
 		uniqueMetas = append(uniqueMetas, meta)
 	}
 	for _, f := range appendFiles {
-		if err := validateBootstrapEntryName(f.Name); err != nil {
-			return nil, err
+		if f.Name == "" || f.Name == "." || f.Name == ".." || strings.ContainsAny(f.Name, "/\x00") {
+			return nil, errors.Errorf("invalid bootstrap tar entry name %q", f.Name)
 		}
 		entryPath := "image/" + f.Name
 		if _, exists := usedPaths[entryPath]; exists {

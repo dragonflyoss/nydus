@@ -14,12 +14,10 @@
 //! dumpdir members are directories, and OCI whiteouts emit [`Kind::Whiteout`]
 //! markers for `merge` to apply across layers.
 
-use super::acl::{
-    is_clear_value, validate_v2_payload, POSIX_ACL_ACCESS_XATTR, POSIX_ACL_DEFAULT_XATTR,
-};
+use super::acl::{self, POSIX_ACL_ACCESS_XATTR, POSIX_ACL_DEFAULT_XATTR};
 use super::path::{
-    clean, join, resolve_root_path, split, split_components, RootPathLstat, OCI_OPAQUE_MARKER,
-    OCI_WHITEOUT_PREFIX,
+    clean, join, resolve_root_path, split, split_components, split_owned_components, RootPathLstat,
+    OCI_OPAQUE_MARKER, OCI_WHITEOUT_PREFIX,
 };
 use nydus_error::{Context, Error, Result};
 use std::cell::RefCell;
@@ -165,7 +163,10 @@ pub(super) fn normalize<R: Read>(
             .apply(&hdr)
             .with_context(|| format!("layer tar member {}", show(&hdr.name)))?;
 
-        if let Some(member) = explicit_dir_member(&hdr, &members) {
+        if let Some(member) = members
+            .last()
+            .filter(|member| hdr.typeflag != XGLOBAL && matches!(member.kind, Kind::Dir))
+        {
             dirs.push(DirRestamp {
                 name: clean(&hdr.name),
                 resolved: member.path.clone(),
@@ -200,12 +201,6 @@ pub(super) fn normalize<R: Read>(
     Ok(())
 }
 
-fn explicit_dir_member<'a>(hdr: &Header, members: &'a [Member]) -> Option<&'a Member> {
-    members
-        .last()
-        .filter(|member| hdr.typeflag != XGLOBAL && matches!(member.kind, Kind::Dir))
-}
-
 fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidParameter(msg.into())
 }
@@ -216,10 +211,6 @@ fn bad_header() -> Error {
 
 fn unexpected_eof() -> Error {
     io::Error::from(io::ErrorKind::UnexpectedEof).into()
-}
-
-fn sparse_too_long() -> Error {
-    invalid("sparse map too long")
 }
 
 fn show(p: &[u8]) -> String {
@@ -242,12 +233,177 @@ struct Header {
     pax: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
+impl Header {
+    fn parse(blk: &[u8; BLOCK]) -> Result<Self> {
+        let format = Format::detect(blk)?;
+        let mut hdr = Self {
+            typeflag: blk[156],
+            name: cut_nul(&blk[..100]).to_vec(),
+            linkname: cut_nul(&blk[157..257]).to_vec(),
+            size: parse_numeric(&blk[124..136])?,
+            mode: parse_numeric(&blk[100..108])?,
+            uid: parse_numeric(&blk[108..116])?,
+            gid: parse_numeric(&blk[116..124])?,
+            mtime: (parse_numeric(&blk[136..148])?, 0),
+            ..Default::default()
+        };
+        if format == Format::V7 {
+            return Ok(hdr);
+        }
+        hdr.devmajor = parse_numeric(&blk[329..337])?;
+        hdr.devminor = parse_numeric(&blk[337..345])?;
+        let prefix = match format {
+            Format::Star => {
+                parse_numeric(&blk[476..488])?;
+                parse_numeric(&blk[488..500])?;
+                cut_nul(&blk[345..476])
+            }
+            Format::Gnu => {
+                // Writers before Go 1.8 put a USTAR prefix where GNU keeps
+                // atime and ctime; Go takes times that fail to parse for one.
+                let times = [&blk[345..357], &blk[357..369]];
+                if times.iter().all(|t| t[0] == 0 || parse_numeric(t).is_ok()) {
+                    &[][..]
+                } else {
+                    Some(cut_nul(&blk[345..500]))
+                        .filter(|p| p.is_ascii())
+                        .unwrap_or_default()
+                }
+            }
+            _ => cut_nul(&blk[345..500]),
+        };
+        if !prefix.is_empty() {
+            hdr.name = [prefix, b"/", &hdr.name].concat();
+        }
+        Ok(hdr)
+    }
+
+    /// Returns whether this header's tar type carries no file body in the archive.
+    fn is_bodyless(&self) -> bool {
+        matches!(
+            self.typeflag,
+            LINK | SYMLINK | CHAR | BLOCK_DEV | DIR | FIFO
+        )
+    }
+
+    /// Applies the PAX records Go's reader interprets to this header; an empty
+    /// value keeps the header's field.
+    fn merge_pax(&mut self, records: BTreeMap<Vec<u8>, Vec<u8>>) -> Result<()> {
+        for (key, value) in &records {
+            if value.is_empty() {
+                continue;
+            }
+            match key.as_slice() {
+                b"path" => self.name = value.clone(),
+                b"linkpath" => self.linkname = value.clone(),
+                b"uid" => self.uid = parse_int(value)?,
+                b"gid" => self.gid = parse_int(value)?,
+                b"size" => self.size = parse_int(value)?,
+                b"mtime" => self.mtime = parse_pax_time(value)?,
+                b"atime" | b"ctime" => {
+                    parse_pax_time(value)?;
+                }
+                _ => {}
+            }
+        }
+        self.pax = records;
+        Ok(())
+    }
+
+    /// Filters and validates `SCHILY.xattr.*` PAX records matching containerd's
+    /// `lsetxattr` rules. Explicit POSIX ACL clears are kept as empty sentinels so
+    /// same-layer updates and `nydus merge` remove copied-up or inherited ACLs.
+    fn extract_xattrs(&self, typeflag: u8) -> Result<Xattrs> {
+        let mut xattrs = Xattrs::new();
+
+        for (key, value) in &self.pax {
+            let Some(name) = key.strip_prefix(b"SCHILY.xattr.") else {
+                continue;
+            };
+
+            if name.starts_with(b"trusted.") {
+                continue;
+            }
+
+            let bad = || invalid(format!("invalid xattr {}", show(name)));
+            if name.is_empty() || name.len() > XATTR_NAME_MAX || value.len() > XATTR_SIZE_MAX {
+                return Err(bad());
+            }
+
+            if name.starts_with(b"user.") {
+                if typeflag != REG && typeflag != DIR {
+                    continue;
+                }
+                if name == b"user." {
+                    return Err(bad());
+                }
+            } else if name.starts_with(b"security.") {
+                if name == b"security." {
+                    return Err(bad());
+                }
+            } else if name == POSIX_ACL_ACCESS_XATTR || name == POSIX_ACL_DEFAULT_XATTR {
+                if typeflag == SYMLINK {
+                    continue;
+                }
+
+                if acl::is_clear_value(value) {
+                    if name == POSIX_ACL_DEFAULT_XATTR && typeflag != DIR {
+                        continue;
+                    }
+                    xattrs.insert(name.to_vec(), Vec::new());
+                    continue;
+                }
+
+                if name == POSIX_ACL_DEFAULT_XATTR && typeflag != DIR {
+                    return Err(invalid("default ACL on a non-directory"));
+                }
+
+                acl::validate_v2_payload(value)
+                    .with_context(|| format!("invalid xattr {}", show(name)))?;
+            } else {
+                continue;
+            }
+
+            xattrs.insert(name.to_vec(), value.clone());
+        }
+
+        Ok(xattrs)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Format {
     V7,
     Ustar,
     Star,
     Gnu,
+}
+
+impl Format {
+    /// Identifies the header format by its magic if its checksum is valid,
+    /// computed with bytes taken as either unsigned or signed.
+    fn detect(blk: &[u8; BLOCK]) -> Result<Self> {
+        let sum = parse_octal(&blk[148..156])?;
+        let (mut unsigned, mut signed) = (0i64, 0i64);
+        for (i, &c) in blk.iter().enumerate() {
+            let c = if (148..156).contains(&i) { b' ' } else { c };
+            unsigned += i64::from(c);
+            signed += i64::from(c as i8);
+        }
+        if sum != unsigned && sum != signed {
+            return Err(bad_header());
+        }
+        let (magic, version) = (&blk[257..263], &blk[263..265]);
+        Ok(if magic == b"ustar\0" && &blk[508..512] == b"tar\0" {
+            Self::Star
+        } else if magic == b"ustar\0" {
+            Self::Ustar
+        } else if magic == b"ustar " && version == b" \0" {
+            Self::Gnu
+        } else {
+            Self::V7
+        })
+    }
 }
 
 /// A port of Go's `archive/tar` reader. As a [`Read`], it yields the
@@ -307,14 +463,14 @@ impl<R: Read> TarReader<R> {
                 }
                 return Err(bad_header());
             }
-            let mut hdr = parse_header(&blk)?;
+            let mut hdr = Header::parse(&blk)?;
             self.set_body(&hdr)?;
             match hdr.typeflag {
                 XHEADER | XGLOBAL => {
                     let records = parse_pax(&self.read_special()?)?;
                     if hdr.typeflag == XGLOBAL {
                         // Go ignores what a global header's records fail.
-                        let _ = merge_pax(&mut hdr, records);
+                        let _ = hdr.merge_pax(records);
                         return Ok(Some(hdr));
                     }
                     pax = Some(records);
@@ -323,7 +479,7 @@ impl<R: Read> TarReader<R> {
                 GNU_LONGLINK => long_link = cut_nul(&self.read_special()?).to_vec(),
                 _ => {
                     if let Some(records) = pax.take() {
-                        merge_pax(&mut hdr, records)?;
+                        hdr.merge_pax(records)?;
                     }
                     if !long_name.is_empty() {
                         hdr.name = long_name;
@@ -354,7 +510,7 @@ impl<R: Read> TarReader<R> {
     }
 
     fn set_body(&mut self, hdr: &Header) -> Result<()> {
-        let size = if is_bodyless_type(hdr.typeflag) {
+        let size = if hdr.is_bodyless() {
             0
         } else {
             u64::try_from(hdr.size).map_err(|_| bad_header())?
@@ -383,7 +539,7 @@ impl<R: Read> TarReader<R> {
                 None => return Ok(()),
             }
         };
-        if hdr.size < 0 || is_bodyless_type(hdr.typeflag) {
+        if hdr.size < 0 || hdr.is_bodyless() {
             return Err(bad_header());
         }
         let mut end = 0;
@@ -416,7 +572,7 @@ impl<R: Read> TarReader<R> {
         hdr: &mut Header,
         blk: &[u8; BLOCK],
     ) -> Result<Vec<(i64, i64)>> {
-        if format(blk)? != Format::Gnu {
+        if Format::detect(blk)? != Format::Gnu {
             return Err(bad_header());
         }
         hdr.size = parse_numeric(&blk[483..495])?;
@@ -426,7 +582,7 @@ impl<R: Read> TarReader<R> {
         let mut total = entries.len() as u64;
         loop {
             if total >= MAX_SPECIAL_FILE {
-                return Err(sparse_too_long());
+                return Err(invalid("sparse map too long"));
             }
             let (list, extended) = entries.split_at(entries.len() - 1);
             for entry in list.chunks(24) {
@@ -512,7 +668,7 @@ impl<R: Read> TarReader<R> {
         let mut have = buf.iter().filter(|&&c| c == b'\n').count();
         while have < lines {
             if (buf.len() + BLOCK) as u64 > MAX_SPECIAL_FILE {
-                return Err(sparse_too_long());
+                return Err(invalid("sparse map too long"));
             }
             let mut blk = [0u8; BLOCK];
             if read_full(self, &mut blk)? < BLOCK {
@@ -605,11 +761,6 @@ impl<R: Read> Read for TarReader<R> {
     }
 }
 
-/// Returns whether tar `typeflag` carries no file body in the archive.
-fn is_bodyless_type(typeflag: u8) -> bool {
-    matches!(typeflag, LINK | SYMLINK | CHAR | BLOCK_DEV | DIR | FIFO)
-}
-
 /// Fills `buf` unless the stream ends first, retrying `EINTR` and returning the bytes read.
 pub(super) fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut n = 0;
@@ -630,76 +781,7 @@ fn cut_nul(b: &[u8]) -> &[u8] {
 
 /// Reports whether a 512-byte block has a valid tar header checksum.
 pub(super) fn is_valid_tar_header_block(blk: &[u8; BLOCK]) -> bool {
-    format(blk).is_ok()
-}
-
-/// Identifies the header format by its magic, if its checksum is valid,
-/// computed with bytes taken as either unsigned or signed.
-fn format(blk: &[u8; BLOCK]) -> Result<Format> {
-    let sum = parse_octal(&blk[148..156])?;
-    let (mut unsigned, mut signed) = (0i64, 0i64);
-    for (i, &c) in blk.iter().enumerate() {
-        let c = if (148..156).contains(&i) { b' ' } else { c };
-        unsigned += i64::from(c);
-        signed += i64::from(c as i8);
-    }
-    if sum != unsigned && sum != signed {
-        return Err(bad_header());
-    }
-    let (magic, version) = (&blk[257..263], &blk[263..265]);
-    Ok(if magic == b"ustar\0" && &blk[508..512] == b"tar\0" {
-        Format::Star
-    } else if magic == b"ustar\0" {
-        Format::Ustar
-    } else if magic == b"ustar " && version == b" \0" {
-        Format::Gnu
-    } else {
-        Format::V7
-    })
-}
-
-fn parse_header(blk: &[u8; BLOCK]) -> Result<Header> {
-    let format = format(blk)?;
-    let mut hdr = Header {
-        typeflag: blk[156],
-        name: cut_nul(&blk[..100]).to_vec(),
-        linkname: cut_nul(&blk[157..257]).to_vec(),
-        size: parse_numeric(&blk[124..136])?,
-        mode: parse_numeric(&blk[100..108])?,
-        uid: parse_numeric(&blk[108..116])?,
-        gid: parse_numeric(&blk[116..124])?,
-        mtime: (parse_numeric(&blk[136..148])?, 0),
-        ..Default::default()
-    };
-    if format == Format::V7 {
-        return Ok(hdr);
-    }
-    hdr.devmajor = parse_numeric(&blk[329..337])?;
-    hdr.devminor = parse_numeric(&blk[337..345])?;
-    let prefix = match format {
-        Format::Star => {
-            parse_numeric(&blk[476..488])?;
-            parse_numeric(&blk[488..500])?;
-            cut_nul(&blk[345..476])
-        }
-        Format::Gnu => {
-            // Writers before Go 1.8 put a USTAR prefix where GNU keeps
-            // atime and ctime; Go takes times that fail to parse for one.
-            let times = [&blk[345..357], &blk[357..369]];
-            if times.iter().all(|t| t[0] == 0 || parse_numeric(t).is_ok()) {
-                &[][..]
-            } else {
-                Some(cut_nul(&blk[345..500]))
-                    .filter(|p| p.is_ascii())
-                    .unwrap_or_default()
-            }
-        }
-        _ => cut_nul(&blk[345..500]),
-    };
-    if !prefix.is_empty() {
-        hdr.name = [prefix, b"/", &hdr.name].concat();
-    }
-    Ok(hdr)
+    Format::detect(blk).is_ok()
 }
 
 /// Parses a numeric header field: base-256 if the high bit is set, octal
@@ -826,34 +908,6 @@ fn parse_pax(mut buf: &[u8]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
     Ok(records)
 }
 
-/// Applies the PAX records Go's reader interprets to `hdr`; an empty value
-/// keeps the header's.
-fn merge_pax(hdr: &mut Header, records: BTreeMap<Vec<u8>, Vec<u8>>) -> Result<()> {
-    for (key, value) in &records {
-        if value.is_empty() {
-            continue;
-        }
-        match key.as_slice() {
-            b"path" => hdr.name = value.clone(),
-            b"linkpath" => hdr.linkname = value.clone(),
-            b"uid" => hdr.uid = parse_int(value)?,
-            b"gid" => hdr.gid = parse_int(value)?,
-            b"size" => hdr.size = parse_int(value)?,
-            b"mtime" => hdr.mtime = parse_pax_time(value)?,
-            b"atime" | b"ctime" => {
-                parse_pax_time(value)?;
-            }
-            _ => {}
-        }
-    }
-    hdr.pax = records;
-    Ok(())
-}
-
-fn components(p: &[u8]) -> Vec<Vec<u8>> {
-    p.split(|&c| c == b'/').map(<[u8]>::to_vec).collect()
-}
-
 type NodeRef = Rc<RefCell<Node>>;
 
 /// What later members observe of an applied inode. Hard links share one.
@@ -871,19 +925,20 @@ struct Node {
     children: HashMap<Vec<u8>, NodeRef>,
 }
 
-/// A directory as Apply and `nydus build` create one implicitly: 0755
-/// root:root. Apply dates it to the time it ran, which no layer can
-/// reproduce, so it gets the epoch, as `nydus build` gives it.
-fn new_dir() -> NodeRef {
-    new_node(DIR, 0o755)
-}
+impl Node {
+    /// Creates an implicit directory (0755 root:root, epoch mtime) matching
+    /// Apply and `nydus build`.
+    fn dir() -> NodeRef {
+        Self::new(DIR, 0o755)
+    }
 
-fn new_node(typeflag: u8, mode: u32) -> NodeRef {
-    Rc::new(RefCell::new(Node {
-        typeflag,
-        mode,
-        ..Default::default()
-    }))
+    fn new(typeflag: u8, mode: u32) -> NodeRef {
+        Rc::new(RefCell::new(Self {
+            typeflag,
+            mode,
+            ..Default::default()
+        }))
+    }
 }
 
 struct Tree {
@@ -892,7 +947,7 @@ struct Tree {
 
 impl Tree {
     fn new() -> Self {
-        Tree { root: new_dir() }
+        Tree { root: Node::dir() }
     }
 
     /// Records `hdr` the way Apply lands it and returns the members to
@@ -925,7 +980,7 @@ impl Tree {
             // global header. Do not turn this into a whiteout of older layers.
             if existing.is_some() {
                 parent.borrow_mut().children.remove(&basename);
-                out.push(Member::remove(components(rel)));
+                out.push(Member::remove(split_owned_components(rel)));
             }
             return Ok(out);
         }
@@ -939,13 +994,13 @@ impl Tree {
             }) {
                 if parent.borrow_mut().children.remove(victim_name).is_some() {
                     let victim_path = join(&[&parent_path, victim_name]);
-                    out.push(Member::remove(components(&victim_path[1..])));
+                    out.push(Member::remove(split_owned_components(&victim_path[1..])));
                 }
             }
 
             let mtime = bound_time(hdr.mtime);
             out.push(Member {
-                path: components(rel),
+                path: split_owned_components(rel),
                 kind: Kind::Whiteout,
                 mode: 0o644,
                 uid: apply_id(hdr.uid, 0),
@@ -982,8 +1037,8 @@ impl Tree {
 
         let mut mode = (hdr.mode & 0o7777) as u32;
         let (node, kind) = match typeflag {
-            DIR => (existing.clone().unwrap_or_else(new_dir), Kind::Dir),
-            REG => (new_node(REG, 0), Kind::Reg(hdr.size as u64)),
+            DIR => (existing.clone().unwrap_or_else(Node::dir), Kind::Dir),
+            REG => (Node::new(REG, 0), Kind::Reg(hdr.size as u64)),
             CHAR | BLOCK_DEV => {
                 // mknod(2) keeps 12 bits of major and 20 of minor.
                 let rdev = libc::makedev(hdr.devmajor as u32 & 0xfff, hdr.devminor as u32 & 0xfffff)
@@ -993,9 +1048,9 @@ impl Tree {
                 } else {
                     Kind::Block(rdev)
                 };
-                (new_node(typeflag, 0), kind)
+                (Node::new(typeflag, 0), kind)
             }
-            FIFO => (new_node(FIFO, 0), Kind::Fifo),
+            FIFO => (Node::new(FIFO, 0), Kind::Fifo),
             SYMLINK => {
                 if hdr.linkname.is_empty() {
                     return Err(invalid("empty symlink target"));
@@ -1005,7 +1060,7 @@ impl Tree {
                 }
 
                 mode = 0o777;
-                let node = new_node(SYMLINK, 0);
+                let node = Node::new(SYMLINK, 0);
                 node.borrow_mut().linkname = hdr.linkname.clone();
                 (node, Kind::Symlink(hdr.linkname.clone()))
             }
@@ -1024,7 +1079,7 @@ impl Tree {
                     return Err(invalid(format!("{} is a directory", what())));
                 }
 
-                (node, Kind::Link(components(&link_target[1..])))
+                (node, Kind::Link(split_owned_components(&link_target[1..])))
             }
         };
 
@@ -1052,7 +1107,7 @@ impl Tree {
         let inherit_uid = hdr.uid as u32 == u32::MAX && n.inherit_uid;
         let inherit_gid = hdr.gid as u32 == u32::MAX && n.inherit_gid;
 
-        let mut xattrs = apply_xattrs(n.typeflag, &hdr.pax)?;
+        let mut xattrs = hdr.extract_xattrs(n.typeflag)?;
         if typeflag == DIR {
             // Apply sets xattrs on the directory it merges into.
             n.xattrs.append(&mut xattrs);
@@ -1072,7 +1127,7 @@ impl Tree {
 
         parent.borrow_mut().children.insert(basename, node);
         out.push(Member {
-            path: components(rel),
+            path: split_owned_components(rel),
             kind,
             mode: mode as u16,
             uid,
@@ -1105,7 +1160,7 @@ impl Tree {
                 Some(node) if node.borrow().typeflag == DIR => node,
                 Some(_) => return Err(invalid(format!("parent {} is not a directory", show(p)))),
                 None => {
-                    let node = new_dir();
+                    let node = Node::dir();
                     let (setgid, parent_gid) = {
                         let cur = cur.borrow();
                         (cur.mode & 0o2000 != 0, cur.gid)
@@ -1121,7 +1176,7 @@ impl Tree {
                     }
                     if emit_all || setgid {
                         out.push(Member {
-                            path: components(&dir),
+                            path: split_owned_components(&dir),
                             kind: Kind::ImplicitDir,
                             mode: 0o755,
                             uid: 0,
@@ -1238,7 +1293,7 @@ impl Tree {
             }
 
             let Some(node) = self.lookup(&p).with_context(what)? else {
-                let cur = components(&p[1..]);
+                let cur = split_owned_components(&p[1..]);
                 if (1..=resolved.len()).any(|len| removed.contains(&resolved[..len]))
                     || (1..=cur.len()).any(|len| removed.contains(&cur[..len]))
                 {
@@ -1266,7 +1321,7 @@ impl Tree {
 
             node.mtime = mtime;
             out.push(Member {
-                path: components(&name),
+                path: split_owned_components(&name),
                 kind: Kind::Restamp,
                 mode: node.mode as u16,
                 uid: node.uid,
@@ -1300,65 +1355,6 @@ fn validate_whiteout(p: &[u8]) -> Result<()> {
         return Err(invalid(format!("invalid whiteout name {}", show(base))));
     }
     Ok(())
-}
-
-/// Filters and validates `SCHILY.xattr.*` PAX records matching containerd's
-/// `lsetxattr` rules. Explicit POSIX ACL clears are kept as empty sentinels so
-/// same-layer updates and `nydus merge` remove copied-up or inherited ACLs.
-fn apply_xattrs(typeflag: u8, records: &BTreeMap<Vec<u8>, Vec<u8>>) -> Result<Xattrs> {
-    let mut xattrs = Xattrs::new();
-
-    for (key, value) in records {
-        let Some(name) = key.strip_prefix(b"SCHILY.xattr.") else {
-            continue;
-        };
-
-        if name.starts_with(b"trusted.") {
-            continue;
-        }
-
-        let bad = || invalid(format!("invalid xattr {}", show(name)));
-        if name.is_empty() || name.len() > XATTR_NAME_MAX || value.len() > XATTR_SIZE_MAX {
-            return Err(bad());
-        }
-
-        if name.starts_with(b"user.") {
-            if typeflag != REG && typeflag != DIR {
-                continue;
-            }
-            if name == b"user." {
-                return Err(bad());
-            }
-        } else if name.starts_with(b"security.") {
-            if name == b"security." {
-                return Err(bad());
-            }
-        } else if name == POSIX_ACL_ACCESS_XATTR || name == POSIX_ACL_DEFAULT_XATTR {
-            if typeflag == SYMLINK {
-                continue;
-            }
-
-            if is_clear_value(value) {
-                if name == POSIX_ACL_DEFAULT_XATTR && typeflag != DIR {
-                    continue;
-                }
-                xattrs.insert(name.to_vec(), Vec::new());
-                continue;
-            }
-
-            if name == POSIX_ACL_DEFAULT_XATTR && typeflag != DIR {
-                return Err(invalid("default ACL on a non-directory"));
-            }
-
-            validate_v2_payload(value).with_context(|| format!("invalid xattr {}", show(name)))?;
-        } else {
-            continue;
-        }
-
-        xattrs.insert(name.to_vec(), value.clone());
-    }
-
-    Ok(xattrs)
 }
 
 /// Bounds a time to what Apply's `os.Chtimes` can set, the epoch otherwise.

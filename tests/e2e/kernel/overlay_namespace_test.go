@@ -591,12 +591,14 @@ func runOverlayNamespace(t *testing.T, lower overlayLower) {
 		stopDrop := make(chan struct{})
 		var dropWG sync.WaitGroup
 		dropWG.Go(func() {
+			tick := time.NewTicker(25 * time.Millisecond)
+			defer tick.Stop()
 			for {
 				select {
 				case <-stopDrop:
 					return
-				case <-time.After(25 * time.Millisecond):
-					fstest.DropCaches(t, "3")
+				case <-tick.C:
+					assert.NoError(t, fstest.WriteDropCaches("3"))
 				}
 			}
 		})

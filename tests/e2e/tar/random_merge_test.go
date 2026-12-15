@@ -12,27 +12,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
-	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 )
 
 const defaultRandomMergeSeeds = 24
-
-// randomMergeLayouts are the layer layouts every random stack is built and
-// merged with: the default native z_erofs layout, the exact layout
-// containerd-vci-ebs-nydus converts layers with (2 MiB data alignment, no
-// chunk digests), the chunk-based RAFS-style layout and the uncompressed
-// native raw-device layout.
-var randomMergeLayouts = []fixture.Layout{
-	{Name: "tar-erofs-lz4", Tar: true, Native: true, Args: []string{"--compressor", "erofs-lz4"}},
-	{Name: "tar-erofs-lz4-ebs", Tar: true, Native: true, Args: []string{"--compressor", "erofs-lz4", "--erofs-data-alignment", "2mib", "--digester", "none"}},
-	{Name: "tar-zstd", Tar: true, Args: []string{"--compressor", "zstd"}},
-	{Name: "tar-erofs-none", Tar: true, Native: true, Args: []string{"--compressor", "erofs-none"}},
-}
 
 // TestRandomMultiLayerMerge performs differential testing across randomly
 // generated 3..6 layer OCI tar stacks against containerd's overlayfs unpack
@@ -40,27 +27,22 @@ var randomMergeLayouts = []fixture.Layout{
 func TestRandomMultiLayerMerge(t *testing.T) {
 	t.Parallel()
 	env.MustHaveRoot(t)
-
-	// Ensure at least one mount backend can execute so the test doesn't
-	// build dozens of layers only to skip every subtest.
-	hasFUSE := true
 	if _, err := os.Stat("/dev/fuse"); err != nil {
-		hasFUSE = false
-	}
-	if !hasFUSE {
 		mount.MustHaveEROFS(t, fixture.MustLayout(t, mergeTarLayout))
 	}
 
 	seeds := env.Int(t, "NYDUS_E2E_MERGE_SEEDS", defaultRandomMergeSeeds)
-	if !assert.Positive(t, seeds) {
-		t.FailNow()
-	}
+	require.Positive(t, seeds)
 
 	for seed := range seeds {
 		t.Run(fmt.Sprintf("seed-%02d", seed), func(t *testing.T) {
 			t.Parallel()
-			rng := newTarRand(0x5000 + uint64(seed))
-			layers := generateRandomLayerStack(t, rng)
+			gen := &mergeStackGen{
+				rng:           newTarRand(0x5000 + uint64(seed)),
+				root:          newSimDir(),
+				whitedOutDirs: map[string]bool{},
+			}
+			layers := gen.generate(t)
 			t.Cleanup(func() {
 				if !t.Failed() {
 					return
@@ -79,19 +61,13 @@ func TestRandomMultiLayerMerge(t *testing.T) {
 				}
 			})
 
-			work := env.WorkDir(t)
-			ref, exempt, err := overlayOracle(t, work, layers)
-			if !assert.NoError(t, err, "oracle failed (seed %d)", seed) {
-				t.FailNow()
-			}
+			ref, exempt, err := overlayOracle(t, env.WorkDir(t), layers)
+			require.NoError(t, err, "oracle failed (seed %d)", seed)
 
-			for _, layout := range randomMergeLayouts {
+			for _, layout := range allMergeLayouts {
 				t.Run(layout.Name, func(t *testing.T) {
 					t.Parallel()
 					img := buildMergedImage(t, env.WorkDir(t), layout, layers)
-					// OverlayFS keeps the lower layer's st_nlink when an upper
-					// layer deletes one link of a lower hardlink group, while
-					// CompareTree still verifies hardlink inode identity.
 					verifyMergedTree(t, img, ref, exempt, false)
 				})
 			}
@@ -119,9 +95,8 @@ func newSimDir() *simNode {
 }
 
 func (n *simNode) lookup(rel string) *simNode {
-	parts := strings.Split(strings.Trim(rel, "/"), "/")
 	cur := n
-	for _, p := range parts {
+	for _, p := range strings.Split(strings.Trim(rel, "/"), "/") {
 		if p == "" {
 			continue
 		}
@@ -134,6 +109,7 @@ func (n *simNode) lookup(rel string) *simNode {
 		}
 		cur = next
 	}
+
 	return cur
 }
 
@@ -154,6 +130,7 @@ func (n *simNode) resolveParent(rel string) (*simNode, string, bool) {
 		}
 		cur = next
 	}
+
 	return cur, parts[len(parts)-1], true
 }
 
@@ -164,6 +141,7 @@ func (n *simNode) dirSet() map[string]bool {
 	for _, d := range dirs {
 		set[d] = true
 	}
+
 	return set
 }
 
@@ -180,6 +158,7 @@ func (n *simNode) hasNonDirPrefix(rel string) bool {
 		}
 		cur = next
 	}
+
 	return false
 }
 
@@ -204,277 +183,103 @@ func (n *simNode) collectPaths(prefix string, dirs, leaves *[]string) {
 	}
 }
 
-func generateRandomLayerStack(t *testing.T, rng *rand.Rand) [][]byte {
-	t.Helper()
+var (
+	mergeTopDirs   = []string{"a", "b", "c", "usr", "usr/bin", "usr/lib"}
+	mergeLeafNames = []string{"f1", "f2", "f3", "x", "y", "z"}
+	mergeXattrKeys = []string{"user.alpha", "user.beta", "user.gamma"}
+	mergeOwnerIDs  = []int{0, 0, 0, 1000, 65535, 65536, 100000, 4294967294}
+	mergeDirModes  = []int64{0o755, 0o750, 0o700, 0o2755, 0o775}
+	mergeFileModes = []int64{0o644, 0o600, 0o755}
+)
 
-	numLayers := 3 + rng.IntN(4) // 3..6 layers
-	mtimeBase := int64(1700000000)
-	root := newSimDir()
+type mergeStackGen struct {
+	rng           *rand.Rand
+	root          *simNode
+	whitedOutDirs map[string]bool
+
+	mtime         time.Time
+	lowerDirs     map[string]bool
+	seenPaths     map[string]bool
+	whitedOutHere map[string]bool
+	layerRegulars []string
+	entries       []tarEntry
+}
+
+func (g *mergeStackGen) generate(t *testing.T) [][]byte {
+	t.Helper()
+	numLayers := 3 + g.rng.IntN(4)
 	layers := make([][]byte, 0, numLayers)
 
-	topDirs := []string{"a", "b", "c", "usr", "usr/bin", "usr/lib"}
-	leafNames := []string{"f1", "f2", "f3", "x", "y", "z"}
-	xattrKeys := []string{"user.alpha", "user.beta", "user.gamma"}
-
-	randPayload := func() []byte {
-		switch rng.IntN(5) {
-		case 0:
-			return nil
-		case 1:
-			return bytes.Repeat([]byte{byte('a' + rng.IntN(26))}, 1+rng.IntN(200))
-		case 2:
-			return bytes.Repeat([]byte{byte('A' + rng.IntN(26))}, 4096+rng.IntN(4096))
-		case 3:
-			// Compressible multi-pcluster payload (> 64 KiB)
-			return bytes.Repeat([]byte(fmt.Sprintf("blk-%d-", rng.IntN(100))), 12000)
-		default:
-			b := make([]byte, 512+rng.IntN(6000))
-			for i := range b {
-				b[i] = byte(rng.IntN(256))
-			}
-			return b
-		}
-	}
-
-	makeXattrs := func(e tarEntry) tarEntry {
-		if rng.IntN(3) != 0 {
-			return e
-		}
-		e.hdr.Format = tar.FormatPAX
-		e.hdr.PAXRecords = map[string]string{}
-		n := 1 + rng.IntN(2)
-		for range n {
-			k := xattrKeys[rng.IntN(len(xattrKeys))]
-			e.hdr.PAXRecords["SCHILY.xattr."+k] = fmt.Sprintf("v-%d", rng.IntN(50))
-		}
-		return e
-	}
-
-	// ids spans compact (16-bit) and extended (32-bit) EROFS inode owners.
-	ids := []int{0, 0, 0, 1000, 65535, 65536, 100000, 4294967294}
-
-	// entryTime mostly keeps the layer's mtime, and sometimes picks the
-	// epoch, sub-second PAX times, post-2038/2106 times or a pre-1970 time
-	// that Apply bounds to the epoch.
-	entryTime := func(def time.Time) (time.Time, bool) {
-		switch rng.IntN(14) {
-		case 0:
-			return time.Unix(0, 0), false
-		case 1, 2:
-			return time.Unix(def.Unix(), int64(1+rng.IntN(999999999))), true
-		case 3:
-			return time.Unix(4102444800, 0), false // 2100-01-01
-		case 4:
-			return time.Unix(5000000000, 0), false // past u32 seconds
-		case 5:
-			return time.Unix(-86400, 0), true
-		default:
-			return def, false
-		}
-	}
-	withTime := func(e tarEntry, def time.Time) tarEntry {
-		t, pax := entryTime(def)
-		e.hdr.ModTime = t
-		if pax {
-			e.hdr.Format = tar.FormatPAX
-		}
-		return e
-	}
-
-	// dirACL returns a POSIX access ACL consistent with mode (owner, mask
-	// and other entries mirror its permission bits), with a named user so
-	// the kernel keeps it rather than folding it into the mode.
-	dirACL := func(mode int64) string {
-		return string(fstest.EncodePOSIXACL([]fstest.ACLEntry{
-			{Tag: fstest.ACLUserObj, Perm: uint16(mode>>6) & 7, ID: fstest.ACLUndefined},
-			{Tag: fstest.ACLUser, Perm: uint16(rng.IntN(8)), ID: 1000},
-			{Tag: fstest.ACLGroupObj, Perm: uint16(rng.IntN(8)), ID: fstest.ACLUndefined},
-			{Tag: fstest.ACLMask, Perm: uint16(mode>>3) & 7, ID: fstest.ACLUndefined},
-			{Tag: fstest.ACLOther, Perm: uint16(mode) & 7, ID: fstest.ACLUndefined},
-		}))
-	}
-
-	// whiteoutEntry returns a whiteout (or opaque marker) named p, usually a
-	// regular file but sometimes a directory, symlink or FIFO: Apply
-	// interprets the name whatever the type.
-	whiteoutEntry := func(p string, mtime time.Time) tarEntry {
-		hdr := tar.Header{Name: p, Typeflag: tar.TypeReg, Mode: 0o644, ModTime: mtime}
-		switch rng.IntN(10) {
-		case 0, 1:
-			hdr.Typeflag = tar.TypeDir
-			hdr.Name = p + "/"
-			hdr.Mode = 0o755
-		case 2:
-			hdr.Typeflag = tar.TypeSymlink
-			hdr.Linkname = "anything"
-			hdr.Mode = 0o777
-		case 3:
-			hdr.Typeflag = tar.TypeFifo
-		}
-		return tarEntry{hdr: hdr}
-	}
-
-	// Track directories removed by a direct `.wh.<dir>` whiteout in an
-	// earlier layer: containerd's mkparent fails with ENOTDIR if a later
-	// layer implicitly creates a subdirectory beneath a physical `c 0 0`
-	// parent whiteout. Opaque directories (`d/.wh..wh..opq`) are NOT tracked
-	// here so implicit recreation beneath an opaque parent is actively fuzzed.
-	whitedOutDirs := map[string]bool{}
-	hasWhitedOutDirAncestor := func(p string) bool {
-		for cur := path.Dir(p); cur != "." && cur != "/" && cur != ""; cur = path.Dir(cur) {
-			if whitedOutDirs[cur] {
-				return true
-			}
-		}
-		return false
-	}
-
 	for layerIdx := range numLayers {
-		mtime := time.Unix(mtimeBase+int64(layerIdx*60), 0)
-
-		// Occasionally emit a completely empty layer to exercise empty-layer skipping.
-		if layerIdx > 0 && rng.IntN(6) == 0 {
-			layers = append(layers, make([]byte, 2*512))
+		if layerIdx > 0 && g.rng.IntN(6) == 0 {
+			layers = append(layers, emptyTar)
 			continue
 		}
 
-		lowerDirs := root.dirSet()
-		var entries []tarEntry
-		seenPaths := map[string]bool{}
-		whitedOutInLayer := map[string]bool{}
-		var layerRegulars []string
+		g.mtime = tarMtime.Add(time.Duration(layerIdx*60) * time.Second)
+		g.lowerDirs = g.root.dirSet()
+		g.seenPaths = map[string]bool{}
+		g.whitedOutHere = map[string]bool{}
+		g.layerRegulars = nil
+		g.entries = nil
 
-		hasWhitedOutPrefix := func(p string) bool {
-			for cur := p; cur != "." && cur != "/" && cur != ""; cur = path.Dir(cur) {
-				if whitedOutInLayer[cur] {
-					return true
-				}
-			}
-			return false
-		}
-
-		addDir := func(p string) {
-			if seenPaths[p] || root.hasNonDirPrefix(p) || hasWhitedOutPrefix(p) {
-				return
-			}
-			parent, base, ok := root.resolveParent(p)
-			if !ok {
-				return
-			}
-			// Explicit dir replaces any lower non-dir (including symlink).
-			if cur, exists := parent.children[base]; !exists || cur.kind != simDir {
-				parent.children[base] = newSimDir()
-			}
-			mode := []int64{0o755, 0o750, 0o700, 0o2755, 0o775}[rng.IntN(5)]
-			uid := ids[rng.IntN(len(ids))]
-			gid := ids[rng.IntN(len(ids))]
-			if mode&0o2000 != 0 {
-				gid = 1000
-			}
-			e := makeXattrs(tarEntry{
-				hdr: tar.Header{Name: p + "/", Typeflag: tar.TypeDir, Mode: mode, Uid: uid, Gid: gid, ModTime: mtime},
-			})
-			if rng.IntN(4) == 0 {
-				e.hdr.Format = tar.FormatPAX
-				if e.hdr.PAXRecords == nil {
-					e.hdr.PAXRecords = map[string]string{}
-				}
-				e.hdr.PAXRecords["SCHILY.xattr.system.posix_acl_access"] = dirACL(mode)
-			}
-			if rng.IntN(5) == 0 {
-				e.hdr.Format = tar.FormatPAX
-				if e.hdr.PAXRecords == nil {
-					e.hdr.PAXRecords = map[string]string{}
-				}
-				e.hdr.PAXRecords["SCHILY.xattr.system.posix_acl_default"] = dirACL(0o750)
-			}
-			e = withTime(e, mtime)
-			entries = append(entries, e)
-			seenPaths[p] = true
-		}
-
-		// Layer 0: set up base directories and symlinks.
 		if layerIdx == 0 {
-			addDir("usr")
-			addDir("usr/bin")
-			addDir("usr/lib")
-			if rng.IntN(2) == 0 {
-				parent, base, ok := root.resolveParent("bin")
-				if ok {
-					parent.children[base] = &simNode{kind: simSymlink, target: "usr/bin"}
-					entries = append(entries, tarEntry{
-						hdr: tar.Header{Name: "bin", Typeflag: tar.TypeSymlink, Linkname: "usr/bin", Mode: 0o777, ModTime: mtime},
-					})
-					seenPaths["bin"] = true
+			for _, d := range []string{"usr", "usr/bin", "usr/lib"} {
+				g.addDir(d)
+			}
+			for _, s := range []struct{ name, target string }{{"bin", "usr/bin"}, {"lib", "/usr/lib"}} {
+				if g.rng.IntN(2) == 0 {
+					if parent, base, ok := g.root.resolveParent(s.name); ok {
+						parent.children[base] = &simNode{kind: simSymlink, target: s.target}
+						g.entries = append(g.entries, tarSymlink(s.name, s.target).withMtime(g.mtime))
+						g.seenPaths[s.name] = true
+					}
 				}
 			}
-			if rng.IntN(2) == 0 {
-				parent, base, ok := root.resolveParent("lib")
-				if ok {
-					parent.children[base] = &simNode{kind: simSymlink, target: "/usr/lib"}
-					entries = append(entries, tarEntry{
-						hdr: tar.Header{Name: "lib", Typeflag: tar.TypeSymlink, Linkname: "/usr/lib", Mode: 0o777, ModTime: mtime},
-					})
-					seenPaths["lib"] = true
-				}
-			}
-		}
-
-		// Phase 1: emit whiteouts / opaque markers first (matching real OCI diffs).
-		if layerIdx > 0 {
+		} else {
 			var curDirs, curLeaves []string
-			root.collectPaths("", &curDirs, &curLeaves)
+			g.root.collectPaths("", &curDirs, &curLeaves)
 
-			// Opaque dir on 0..1 existing directories.
 			var opaqueDir string
-			if len(curDirs) > 0 && rng.IntN(3) == 0 {
-				d := curDirs[rng.IntN(len(curDirs))]
-				if lowerDirs[d] {
-					parent, base, ok := root.resolveParent(d)
+			if len(curDirs) > 0 && g.rng.IntN(3) == 0 {
+				d := pick(g.rng, curDirs)
+				if g.lowerDirs[d] {
+					parent, base, ok := g.root.resolveParent(d)
 					if ok && parent.children[base] != nil && parent.children[base].kind == simDir {
 						parent.children[base].children = map[string]*simNode{}
-						addDir(d)
+						g.addDir(d)
 						opaqueDir = d
-						opq := whiteoutEntry(d+"/.wh..wh..opq", mtime)
-						if opq.hdr.Typeflag != tar.TypeDir {
-							opq.hdr = tar.Header{Name: d + "/.wh..wh..opq", Typeflag: tar.TypeReg, Mode: 0o644, ModTime: mtime}
+						opq := tarReg(d+"/.wh..wh..opq", "").withMtime(g.mtime)
+						if g.rng.IntN(5) == 0 {
+							opq = tarDir(d+"/.wh..wh..opq/", 0o755).withMtime(g.mtime)
 						}
-						entries = append(entries, opq)
+						g.entries = append(g.entries, opq)
 					}
 				}
 			}
 
-			// Specific whiteouts on 0..3 existing leaves or dirs whose parent
-			// directory already exists in a lower layer (so Linux overlayfs
-			// merges the parent dir instead of exposing c 0 0 in readdir).
 			curDirs, curLeaves = nil, nil
-			root.collectPaths("", &curDirs, &curLeaves)
+			g.root.collectPaths("", &curDirs, &curLeaves)
 			all := append(curLeaves, curDirs...)
 			var whVictims []string
-			whCount := rng.IntN(4)
-			for range whCount {
+			for range g.rng.IntN(4) {
 				if len(all) == 0 {
 					break
 				}
-				victim := all[rng.IntN(len(all))]
-				if opaqueDir != "" && (victim == opaqueDir || strings.HasPrefix(opaqueDir, victim+"/") || strings.HasPrefix(victim, opaqueDir+"/")) {
+				victim := pick(g.rng, all)
+				if opaqueDir != "" && (victim == opaqueDir || strings.HasPrefix(victim, opaqueDir+"/") || strings.HasPrefix(opaqueDir, victim+"/")) {
 					continue
 				}
-				skip := false
-				for _, prev := range whVictims {
-					if victim == prev || strings.HasPrefix(victim, prev+"/") || strings.HasPrefix(prev, victim+"/") {
-						skip = true
-						break
-					}
-				}
-				if skip {
+				if slices.ContainsFunc(whVictims, func(prev string) bool {
+					return victim == prev || strings.HasPrefix(victim, prev+"/") || strings.HasPrefix(prev, victim+"/")
+				}) {
 					continue
 				}
 				dirPart := path.Dir(victim)
-				if dirPart != "." && !lowerDirs[dirPart] {
+				if dirPart != "." && !g.lowerDirs[dirPart] {
 					continue
 				}
-				parent, base, ok := root.resolveParent(victim)
+				parent, base, ok := g.root.resolveParent(victim)
 				if !ok || parent.children[base] == nil {
 					continue
 				}
@@ -482,142 +287,210 @@ func generateRandomLayerStack(t *testing.T, rng *rand.Rand) [][]byte {
 				if dirPart != "." {
 					whPath = dirPart + "/.wh." + base
 				}
-				if seenPaths[whPath] || seenPaths[victim] {
+				if g.seenPaths[whPath] || g.seenPaths[victim] {
 					continue
 				}
 				if parent.children[base].kind == simDir {
-					whitedOutDirs[victim] = true
+					g.whitedOutDirs[victim] = true
 				}
 				delete(parent.children, base)
-				entries = append(entries, whiteoutEntry(whPath, mtime))
-				seenPaths[whPath] = true
-				whitedOutInLayer[victim] = true
+				var whEntry tarEntry
+				switch g.rng.IntN(10) {
+				case 0, 1:
+					whEntry = tarDir(whPath+"/", 0o755).withMtime(g.mtime)
+				case 2:
+					whEntry = tarSymlink(whPath, "anything").withMtime(g.mtime)
+				case 3:
+					whEntry = tarFifo(whPath).withMtime(g.mtime)
+				default:
+					whEntry = tarReg(whPath, "").withMtime(g.mtime)
+				}
+				g.entries = append(g.entries, whEntry)
+				g.seenPaths[whPath] = true
+				g.whitedOutHere[victim] = true
 				whVictims = append(whVictims, victim)
 			}
 		}
 
-		// Phase 2: create / update directories, files, symlinks, hardlinks, FIFOs.
-		// On layers > 0, include lower symlinks (bin, lib) as candidate parents
-		// so implicit upper directories shadowing lower symlinks (and copying
-		// target dir mode/owner/xattrs via mkparent) are actively fuzzed.
-		candidateParents := append([]string{}, topDirs...)
+		candidateParents := slices.Clone(mergeTopDirs)
 		if layerIdx > 0 {
 			for _, symName := range []string{"bin", "lib"} {
-				if node := root.lookup(symName); node != nil && node.kind == simSymlink && !seenPaths[symName] && !whitedOutInLayer[symName] {
+				if node := g.root.lookup(symName); node != nil && node.kind == simSymlink && !g.seenPaths[symName] && !g.whitedOutHere[symName] {
 					candidateParents = append(candidateParents, symName)
 				}
 			}
 		}
 
-		ops := 6 + rng.IntN(8)
-		for range ops {
-			parentName := candidateParents[rng.IntN(len(candidateParents))]
-			leaf := leafNames[rng.IntN(len(leafNames))]
+		for range 6 + g.rng.IntN(8) {
+			parentName := pick(g.rng, candidateParents)
+			leaf := pick(g.rng, mergeLeafNames)
 			fullPath := parentName + "/" + leaf
-			if seenPaths[fullPath] || hasWhitedOutPrefix(fullPath) {
+			if g.seenPaths[fullPath] {
+				continue
+			}
+			whitedOut := false
+			for cur := fullPath; cur != "." && cur != "/" && cur != ""; cur = path.Dir(cur) {
+				if g.whitedOutHere[cur] {
+					whitedOut = true
+					break
+				}
+			}
+			if whitedOut {
 				continue
 			}
 
-			// Emit explicit parent directories when required to avoid hitting
-			// containerd mkparent's ENOTDIR under a prior `.wh.<dir>`, and half
-			// the time otherwise (except lower symlinks, which we also leave
-			// implicit to fuzz implicit-dir shadowing).
 			parentIsLowerSymlink := false
-			if node := root.lookup(parentName); node != nil && node.kind == simSymlink && !seenPaths[parentName] {
+			if node := g.root.lookup(parentName); node != nil && node.kind == simSymlink && !g.seenPaths[parentName] {
 				parentIsLowerSymlink = true
 			}
-			if hasWhitedOutDirAncestor(parentName) {
-				for _, seg := range ancestorPaths(parentName) {
-					addDir(seg)
+			ancestorWhitedOut := false
+			for cur := path.Dir(parentName); cur != "." && cur != "/" && cur != ""; cur = path.Dir(cur) {
+				if g.whitedOutDirs[cur] {
+					ancestorWhitedOut = true
+					break
 				}
-			} else if !parentIsLowerSymlink && rng.IntN(2) == 0 {
-				addDir(parentName)
+			}
+			if ancestorWhitedOut {
+				parts := strings.Split(strings.Trim(parentName, "/"), "/")
+				for i := range parts {
+					g.addDir(strings.Join(parts[:i+1], "/"))
+				}
+			} else if !parentIsLowerSymlink && g.rng.IntN(2) == 0 {
+				g.addDir(parentName)
 			}
 
 			if parentIsLowerSymlink {
-				// Upper implicit dir shadows lower symlink in overlayfs Apply.
-				root.children[parentName] = newSimDir()
+				g.root.children[parentName] = newSimDir()
 			}
-			if root.hasNonDirPrefix(fullPath) {
+			if g.root.hasNonDirPrefix(fullPath) {
 				continue
 			}
-			parent, base, ok := root.resolveParent(fullPath)
+			parent, base, ok := g.root.resolveParent(fullPath)
 			if !ok {
 				continue
 			}
 
-			switch rng.IntN(10) {
-			case 0, 1: // Explicit dir (also updates xattrs on existing dirs)
-				addDir(fullPath)
-			case 2: // Symlink leaf
-				target := leafNames[rng.IntN(len(leafNames))]
-				if rng.IntN(2) == 0 {
-					target = "/" + topDirs[rng.IntN(len(topDirs))] + "/" + target
+			uid, gid := pick(g.rng, mergeOwnerIDs), pick(g.rng, mergeOwnerIDs)
+			var entry tarEntry
+			emit := true
+			switch g.rng.IntN(10) {
+			case 0, 1:
+				g.addDir(fullPath)
+				emit = false
+			case 2:
+				target := pick(g.rng, mergeLeafNames)
+				if g.rng.IntN(2) == 0 {
+					target = "/" + pick(g.rng, mergeTopDirs) + "/" + target
 				}
 				parent.children[base] = &simNode{kind: simSymlink, target: target}
-				entries = append(entries, withTime(tarEntry{
-					hdr: tar.Header{Name: fullPath, Typeflag: tar.TypeSymlink, Linkname: target, Mode: 0o777, Uid: ids[rng.IntN(len(ids))], Gid: ids[rng.IntN(len(ids))], ModTime: mtime},
-				}, mtime))
-				seenPaths[fullPath] = true
-			case 3: // Intra-layer hardlink (may span directories to stress merge.link.origin ACLs)
-				if len(layerRegulars) > 0 {
-					linkTarget := layerRegulars[rng.IntN(len(layerRegulars))]
-					parent.children[base] = &simNode{kind: simFile}
-					entries = append(entries, withTime(tarEntry{
-						hdr: tar.Header{Name: fullPath, Typeflag: tar.TypeLink, Linkname: linkTarget, Mode: 0o644, Uid: ids[rng.IntN(len(ids))], Gid: ids[rng.IntN(len(ids))], ModTime: mtime},
-					}, mtime))
-					seenPaths[fullPath] = true
+				entry = tarSymlink(fullPath, target).withOwner(uid, gid)
+			case 3:
+				if len(g.layerRegulars) == 0 {
+					emit = false
+					break
 				}
-			case 4: // FIFO
-				parent.children[base] = &simNode{kind: simFIFO}
-				entries = append(entries, withTime(tarEntry{
-					hdr: tar.Header{Name: fullPath, Typeflag: tar.TypeFifo, Mode: 0o644, Uid: ids[rng.IntN(len(ids))], Gid: ids[rng.IntN(len(ids))], ModTime: mtime},
-				}, mtime))
-				seenPaths[fullPath] = true
-			default: // Regular file
-				body := randPayload()
-				mode := []int64{0o644, 0o600, 0o755}[rng.IntN(3)]
 				parent.children[base] = &simNode{kind: simFile}
-				e := makeXattrs(tarEntry{
-					hdr:  tar.Header{Name: fullPath, Typeflag: tar.TypeReg, Mode: mode, Uid: ids[rng.IntN(len(ids))], Gid: ids[rng.IntN(len(ids))], Size: int64(len(body)), ModTime: mtime},
-					body: body,
-				})
-				e = withTime(e, mtime)
-				entries = append(entries, e)
-				seenPaths[fullPath] = true
-				layerRegulars = append(layerRegulars, fullPath)
+				entry = tarLink(fullPath, pick(g.rng, g.layerRegulars)).withOwner(uid, gid)
+			case 4:
+				parent.children[base] = &simNode{kind: simFIFO}
+				entry = tarFifo(fullPath).withOwner(uid, gid)
+			default:
+				var body []byte
+				switch g.rng.IntN(5) {
+				case 1:
+					body = bytes.Repeat([]byte{byte('a' + g.rng.IntN(26))}, 1+g.rng.IntN(200))
+				case 2:
+					body = bytes.Repeat([]byte{byte('A' + g.rng.IntN(26))}, 4096+g.rng.IntN(4096))
+				case 3:
+					body = bytes.Repeat([]byte(fmt.Sprintf("blk-%d-", g.rng.IntN(100))), 12000)
+				case 4:
+					body = make([]byte, 512+g.rng.IntN(6000))
+					fillRandom(g.rng, body)
+				}
+				parent.children[base] = &simNode{kind: simFile}
+				entry = tarReg(fullPath, string(body)).withMode(pick(g.rng, mergeFileModes)).withOwner(uid, gid)
+				if g.rng.IntN(3) == 0 {
+					for range 1 + g.rng.IntN(2) {
+						entry = entry.withXattrs(pick(g.rng, mergeXattrKeys), fmt.Sprintf("v-%d", g.rng.IntN(50)))
+					}
+				}
+				g.layerRegulars = append(g.layerRegulars, fullPath)
+			}
+			if emit {
+				g.entries = append(g.entries, g.withTime(entry))
+				g.seenPaths[fullPath] = true
 			}
 		}
 
-		// Occasionally emit a late explicit dir header on an existing dir (even
-		// after children were created in this layer) to stress late setgid /
-		// default-ACL dir headers and cross-layer xattr replacement.
-		if rng.IntN(2) == 0 {
-			addDir(topDirs[rng.IntN(len(topDirs))])
+		if g.rng.IntN(2) == 0 {
+			g.addDir(pick(g.rng, mergeTopDirs))
 		}
-
-		// Occasionally replace a lower symlink (bin / lib) with an explicit dir.
 		for _, symName := range []string{"bin", "lib"} {
-			if node := root.lookup(symName); node != nil && node.kind == simSymlink && rng.IntN(4) == 0 {
-				addDir(symName)
+			if node := g.root.lookup(symName); node != nil && node.kind == simSymlink && g.rng.IntN(4) == 0 {
+				g.addDir(symName)
 			}
 		}
 
-		data, err := writeGoTar(entries...)
-		if !assert.NoError(t, err) {
-			t.FailNow()
-		}
-		layers = append(layers, data)
+		layers = append(layers, tarLayer(t, g.entries...))
 	}
 
 	return layers
 }
 
-func ancestorPaths(p string) []string {
-	parts := strings.Split(strings.Trim(p, "/"), "/")
-	out := make([]string, 0, len(parts))
-	for i := range parts {
-		out = append(out, strings.Join(parts[:i+1], "/"))
+func (g *mergeStackGen) addDir(p string) {
+	if g.seenPaths[p] || g.root.hasNonDirPrefix(p) {
+		return
 	}
-	return out
+	for cur := p; cur != "." && cur != "/" && cur != ""; cur = path.Dir(cur) {
+		if g.whitedOutHere[cur] {
+			return
+		}
+	}
+	parent, base, ok := g.root.resolveParent(p)
+	if !ok {
+		return
+	}
+	if cur, exists := parent.children[base]; !exists || cur.kind != simDir {
+		parent.children[base] = newSimDir()
+	}
+	mode := pick(g.rng, mergeDirModes)
+	uid, gid := pick(g.rng, mergeOwnerIDs), pick(g.rng, mergeOwnerIDs)
+	if mode&0o2000 != 0 {
+		gid = 1000
+	}
+	e := tarDir(p+"/", mode).withOwner(uid, gid)
+	if g.rng.IntN(3) == 0 {
+		for range 1 + g.rng.IntN(2) {
+			e = e.withXattrs(pick(g.rng, mergeXattrKeys), fmt.Sprintf("v-%d", g.rng.IntN(50)))
+		}
+	}
+	if g.rng.IntN(4) == 0 {
+		e = e.withXattrs("system.posix_acl_access", namedUserACL(
+			1000, uint16(mode>>6)&7, uint16(g.rng.IntN(8)), uint16(g.rng.IntN(8)), uint16(mode>>3)&7, uint16(mode)&7,
+		))
+	}
+	if g.rng.IntN(5) == 0 {
+		e = e.withXattrs("system.posix_acl_default", namedUserACL(
+			1000, 7, uint16(g.rng.IntN(8)), uint16(g.rng.IntN(8)), 5, 0,
+		))
+	}
+	g.entries = append(g.entries, g.withTime(e))
+	g.seenPaths[p] = true
+}
+
+func (g *mergeStackGen) withTime(e tarEntry) tarEntry {
+	switch g.rng.IntN(14) {
+	case 0:
+		return e.withMtime(time.Unix(0, 0))
+	case 1, 2:
+		return e.withMtime(time.Unix(g.mtime.Unix(), int64(1+g.rng.IntN(999999999)))).withFormat(tar.FormatPAX)
+	case 3:
+		return e.withMtime(time.Unix(4102444800, 0))
+	case 4:
+		return e.withMtime(time.Unix(5000000000, 0))
+	case 5:
+		return e.withMtime(time.Unix(-86400, 0)).withFormat(tar.FormatPAX)
+	default:
+		return e.withMtime(g.mtime)
+	}
 }

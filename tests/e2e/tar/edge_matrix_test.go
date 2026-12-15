@@ -7,8 +7,6 @@ import (
 	"math"
 	"strings"
 	"time"
-
-	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
 )
 
 func tarEdgeMatrix() []tarVector {
@@ -109,34 +107,12 @@ func tarEdgeMatrix() []tarVector {
 		vec("xattr-security-capability", xattrs(reg("f", 1), "security.capability", capNetBind)),
 		vec("xattr-security-selinux", xattrs(reg("f", 1), "security.selinux", "unconfined_u:object_r:default_t:s0\x00")),
 		vec("xattr-posix-acl-access-chmod",
-			xattrs(dir("d/", 0o740), "system.posix_acl_access", string(fstest.EncodePOSIXACL([]fstest.ACLEntry{
-				{Tag: fstest.ACLUserObj, Perm: 7, ID: fstest.ACLUndefined},
-				{Tag: fstest.ACLUser, Perm: 7, ID: 1000},
-				{Tag: fstest.ACLGroupObj, Perm: 5, ID: fstest.ACLUndefined},
-				{Tag: fstest.ACLMask, Perm: 7, ID: fstest.ACLUndefined},
-				{Tag: fstest.ACLOther, Perm: 0, ID: fstest.ACLUndefined},
-			}))),
-			xattrs(with(reg("f", 1), func(h *tar.Header) { h.Mode = 0o640 }), "system.posix_acl_access", string(fstest.EncodePOSIXACL([]fstest.ACLEntry{
-				{Tag: fstest.ACLUserObj, Perm: 7, ID: fstest.ACLUndefined},
-				{Tag: fstest.ACLUser, Perm: 7, ID: 1000},
-				{Tag: fstest.ACLGroupObj, Perm: 5, ID: fstest.ACLUndefined},
-				{Tag: fstest.ACLMask, Perm: 7, ID: fstest.ACLUndefined},
-				{Tag: fstest.ACLOther, Perm: 0, ID: fstest.ACLUndefined},
-			}))),
-			xattrs(with(reg("min", 1), func(h *tar.Header) { h.Mode = 0o640 }), "system.posix_acl_access", string(fstest.EncodePOSIXACL([]fstest.ACLEntry{
-				{Tag: fstest.ACLUserObj, Perm: 7, ID: fstest.ACLUndefined},
-				{Tag: fstest.ACLGroupObj, Perm: 5, ID: fstest.ACLUndefined},
-				{Tag: fstest.ACLOther, Perm: 0, ID: fstest.ACLUndefined},
-			}))),
+			xattrs(dir("d/", 0o740), "system.posix_acl_access", namedUserACL(1000, 7, 7, 5, 7, 0)),
+			xattrs(with(reg("f", 1), func(h *tar.Header) { h.Mode = 0o640 }), "system.posix_acl_access", namedUserACL(1000, 7, 7, 5, 7, 0)),
+			xattrs(with(reg("min", 1), func(h *tar.Header) { h.Mode = 0o640 }), "system.posix_acl_access", minimalACL(7, 5, 0)),
 		),
 		vec("xattr-posix-acl-default-inherit",
-			xattrs(dir("d/", 0o750), "system.posix_acl_default", string(fstest.EncodePOSIXACL([]fstest.ACLEntry{
-				{Tag: fstest.ACLUserObj, Perm: 7, ID: fstest.ACLUndefined},
-				{Tag: fstest.ACLUser, Perm: 7, ID: 1000},
-				{Tag: fstest.ACLGroupObj, Perm: 5, ID: fstest.ACLUndefined},
-				{Tag: fstest.ACLMask, Perm: 7, ID: fstest.ACLUndefined},
-				{Tag: fstest.ACLOther, Perm: 0, ID: fstest.ACLUndefined},
-			}))),
+			xattrs(dir("d/", 0o750), "system.posix_acl_default", namedUserACL(1000, 7, 7, 5, 7, 0)),
 			reg("d/new", 1),
 			with(link("d/link", "d/new"), func(h *tar.Header) { h.Mode = 0o620 }),
 			reg("d/sub/f", 1),

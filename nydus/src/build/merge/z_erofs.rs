@@ -11,7 +11,7 @@ use nydus_core::build::bootstrap::{
     FLATTENED_BLOB_ALIGNMENT,
 };
 use nydus_core::build::inode::{choose_epoch, flatten_tree, packed_inode, InodeInfo};
-use nydus_core::ErofsReader;
+use nydus_core::{BlobId, ErofsReader};
 use nydus_error::{Context, Error, Result};
 use nydus_format::blob::BlobFooter;
 use nydus_format::erofs::{
@@ -19,8 +19,8 @@ use nydus_format::erofs::{
 };
 
 use super::layer::{MergeLayer, WhiteoutSpec};
+use super::release_freed_heap;
 use super::tree::MergedNode;
-use super::{parse_source_blob_id, release_freed_heap};
 
 /// Byte offset of `h_algorithmtype` inside `z_erofs_map_header`.
 const Z_EROFS_MAP_HEADER_ALGO_OFFSET: usize = 6;
@@ -200,8 +200,9 @@ fn collect_z_device_slots(
         // Full blobs carry their full-blob digest as the file name; standalone
         // bootstraps already carry that digest in their device slot.
         let blob_id = if BlobFooter::from_blob_path(source).is_ok() {
-            parse_source_blob_id(source)
+            BlobId::from_file_name(source)
                 .with_context(|| format!("invalid merge source: {}", source.display()))?
+                .into_bytes()
         } else {
             info.blob_id
         };
@@ -290,20 +291,4 @@ pub(super) fn merge_z_image(
         .context("failed to write merged bootstrap")?;
 
     Ok(())
-}
-
-/// Fits `device_slots` past the bootstrap and renders a `z_erofs` bootstrap.
-pub(super) fn build_z_bootstrap(
-    inodes: &mut [InodeInfo],
-    epoch: u64,
-    device_slots: &mut [ErofsDeviceSlot],
-    z_cfgs: ZErofsComprCfgs,
-    packed_index: Option<usize>,
-) -> Result<Vec<u8>> {
-    fit_z_devices_past_bootstrap(inodes, epoch, device_slots)?;
-    BootstrapBuilder::new(inodes)
-        .epoch(epoch)
-        .device_slots(device_slots)
-        .z_erofs(z_cfgs, packed_index)
-        .build()
 }

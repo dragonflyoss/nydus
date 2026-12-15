@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use nydus_core::build::bootstrap::ZRelocation;
+use nydus_core::build::inode::NodeAttrs;
 use nydus_core::reader::RawDirEntry;
 use nydus_core::ErofsReader;
 use nydus_error::{Context, Error, Result};
@@ -158,6 +159,28 @@ impl MergeLayer {
         }
     }
 
+    /// Builds [`NodeAttrs`] from `inode` using this layer's superblock epoch
+    /// and fixed timestamp nanoseconds.
+    pub(super) fn node_attrs(
+        &self,
+        inode: &ErofsInode<'_>,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        xattrs: Vec<XattrEntry>,
+    ) -> NodeAttrs {
+        NodeAttrs {
+            mode,
+            uid,
+            gid,
+            size: inode.size(),
+            mtime: inode.mtime(self.epoch),
+            mtime_nsec: inode.mtime_nsec(self.fixed_nsec),
+            nlink: inode.nlink(),
+            xattrs,
+        }
+    }
+
     /// Reads an inode by `nid` with path-independent error context.
     pub(super) fn read_inode(&self, nid: u64) -> Result<ErofsInode<'_>> {
         self.reader
@@ -227,7 +250,7 @@ impl MergeLayer {
         spec: WhiteoutSpec,
         overlay_whiteouts: bool,
     ) -> Result<ClassifiedEntry<'a>> {
-        if !is_named_dir_entry(entry) {
+        if entry.is_dot() {
             return Ok(ClassifiedEntry::Skip);
         }
 
@@ -249,7 +272,7 @@ impl MergeLayer {
                         .reader
                         .read_dir(entry.nid, &inode)?
                         .iter()
-                        .all(|child| !is_named_dir_entry(child))
+                        .all(RawDirEntry::is_dot)
                 {
                     return Ok(ClassifiedEntry::Whiteout(kind));
                 }
@@ -457,11 +480,6 @@ impl MergeLayer {
     }
 }
 
-/// Returns whether `entry` is a real child name (neither `.` nor `..`).
-fn is_named_dir_entry(entry: &RawDirEntry) -> bool {
-    entry.name != b"." && entry.name != b".."
-}
-
 /// Accumulated directory entries across stacked layers in lower..upper order,
 /// applying OCI whiteout, opaque, shadowing, and directory-merging semantics.
 #[derive(Default)]
@@ -593,7 +611,7 @@ impl MergedDir {
         let mut regular = Vec::with_capacity(entries.len());
 
         for entry in entries {
-            if !is_named_dir_entry(&entry) {
+            if entry.is_dot() {
                 continue;
             }
 

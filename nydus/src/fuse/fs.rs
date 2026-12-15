@@ -217,6 +217,10 @@ impl ErofsFs {
         let vi = self.reader.inode(nid)?;
         self.reader.for_each_dir_entry_from(nid, &vi, offset, cb)
     }
+
+    fn should_hide_xattr(ino: u64, entry: &XattrEntry) -> bool {
+        (ino == FUSE_ROOT_ID && entry.is_nydus()) || entry.is_nydus_merge()
+    }
 }
 
 fn io_errno(e: &io::Error) -> Errno {
@@ -319,10 +323,6 @@ fn erofs_ft_to_kind(ft: u8) -> FileType {
         EROFS_FT_SYMLINK => FileType::Symlink,
         _ => FileType::RegularFile,
     }
-}
-
-fn should_hide_xattr(ino: u64, entry: &XattrEntry) -> bool {
-    (ino == FUSE_ROOT_ID && entry.is_nydus()) || entry.is_nydus_merge()
 }
 
 /// Derives a deterministic 32-bit FUSE inode generation from the EROFS
@@ -729,9 +729,9 @@ impl Filesystem for ErofsFs {
                 return;
             }
         };
-        let found = xattrs
-            .iter()
-            .find(|entry| entry.name() == name.as_bytes() && !should_hide_xattr(ino.0, entry));
+        let found = xattrs.iter().find(|entry| {
+            entry.name() == name.as_bytes() && !Self::should_hide_xattr(ino.0, entry)
+        });
         if let Some(entry) = found {
             if size == 0 {
                 reply.size(entry.value.len() as u32);
@@ -788,7 +788,7 @@ impl Filesystem for ErofsFs {
         // Build null-separated list of xattr names
         let mut names_buf: Vec<u8> = Vec::new();
         for entry in &xattrs {
-            if should_hide_xattr(ino.0, entry) {
+            if Self::should_hide_xattr(ino.0, entry) {
                 continue;
             }
             names_buf.extend_from_slice(&entry.name());
@@ -877,13 +877,13 @@ mod tests {
             assert_eq!(filesystem.no_xattr, expected);
         }
         let marker = XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"1");
-        assert!(should_hide_xattr(FUSE_ROOT_ID, &marker));
-        assert!(!should_hide_xattr(FUSE_ROOT_ID + 1, &marker));
+        assert!(ErofsFs::should_hide_xattr(FUSE_ROOT_ID, &marker));
+        assert!(!ErofsFs::should_hide_xattr(FUSE_ROOT_ID + 1, &marker));
 
         let merge_hint =
             XattrEntry::new_nydus(nydus_format::erofs::NYDUS_XATTR_MERGE_DIR_IMPLICIT, b"1");
-        assert!(should_hide_xattr(FUSE_ROOT_ID, &merge_hint));
-        assert!(should_hide_xattr(FUSE_ROOT_ID + 1, &merge_hint));
+        assert!(ErofsFs::should_hide_xattr(FUSE_ROOT_ID, &merge_hint));
+        assert!(ErofsFs::should_hide_xattr(FUSE_ROOT_ID + 1, &merge_hint));
     }
 
     #[test]

@@ -80,7 +80,7 @@ func dataExtents(t testing.TB, path string) []Extent {
 func hashRange(t testing.TB, f *os.File, off, length int64) string {
 	t.Helper()
 	h := sha256.New()
-	n, err := io.CopyN(h, io.NewSectionReader(f, off, length), length)
+	n, err := io.Copy(h, io.NewSectionReader(f, off, length))
 	if !assert.NoError(t, err) {
 		t.FailNow()
 	}

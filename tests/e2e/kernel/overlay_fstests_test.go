@@ -6,7 +6,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"sync"
 	"testing"
 
@@ -55,7 +54,6 @@ func TestFstestsReadOnlyLower(t *testing.T) {
 }
 
 func fstestsPwriteFsync(t *testing.T, lower overlayLower) {
-	t.Helper()
 	const name = "foobar"
 	_, root := lower.build(t, "fstests-002", func(src string) {
 		require.NoError(t, os.WriteFile(filepath.Join(src, name), nil, 0o644))
@@ -80,7 +78,6 @@ func fstestsPwriteFsync(t *testing.T, lower overlayLower) {
 }
 
 func fstestsRenameIntoUpper(t *testing.T, lower overlayLower) {
-	t.Helper()
 	const name = "lowertestfile"
 	_, root := lower.build(t, "fstests-006", func(src string) {
 		require.NoError(t, os.WriteFile(filepath.Join(src, name), []byte("lower"), 0o644))
@@ -111,7 +108,6 @@ func fstestsRenameIntoUpper(t *testing.T, lower overlayLower) {
 }
 
 func fstestsRecreateOverWhiteout(t *testing.T, lower overlayLower) {
-	t.Helper()
 	const uid, gid = 1000, 1000
 	const name = "testfile"
 	_, root := lower.build(t, "fstests-008", func(src string) {
@@ -146,7 +142,6 @@ func fstestsRecreateOverWhiteout(t *testing.T, lower overlayLower) {
 }
 
 func fstestsSGIDOverWhiteout(t *testing.T, lower overlayLower) {
-	t.Helper()
 	const gid = 1000
 	_, root := lower.build(t, "fstests-015", func(src string) {
 		dir := filepath.Join(src, "dir")
@@ -158,20 +153,20 @@ func fstestsSGIDOverWhiteout(t *testing.T, lower overlayLower) {
 		}
 	})
 	ov := mountOverlayWith(t, []string{root}, "ext4", "index=off")
-	path := func(name string) string { return filepath.Join(ov.merged, "dir", name) }
-	require.NoError(t, os.Mkdir(path("newdir"), 0o755))
-	require.NoError(t, os.WriteFile(path("newfile"), nil, 0o644))
+	dir := filepath.Join(ov.merged, "dir")
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "newdir"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "newfile"), nil, 0o644))
 	for _, name := range []string{"testdir", "testfile", "hardlink"} {
-		require.NoError(t, os.Remove(path(name)))
+		require.NoError(t, os.Remove(filepath.Join(dir, name)))
 	}
-	require.NoError(t, os.Mkdir(path("testdir"), 0o755))
-	require.NoError(t, os.WriteFile(path("testfile"), nil, 0o644))
-	require.NoError(t, os.Link(path("testfile"), path("hardlink")))
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "testdir"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "testfile"), nil, 0o644))
+	require.NoError(t, os.Link(filepath.Join(dir, "testfile"), filepath.Join(dir, "hardlink")))
 	ov.remount(t)
 	stats := make(map[string]unix.Stat_t)
 	for _, name := range []string{"newdir", "newfile", "testdir", "testfile", "hardlink"} {
 		var st unix.Stat_t
-		require.NoError(t, unix.Lstat(path(name), &st))
+		require.NoError(t, unix.Lstat(filepath.Join(dir, name), &st))
 		require.EqualValues(t, gid, st.Gid, name)
 		if name == "newdir" || name == "testdir" {
 			require.Equal(t, uint32(unix.S_IFDIR|unix.S_ISGID), st.Mode&(unix.S_IFMT|unix.S_ISGID), name)
@@ -184,7 +179,6 @@ func fstestsSGIDOverWhiteout(t *testing.T, lower overlayLower) {
 }
 
 func fstestsOpaqueCopyUp(t *testing.T, lower overlayLower) {
-	t.Helper()
 	_, bottom := lower.build(t, "fstests-014-bottom", func(src string) {
 		require.NoError(t, os.MkdirAll(filepath.Join(src, "testdir", "hidden"), 0o755))
 	})
@@ -207,7 +201,6 @@ func fstestsOpaqueCopyUp(t *testing.T, lower overlayLower) {
 }
 
 func fstestsWorkdirACL(t *testing.T, lower overlayLower) {
-	t.Helper()
 	_, root := lower.build(t, "fstests-023", func(src string) {
 		require.NoError(t, os.WriteFile(filepath.Join(src, "lower"), nil, 0o644))
 	})
@@ -232,7 +225,6 @@ func fstestsWorkdirACL(t *testing.T, lower overlayLower) {
 }
 
 func fstestsWorkdirCleanup(t *testing.T, lower overlayLower) {
-	t.Helper()
 	_, root := lower.build(t, "fstests-024", func(src string) {
 		require.NoError(t, os.WriteFile(filepath.Join(src, "lower"), nil, 0o644))
 	})
@@ -250,7 +242,6 @@ func fstestsWorkdirCleanup(t *testing.T, lower overlayLower) {
 }
 
 func fstestsWhiteoutAliases(t *testing.T, lower overlayLower) {
-	t.Helper()
 	files := []struct {
 		name string
 		mode uint32
@@ -299,7 +290,6 @@ func fstestsWhiteoutAliases(t *testing.T, lower overlayLower) {
 }
 
 func fstestsModeOnlyCopyUp(t *testing.T, lower overlayLower) {
-	t.Helper()
 	_, root := lower.build(t, "fstests-004", func(src string) {
 		for _, name := range []string{"attr_file1", "attr_file2"} {
 			require.NoError(t, os.WriteFile(filepath.Join(src, name), nil, 0))
@@ -333,7 +323,6 @@ func fstestsModeOnlyCopyUp(t *testing.T, lower overlayLower) {
 // concurrent copy-up across multiple hardlinks of one lower file with index=on
 // must converge on a single upper inode sharing st_ino, nlink, and all writes.
 func fstestsConcurrentHardlinkCopyUp(t *testing.T, lower overlayLower) {
-	t.Helper()
 	const (
 		links = 4
 		size  = 2 << 20
@@ -377,7 +366,10 @@ func fstestsConcurrentHardlinkCopyUp(t *testing.T, lower overlayLower) {
 		require.NoError(t, err, "link h%d", i)
 	}
 
-	verify := func() {
+	for pass := range 2 {
+		if pass == 1 {
+			ov.remount(t)
+		}
 		var ino0 uint64
 		for i := range links {
 			var st unix.Stat_t
@@ -399,16 +391,12 @@ func fstestsConcurrentHardlinkCopyUp(t *testing.T, lower overlayLower) {
 		}
 		require.Equal(t, base[links*4096:], got[links*4096:])
 	}
-	verify()
-	ov.remount(t)
-	verify()
 }
 
 // fstestsReaddirCacheOriginDir covers overlay/077: an open directory fd on a
 // merged directory with a lower origin must reflect creates, unlinks, and
 // renames after seeking back to offset 0.
 func fstestsReaddirCacheOriginDir(t *testing.T, lower overlayLower) {
-	t.Helper()
 	_, root := lower.build(t, "fstests-077", func(src string) {
 		dir := filepath.Join(src, "d")
 		require.NoError(t, os.Mkdir(dir, 0o755))
@@ -444,7 +432,6 @@ func fstestsReaddirCacheOriginDir(t *testing.T, lower overlayLower) {
 			names = append(names, entry.Name)
 		}
 	}
-	slices.Sort(names)
 
 	var want []string
 	for i := range 20 {
@@ -454,8 +441,7 @@ func fstestsReaddirCacheOriginDir(t *testing.T, lower overlayLower) {
 		want = append(want, fmt.Sprintf("low_%02d", i))
 	}
 	want = append(want, "renamed_05", "upper_new")
-	slices.Sort(want)
-	require.Equal(t, want, names)
+	require.ElementsMatch(t, want, names)
 }
 
 // fstestsDataOnlyLower covers overlay/079 and overlay/085: a nydus lower used
@@ -463,7 +449,6 @@ func fstestsReaddirCacheOriginDir(t *testing.T, lower overlayLower) {
 // serves file content through the metadata layer while hiding unreferenced
 // data-only paths and internal overlay xattrs.
 func fstestsDataOnlyLower(t *testing.T, lower overlayLower) {
-	t.Helper()
 	if !env.KernelAtLeast(6, 6) {
 		t.Skip("overlayfs data-only lowerdir (::) requires kernel >= 6.6")
 	}
@@ -501,7 +486,6 @@ func fstestsDataOnlyLower(t *testing.T, lower overlayLower) {
 // open-rw, truncate, unlink/whiteout, recreate over whiteout, directory
 // redirect rename, symlink replace, and opaque directory replacement.
 func fstestsUnionmountReadOnlyLower(t *testing.T, lower overlayLower) {
-	t.Helper()
 	_, root := lower.build(t, "fstests-unionmount", func(src string) {
 		require.NoError(t, os.MkdirAll(filepath.Join(src, "dir/sub"), 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(src, "dir/a"), []byte("lower-a"), 0o644))
@@ -552,21 +536,17 @@ func fstestsUnionmountReadOnlyLower(t *testing.T, lower overlayLower) {
 	require.NoError(t, os.WriteFile(filepath.Join(ov.merged, "opqdir/new"), []byte("new"), 0o644))
 
 	ov.remount(t)
-	gotTrunc, err = os.ReadFile(filepath.Join(ov.merged, "trunc"))
-	require.NoError(t, err)
-	require.Equal(t, "012345", string(gotTrunc))
-	gotInside, err := os.ReadFile(filepath.Join(ov.merged, "delme/inside"))
-	require.NoError(t, err)
-	require.Equal(t, "ok", string(gotInside))
-	gotB, err = os.ReadFile(filepath.Join(ov.merged, "dir_moved/sub/b"))
-	require.NoError(t, err)
-	require.Equal(t, "lower-b", string(gotB))
-	gotSym, err := os.ReadFile(filepath.Join(ov.merged, "sym"))
-	require.NoError(t, err)
-	require.Equal(t, "now-file", string(gotSym))
+	for rel, want := range map[string]string{
+		"trunc":           "012345",
+		"delme/inside":    "ok",
+		"dir_moved/sub/b": "lower-b",
+		"sym":             "now-file",
+		"opqdir/new":      "new",
+	} {
+		got, err := os.ReadFile(filepath.Join(ov.merged, rel))
+		require.NoError(t, err, rel)
+		require.Equal(t, want, string(got), rel)
+	}
 	_, err = os.Lstat(filepath.Join(ov.merged, "opqdir/old"))
 	require.ErrorIs(t, err, fs.ErrNotExist)
-	gotNew, err := os.ReadFile(filepath.Join(ov.merged, "opqdir/new"))
-	require.NoError(t, err)
-	require.Equal(t, "new", string(gotNew))
 }

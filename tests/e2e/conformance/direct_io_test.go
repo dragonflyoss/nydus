@@ -124,19 +124,17 @@ func testDirectIO(t *testing.T, m *mounted) {
 					t.Run("UnalignedOffsetAndLength", func(t *testing.T) {
 						fd := openDirect(t, path)
 						buf := fstest.AlignedBuffer(t, 2*directBlockSize)
-						// Unaligned offset & length: block-backed kernel EROFS mounts
-						// (Kernel, NBD, ublk) return EINVAL, while z_erofs page-cache
-						// fallback and FUSE/Fileio succeed and must return exact bytes.
-						// Never silently accept EINVAL on FUSE or Fileio.
-						const unalignedOff = 137
-						const unalignedLen = 5003
+						const (
+							unalignedOff = 137
+							unalignedLen = 5003
+						)
+						// Block-backed kernel EROFS mounts reject unaligned O_DIRECT
+						// with EINVAL; z_erofs page-cache fallback and FUSE/Fileio
+						// succeed and must return exact bytes.
 						n, err := unix.Pread(fd, buf[:unalignedLen], unalignedOff)
-						_, isFUSE := m.adapter.(mount.FUSE)
-						_, isFileio := m.adapter.(mount.Fileio)
-						if !isFUSE && !isFileio {
-							// Block-backed kernel EROFS mounts reject unaligned O_DIRECT
-							// with EINVAL; z_erofs page-cache fallback falls through and
-							// must return the exact bytes.
+						switch m.adapter.(type) {
+						case mount.FUSE, mount.Fileio:
+						default:
 							if errors.Is(err, unix.EINVAL) {
 								return
 							}
