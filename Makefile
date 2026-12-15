@@ -9,8 +9,6 @@ STATIC_TARGET ?= $(shell uname -m)-unknown-linux-musl
 VERSION ?= $(shell git describe --match 'v[0-9]*' --dirty='.m' --always --tags)
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD)
 BUILD_TIME ?= $(shell date -u '+%Y-%m-%dT%H:%M:%SZ')
-GIT_COMMIT_SHORT_HASH ?= $(shell git log -1 --format=%h --abbrev=9)
-GIT_COMMIT_DATE ?= $(shell git log -1 --date=short --format=%cd)
 
 SNAPSHOTTER_VERSION_PKG = github.com/dragonflyoss/nydus/nydus-snapshotter/internal/version
 SNAPSHOTTER_LDFLAGS = -s -w -X $(SNAPSHOTTER_VERSION_PKG).GitVersion=$(VERSION) \
@@ -87,8 +85,6 @@ build-snapshotter:
 
 docker-build-snapshotter:
 	docker buildx build -f nydus-snapshotter/Dockerfile $(DOCKER_BUILD_FLAGS) \
-		--build-arg VERSION=$(VERSION) --build-arg GIT_COMMIT=$(GIT_COMMIT) --build-arg BUILD_TIME=$(BUILD_TIME) \
-		--build-arg GIT_COMMIT_SHORT_HASH=$(GIT_COMMIT_SHORT_HASH) --build-arg GIT_COMMIT_DATE=$(GIT_COMMIT_DATE) \
 		-t $(SNAPSHOTTER_IMAGE):$(VERSION) .
 .PHONY: docker-build-snapshotter
 

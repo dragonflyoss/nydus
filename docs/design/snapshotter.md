@@ -354,7 +354,9 @@ container by one GC interval.
    depends on the API server; its status is `SERVING` once the secret informer,
    when enabled, is synced, and `NOT_SERVING` before that and while the
    snapshotter stops. Probe it with
-   `grpc_health_probe -addr unix:///run/nydus-snapshotter/nydus-snapshotter.sock`.
+   `grpc_health_probe -addr unix:///run/nydus-snapshotter/nydus-snapshotter.sock`,
+   which the installer image ships at `/bin/grpc_health_probe` for the Pod's
+   exec probes; they reach the socket under `/host`.
    `READY=1` goes to systemd (when started under systemd) once gRPC serves, so
    containerd ordered after the unit starts against a ready snapshotter.
 6. Every reconcile pass logs and counts, once, a daemon that exited while it
