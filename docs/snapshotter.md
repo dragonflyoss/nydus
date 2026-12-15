@@ -39,7 +39,7 @@ Extension points exist for the parts expected to grow:
 ## Architecture
 
 ```
- kube-system DaemonSet "nydus-snapshotter" (installer, systemd hosts)
+ DaemonSet "nydus-snapshotter" (installer, systemd hosts)
    └─ nydus-snapshotter install: copy binaries + unit files to the host,
       reload/restart over D-Bus, keep the service account token in sync
 
@@ -989,7 +989,7 @@ authoritative source:
     version.
 - **Helm chart `nydus-snapshotter`** in
   [dragonflyoss/helm-charts](https://github.com/dragonflyoss/helm-charts/tree/main/charts/nydus-snapshotter),
-  the only Kubernetes deployment. Its DaemonSet runs in `kube-system`,
+  the only Kubernetes deployment. Its DaemonSet runs with
   `system-node-critical`, `hostNetwork` with `dnsPolicy: Default`,
   `privileged`, `tolerations: [{operator: Exists}]`, with the host root at
   `/host` and `/run/dbus` and `/run/systemd` mounted at their own paths. It
