@@ -27,7 +27,7 @@
 # nydus runs on the host, so it is a static musl build with the release
 # workflow's features and environment. It builds on the target platform, as
 # dragonflyoss/client's image does, instead of cross-compiling C dependencies.
-FROM rust:1.88.0-bookworm@sha256:af306cfa71d987911a781c37b59d7d67d934f49684058f96cf72079c3626bfe0 AS nydus
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS nydus
 
 RUN apt-get update && apt-get install -y --no-install-recommends cmake libprotobuf-dev musl-tools protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
