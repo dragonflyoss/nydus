@@ -32,7 +32,7 @@ const (
 
 // Server is the NydusSnapshotter gRPC server, served on the snapshotter's
 // socket next to containerd's snapshots service, refer to the Preheat section
-// of docs/snapshotter.md.
+// of docs/design/snapshotter.md.
 //
 // # Prerequisite
 //

@@ -172,7 +172,7 @@ type FileSystem interface {
 //
 // # On-Disk & Runtime Layout
 //
-// Refer to the Paths section of docs/snapshotter.md. The bootstrap and blob
+// Refer to the Paths section of docs/design/snapshotter.md. The bootstrap and blob
 // metas are hard-linked out of the snapshot, so removing a snapshot leaves the
 // files the daemon still reads.
 //

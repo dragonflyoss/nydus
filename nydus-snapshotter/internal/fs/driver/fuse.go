@@ -18,7 +18,7 @@ import (
 )
 
 // fuseDriver mounts an image with nydus fuse, refer to the Fuse section of
-// docs/nydus.md.
+// docs/design/nydus.md.
 type fuseDriver struct{}
 
 // Args returns the daemon's arguments after the nydus binary.

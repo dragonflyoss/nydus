@@ -210,7 +210,7 @@ type GCPolicyConfig struct {
 
 // PreheatConfig is the image preheat config. A preheat downloads every blob
 // of an image containerd has pulled, refer to the Preheat section of
-// docs/snapshotter.md.
+// docs/design/snapshotter.md.
 type PreheatConfig struct {
 	// MaxConcurrentImages is the maximum number of images preheated at once;
 	// further requests fail with ResourceExhausted.

@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="350" viewBox="0 0 980 350" role="img" aria-label="Nydus v3 end-to-end startup performance">
+  <title>Nydus v3 end-to-end startup performance</title>
+  <style>
+    text { font-family: DejaVu Sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+    .title { font-size: 15px; font-weight: 700; fill: #0F172A; }
+    .sub { font-size: 11.5px; fill: #64748B; }
+    .label { font-size: 11.5px; fill: #0F172A; }
+    .label-bold { font-size: 11.5px; font-weight: 700; fill: #0F172A; }
+    .label-muted { font-size: 11px; fill: #475569; }
+    .val { font-size: 11.5px; font-weight: 700; fill: #0F172A; }
+    .val-muted { font-size: 11px; font-weight: 600; fill: #475569; }
+    .axis { font-size: 10.5px; fill: #64748B; }
+    .pill-text-green { font-size: 10.5px; font-weight: 700; fill: #065F46; }
+    .pill-text-blue { font-size: 10.5px; font-weight: 700; fill: #1E40AF; }
+  </style>
+  <rect x="0.5" y="0.5" width="979" height="349" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <line x1="470" y1="24" x2="470" y2="326" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="26" y="38" class="title">Training / inference cold start</text>
+  <text x="26" y="55" class="sub">PyTorch (24.10-py3), lower is better (seconds)</text>
+  <text x="26" y="84" class="label">Nydus v2</text>
+  <rect x="26" y="91" width="395" height="18" rx="4" fill="#F1F5F9"/>
+  <rect x="26" y="91" width="325.5" height="18" rx="4" fill="#94A3B8"/>
+  <text x="359.5" y="104" class="val">41.2s</text>
+  <text x="26" y="134" class="label">Nydus v3</text>
+  <rect x="26" y="141" width="395" height="18" rx="4" fill="#F1F5F9"/>
+  <rect x="26" y="141" width="194.3" height="18" rx="4" fill="#2563EB"/>
+  <text x="228.3" y="154" class="val">24.6s</text>
+  <rect x="270.3" y="142.0" width="46.0" height="17" rx="8.5" fill="#DBEAFE"/>
+  <text x="293.3" y="154.0" text-anchor="middle" class="pill-text-blue">-40%</text>
+  <text x="26" y="184" class="label">Nydus v2 + Dragonfly</text>
+  <rect x="26" y="191" width="395" height="18" rx="4" fill="#F1F5F9"/>
+  <rect x="26" y="191" width="147.7" height="18" rx="4" fill="#94A3B8"/>
+  <text x="181.7" y="204" class="val">18.7s</text>
+  <text x="26" y="234" class="label">Nydus v3 + Dragonfly</text>
+  <rect x="26" y="241" width="395" height="18" rx="4" fill="#F1F5F9"/>
+  <rect x="26" y="241" width="117.7" height="18" rx="4" fill="#1D4ED8"/>
+  <text x="151.7" y="254" class="val">14.9s</text>
+  <text x="26" y="284" class="label-bold">Nydus v3 + Dragonfly (ondemand)</text>
+  <rect x="26" y="291" width="395" height="18" rx="4" fill="#F1F5F9"/>
+  <rect x="26" y="291" width="74.3" height="18" rx="4" fill="#059669"/>
+  <text x="108.3" y="304" class="val">9.4s</text>
+  <rect x="150.3" y="292.0" width="78.0" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="189.3" y="304.0" text-anchor="middle" class="pill-text-green">4.4x vs v2</text>
+  <text x="496" y="38" class="title">Kata secure container cold start</text>
+  <text x="496" y="55" class="sub">openclaw (4.04 GB, 52 layers), E2E = Pull + Create + Ready</text>
+  <rect x="496" y="67" width="10" height="10" rx="2" fill="#93C5FD"/>
+  <text x="510" y="76" class="axis">Pull</text>
+  <rect x="548" y="67" width="10" height="10" rx="2" fill="#64748B"/>
+  <text x="562" y="76" class="axis">Create</text>
+  <rect x="612" y="67" width="10" height="10" rx="2" fill="#2563EB"/>
+  <text x="626" y="76" class="axis">Ready</text>
+  <text x="496" y="102" class="label">OCI (4.04 GB pull)</text>
+  <rect x="496" y="109" width="435" height="17" rx="4" fill="#F1F5F9"/>
+  <rect x="496.0" y="109" width="225.3" height="17" rx="2" fill="#CBD5E1"/>
+  <rect x="721.3" y="109" width="20.9" height="17" rx="2" fill="#94A3B8"/>
+  <rect x="742.2" y="109" width="99.1" height="17" rx="2" fill="#64748B"/>
+  <text x="849.3" y="121.5" class="val">22.62s</text>
+  <text x="496" y="149" class="label">Nydus v2 (FUSE + VirtioFS)</text>
+  <rect x="496" y="156" width="435" height="17" rx="4" fill="#F1F5F9"/>
+  <rect x="496.0" y="156" width="31.9" height="17" rx="2" fill="#CBD5E1"/>
+  <rect x="527.9" y="156" width="21.1" height="17" rx="2" fill="#94A3B8"/>
+  <rect x="549.0" y="156" width="218.0" height="17" rx="2" fill="#64748B"/>
+  <text x="774.9" y="168.5" class="val">17.75s</text>
+  <text x="496" y="196" class="label">Nydus v3 (PMEM + UFFD)</text>
+  <rect x="496" y="203" width="435" height="17" rx="4" fill="#F1F5F9"/>
+  <rect x="496.0" y="203" width="26.7" height="17" rx="2" fill="#93C5FD"/>
+  <rect x="522.7" y="203" width="23.4" height="17" rx="2" fill="#64748B"/>
+  <rect x="546.1" y="203" width="114.5" height="17" rx="2" fill="#2563EB"/>
+  <text x="668.5" y="215.5" class="val">10.78s</text>
+  <text x="496" y="243" class="label-bold">Nydus v3 (PMEM + UFFD, optimize)</text>
+  <rect x="496" y="250" width="435" height="17" rx="4" fill="#F1F5F9"/>
+  <rect x="496.0" y="250" width="26.7" height="17" rx="2" fill="#93C5FD"/>
+  <rect x="522.7" y="250" width="22.4" height="17" rx="2" fill="#64748B"/>
+  <rect x="545.1" y="250" width="87.3" height="17" rx="2" fill="#2563EB"/>
+  <text x="640.5" y="262.5" class="val">8.94s</text>
+  <rect x="688.5" y="250.5" width="84.4" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="730.7" y="262.5" text-anchor="middle" class="pill-text-green">2.5x vs OCI</text>
+  <text x="496" y="290" class="label">Nydus v3 (optimize, local cache hit)</text>
+  <rect x="496" y="297" width="435" height="17" rx="4" fill="#F1F5F9"/>
+  <rect x="496.0" y="297" width="12.1" height="17" rx="2" fill="#64748B"/>
+  <rect x="508.1" y="297" width="82.7" height="17" rx="2" fill="#2563EB"/>
+  <text x="598.8" y="309.5" class="val">6.21s</text>
+  <rect x="646.8" y="297.5" width="84.4" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="689.0" y="309.5" text-anchor="middle" class="pill-text-green">3.6x vs OCI</text>
+</svg>

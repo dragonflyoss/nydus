@@ -4,7 +4,7 @@ This document describes the EROFS structures emitted by Nydus v3, not every
 upstream EROFS feature. The private chunk-table `.blob.meta` format is version
 **1**; its layout and cache translation belong in
 [Nydus Design](nydus.md#blob-meta-region-layout). See the
-[documentation index](../README.md#documentation) for transport guides.
+[documentation index](../README.md) for transport guides.
 
 ## Table of Contents
 
@@ -67,7 +67,7 @@ Important fields include block size, root NID, inode count, shared timestamp,
 primary block count, metadata block address, feature bits, compression
 configuration, device-table position and the optional packed-inode NID.
 
-The implementation is [superblock.rs](../nydus-format/src/erofs/superblock.rs).
+The implementation is [superblock.rs](../../nydus-format/src/erofs/superblock.rs).
 Do not infer the device-table offset from the superblock size: z_erofs adds
 compression configuration records before the table. Use `devt_slotoff * 128`.
 
@@ -114,7 +114,7 @@ circularly. Standalone and merged bootstraps refer to the full blobs served by
 the store/registry. `--blob-id` is a local-store naming override, not a verified
 registry digest. See [blob identity](nydus.md#blob-id-semantics).
 
-Source: [chunk.rs](../nydus-format/src/erofs/chunk.rs).
+Source: [chunk.rs](../../nydus-format/src/erofs/chunk.rs).
 
 ## 5. Inode System
 
@@ -155,8 +155,8 @@ reader rejects unsupported remaining bits. The old compact `nlink_1` bit and
 Xattrs sit between the inode header and its data/index tail. Chunk indexes are
 8-byte aligned; inline data must stay within its allowed block boundary.
 
-Sources: [inode format](../nydus-format/src/erofs/inode.rs) and
-[inode selection/serialization](../nydus/src/build/inode.rs).
+Sources: [inode format](../../nydus-format/src/erofs/inode.rs) and
+[inode selection/serialization](../../nydus/src/build/inode.rs).
 
 ## 6. Chunk Index & Deduplication
 
@@ -211,7 +211,7 @@ block-backed layout. Directory `i_size` is the serialized length, **not always
 a multiple of 4096**. Every referenced name range must remain within its block
 or inline tail.
 
-Source: [dir.rs](../nydus/src/build/dir.rs).
+Source: [dir.rs](../../nydus/src/build/dir.rs).
 
 ## 8. Metadata Layout
 
@@ -225,8 +225,8 @@ Inline tails must not cross their permitted block boundary. Mapped z devices
 are placed after the complete bootstrap; if metadata growth moves those
 devices, all affected z block references are relocated consistently.
 
-Sources: [layout.rs](../nydus/src/build/layout.rs) and
-[bootstrap.rs](../nydus/src/build/bootstrap.rs).
+Sources: [layout.rs](../../nydus/src/build/layout.rs) and
+[bootstrap.rs](../../nydus/src/build/bootstrap.rs).
 
 ## 9. Build Pipeline
 
@@ -245,9 +245,9 @@ Sources: [layout.rs](../nydus/src/build/layout.rs) and
 sources use the directory builder. It transports `.blob.meta` unchanged rather
 than duplicating the Rust parser in Go.
 
-Sources: [build/mod.rs](../nydus/src/build/mod.rs),
-[tar.rs](../nydus/src/build/tar.rs),
-[blob_chunk.rs](../nydus/src/build/blob_chunk.rs).
+Sources: [build/mod.rs](../../nydus/src/build/mod.rs),
+[tar.rs](../../nydus/src/build/tar.rs),
+[blob_chunk.rs](../../nydus/src/build/blob_chunk.rs).
 
 ## 10. Design Decisions
 

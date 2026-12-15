@@ -3,7 +3,7 @@
 
 [Unit]
 Description=nydus snapshotter for containerd
-Documentation=https://github.com/dragonflyoss/nydus/blob/main/docs/snapshotter.md
+Documentation=https://github.com/dragonflyoss/nydus/blob/main/docs/design/snapshotter.md
 After=network.target
 # containerd resolves its snapshotters at start.
 Before=containerd.service
