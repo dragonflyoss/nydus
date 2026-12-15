@@ -11,7 +11,7 @@ coverage:
         target: 90%
         paths: ['nydusify/']
       snapshotter:
-        target: auto
+        target: 85%
         paths: ['nydus-snapshotter/']
     patch:
       default:
