@@ -1,6 +1,7 @@
 [package]
 name = "nydus"
 version = "3.0.0-rc.3"
+authors = ["The Dragonfly Developers"]
 edition = "2021"
 license = "Apache-2.0"
 publish = false
@@ -124,6 +125,7 @@ tempfile = { workspace = true }
 
 [package.metadata.deb]
 maintainer = "Dragonfly <dragonfly-maintainers@googlegroups.com>"
+copyright = "2026, Nydus Developers"
 priority = "optional"
 section = "rust"
 assets = [
