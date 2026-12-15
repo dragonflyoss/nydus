@@ -91,7 +91,7 @@ COPY --from=snapshotter /src/nydus-snapshotter/bin/nydus-snapshotter /nydus-snap
 
 # Both binaries run on the host, so they must be static, as the release
 # workflow checks for its tarball.
-FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS verify
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS verify
 
 RUN apt-get update && apt-get install -y --no-install-recommends file \
     && rm -rf /var/lib/apt/lists/*
