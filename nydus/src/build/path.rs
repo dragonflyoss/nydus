@@ -30,6 +30,7 @@ pub(super) fn clean(path: &[u8]) -> Vec<u8> {
     if path.is_empty() {
         return b".".to_vec();
     }
+
     let rooted = path[0] == b'/';
     let len = path.len();
     let mut out = Vec::with_capacity(len);
@@ -39,6 +40,7 @@ pub(super) fn clean(path: &[u8]) -> Vec<u8> {
     } else {
         (0, 0)
     };
+
     while read_idx < len {
         if path[read_idx] == b'/'
             || (path[read_idx] == b'.' && (read_idx + 1 == len || path[read_idx + 1] == b'/'))
@@ -49,6 +51,7 @@ pub(super) fn clean(path: &[u8]) -> Vec<u8> {
             && (read_idx + 2 == len || path[read_idx + 2] == b'/')
         {
             read_idx += 2;
+
             if out.len() > dotdot {
                 let mut write_idx = out.len() - 1;
                 while write_idx > dotdot && out[write_idx] != b'/' {
@@ -66,15 +69,18 @@ pub(super) fn clean(path: &[u8]) -> Vec<u8> {
             if (rooted && out.len() != 1) || (!rooted && !out.is_empty()) {
                 out.push(b'/');
             }
+
             while read_idx < len && path[read_idx] != b'/' {
                 out.push(path[read_idx]);
                 read_idx += 1;
             }
         }
     }
+
     if out.is_empty() {
         out.push(b'.');
     }
+
     out
 }
 
@@ -88,6 +94,7 @@ pub(super) fn join(parts: &[&[u8]]) -> Vec<u8> {
     if parts.is_empty() {
         return Vec::new();
     }
+
     clean(&parts.join(&b'/'))
 }
 
@@ -118,14 +125,17 @@ pub(super) fn resolve_root_path(
     if path.is_empty() {
         return Ok(Some(b"/".to_vec()));
     }
+
     let mut walk_link = |candidate: &[u8], walked: &mut usize| -> Result<Option<(Vec<u8>, bool)>> {
         if *walked > MAX_LINKS_WALKED {
             return Ok(None);
         }
+
         let cleaned = join(&[b"/", candidate]);
         if cleaned == b"/" {
             return Ok(Some((cleaned, false)));
         }
+
         match lstat(&cleaned)? {
             RootPathLstat::Symlink(target) => {
                 *walked += 1;
@@ -138,6 +148,7 @@ pub(super) fn resolve_root_path(
 
     let mut current = path.to_vec();
     let mut walked = 0usize;
+
     loop {
         let before = walked;
         let mut components = current.split(|&c| c == b'/').filter(|c| !c.is_empty());
@@ -150,16 +161,19 @@ pub(super) fn resolve_root_path(
             };
             first
         };
+
         for component in components {
             let Some((next, is_link)) = walk_link(&join(&[&dir, component]), &mut walked)? else {
                 return Ok(None);
             };
+
             dir = if !is_link || next.starts_with(b"/") {
                 next
             } else {
                 join(&[&dir, &next])
             };
         }
+
         current = dir;
         if before == walked {
             let next = join(&[b"/", &current]);
@@ -173,44 +187,62 @@ pub(super) fn resolve_root_path(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::type_complexity)]
+
     use super::*;
 
     #[test]
     fn clean_and_join_match_go_path_semantics() {
-        let test_cases = vec![
+        let clean_cases = vec![
             (&b""[..], &b"."[..]),
             (b"/", b"/"),
             (b"/a/b/../c//", b"/a/c"),
             (b"a/../../b", b"../b"),
             (b"/../../a", b"/a"),
         ];
-        for (input, expected) in test_cases {
-            assert_eq!(clean(input), expected);
+
+        for (input, expected) in clean_cases {
+            assert_eq!(clean(input), expected, "input={input:?}");
         }
+
+        let split_cases = vec![
+            (&b"/a/b"[..], (&b"/a/"[..], &b"b"[..])),
+            (b"b", (&b""[..], &b"b"[..])),
+        ];
+
+        for (input, expected) in split_cases {
+            assert_eq!(split(input), expected, "input={input:?}");
+        }
+
         assert_eq!(join(&[b"/", b"a", b"../b"]), b"/b");
-        assert_eq!(split(b"/a/b"), (&b"/a/"[..], &b"b"[..]));
-        assert_eq!(split(b"b"), (&b""[..], &b"b"[..]));
         assert_eq!(split_components(b"/a//b/"), vec![&b"a"[..], &b"b"[..]]);
     }
 
     #[test]
     fn resolve_root_path_follows_symlinks_and_stops_on_limit_or_stop() {
-        let resolved = resolve_root_path(b"link/file", |candidate| match candidate {
-            b"/link" => Ok(RootPathLstat::Symlink(b"../target".to_vec())),
-            _ => Ok(RootPathLstat::Continue),
-        })
-        .unwrap();
-        assert_eq!(resolved, Some(b"/target/file".to_vec()));
+        let test_cases: Vec<(&[u8], fn(&[u8]) -> Result<RootPathLstat>, Option<&[u8]>)> = vec![
+            (
+                b"link/file",
+                |candidate| match candidate {
+                    b"/link" => Ok(RootPathLstat::Symlink(b"../target".to_vec())),
+                    _ => Ok(RootPathLstat::Continue),
+                },
+                Some(b"/target/file"),
+            ),
+            (
+                b"a/b",
+                |candidate| match candidate {
+                    b"/a" => Ok(RootPathLstat::Stop),
+                    _ => Ok(RootPathLstat::Continue),
+                },
+                None,
+            ),
+            (b"a", |_| Ok(RootPathLstat::Symlink(b"/a".to_vec())), None),
+        ];
 
-        let stopped = resolve_root_path(b"a/b", |candidate| match candidate {
-            b"/a" => Ok(RootPathLstat::Stop),
-            _ => Ok(RootPathLstat::Continue),
-        })
-        .unwrap();
-        assert_eq!(stopped, None);
-
-        let looped =
-            resolve_root_path(b"a", |_| Ok(RootPathLstat::Symlink(b"/a".to_vec()))).unwrap();
-        assert_eq!(looped, None);
+        for (path, lstat, expected) in test_cases {
+            let resolved = resolve_root_path(path, lstat).unwrap();
+            assert_eq!(resolved.as_deref(), expected, "path={path:?}");
+        }
     }
 }

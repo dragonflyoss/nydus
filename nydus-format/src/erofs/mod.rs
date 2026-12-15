@@ -15,6 +15,7 @@ pub mod inode;
 pub mod lcluster;
 pub mod superblock;
 pub mod xattr;
+
 pub use chunk::{ErofsChunkAddr, ErofsChunkIndex, ErofsDeviceSlot};
 pub use compressor::{ZErofsComprCfgs, ZErofsCompressor};
 pub use dirent::ErofsDirent;
@@ -27,7 +28,7 @@ pub use xattr::{
     NYDUS_XATTR_MERGE_DIR_PROMOTED, NYDUS_XATTR_MERGE_DIR_WHITEOUT, NYDUS_XATTR_MERGE_GID_INHERIT,
     NYDUS_XATTR_MERGE_LINK_ORIGIN, NYDUS_XATTR_MERGE_PREFIX, NYDUS_XATTR_MERGE_TAR_ORDER,
     NYDUS_XATTR_MERGE_UID_INHERIT, NYDUS_XATTR_NO_XATTR, NYDUS_XATTR_PREFETCH_BLOBS,
-    NYDUS_XATTR_SUFFIX_PREFIX,
+    NYDUS_XATTR_PREFIX,
 };
 
 /// The superblock magic.

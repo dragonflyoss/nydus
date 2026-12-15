@@ -10,8 +10,8 @@
 
 use super::acl::{
     self, acl_clear_mask, acl_inherited_mask, chmod_access_acl, chmod_access_acl_in_xattrs,
-    find_acl, set_acl_inherited_mask, PosixAccessAcl, POSIX_ACL_ACCESS_XATTR,
-    POSIX_ACL_DEFAULT_XATTR,
+    find_access_acl, find_default_acl, set_acl_inherited_mask, PosixAccessAcl,
+    POSIX_ACL_ACCESS_XATTR, POSIX_ACL_DEFAULT_XATTR,
 };
 use super::path::OCI_WHITEOUT_PREFIX;
 use super::tar_normalize::{
@@ -24,8 +24,7 @@ use nydus_core::build::inode::{
 };
 use nydus_error::{Context, Error, Result};
 use nydus_format::erofs::{
-    ErofsChunkAddr, XattrEntry, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS,
-    EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT, EROFS_XATTR_INDEX_SECURITY, NYDUS_ACL_ACCESS_BIT,
+    ErofsChunkAddr, XattrEntry, EROFS_XATTR_INDEX_SECURITY, NYDUS_ACL_ACCESS_BIT,
     NYDUS_ACL_DEFAULT_BIT, NYDUS_XATTR_MERGE_ACL_CLEAR, NYDUS_XATTR_MERGE_DIR_IMPLICIT,
     NYDUS_XATTR_MERGE_DIR_PROMOTED, NYDUS_XATTR_MERGE_DIR_WHITEOUT, NYDUS_XATTR_MERGE_GID_INHERIT,
     NYDUS_XATTR_MERGE_LINK_ORIGIN, NYDUS_XATTR_MERGE_TAR_ORDER, NYDUS_XATTR_MERGE_UID_INHERIT,
@@ -224,7 +223,7 @@ impl TreeNode<()> for TarNode {
 }
 
 fn default_acl_of(node: &TarNode) -> Option<&[u8]> {
-    find_acl(node.xattrs.as_slice(), EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT)
+    find_default_acl(node.xattrs.as_slice())
 }
 
 /// Applies Linux default ACL inheritance from `parent_default_acl` onto a
@@ -250,26 +249,20 @@ fn preserve_inherited_dir_acls(xattrs: &mut Vec<XattrEntry>, prev: &[XattrEntry]
     let mut inherited = acl_inherited_mask(xattrs);
     if prev_inherited & NYDUS_ACL_DEFAULT_BIT != 0
         && acl_clear & NYDUS_ACL_DEFAULT_BIT == 0
-        && find_acl(xattrs, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT).is_none()
+        && find_default_acl(xattrs).is_none()
     {
-        if let Some(val) = find_acl(prev, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT) {
-            xattrs.push(XattrEntry::posix_acl(
-                EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT,
-                val.to_vec(),
-            ));
+        if let Some(val) = find_default_acl(prev) {
+            xattrs.push(XattrEntry::new_posix_acl_default(val));
             inherited |= NYDUS_ACL_DEFAULT_BIT;
         }
     }
     if prev_inherited & NYDUS_ACL_ACCESS_BIT != 0
         && acl_clear & NYDUS_ACL_ACCESS_BIT == 0
-        && find_acl(xattrs, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS).is_none()
+        && find_access_acl(xattrs).is_none()
     {
-        if let Some(val) = find_acl(prev, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS) {
-            if let PosixAccessAcl::Extended(updated) = chmod_access_acl(val, mode) {
-                xattrs.push(XattrEntry::posix_acl(
-                    EROFS_XATTR_INDEX_POSIX_ACL_ACCESS,
-                    updated,
-                ));
+        if let Some(val) = find_access_acl(prev) {
+            if let Ok(PosixAccessAcl::Extended(updated)) = chmod_access_acl(val, mode) {
+                xattrs.push(XattrEntry::new_posix_acl_access(updated));
                 inherited |= NYDUS_ACL_ACCESS_BIT;
             }
         }
@@ -322,41 +315,44 @@ fn ensure_child_dir<'a>(
 fn convert_erofs_xattrs(xattrs: Xattrs, mode: u16) -> Vec<XattrEntry> {
     let mut entries = Vec::with_capacity(xattrs.len());
     let mut acl_clear = 0u8;
+
     for (name, value) in xattrs {
         if name == POSIX_ACL_ACCESS_XATTR {
             if value.is_empty() {
                 acl_clear |= NYDUS_ACL_ACCESS_BIT;
                 continue;
             }
+
             match chmod_access_acl(&value, mode) {
-                PosixAccessAcl::Extended(updated) => {
-                    entries.push(XattrEntry::posix_acl(
-                        EROFS_XATTR_INDEX_POSIX_ACL_ACCESS,
-                        updated,
-                    ));
+                Ok(PosixAccessAcl::Extended(updated)) => {
+                    entries.push(XattrEntry::new_posix_acl_access(updated));
                     continue;
                 }
-                PosixAccessAcl::Minimal => {
+                Ok(PosixAccessAcl::Minimal) => {
                     acl_clear |= NYDUS_ACL_ACCESS_BIT;
                     continue;
                 }
-                PosixAccessAcl::Invalid => {}
+                Err(_) => {}
             }
         }
+
         if name == POSIX_ACL_DEFAULT_XATTR && value.is_empty() {
             acl_clear |= NYDUS_ACL_DEFAULT_BIT;
             continue;
         }
-        if let Some(entry) = XattrEntry::new(&name, value) {
+
+        if let Ok(entry) = XattrEntry::new(&name, value) {
             entries.push(entry);
         }
     }
+
     if acl_clear != 0 {
         entries.push(XattrEntry::new_nydus(
             NYDUS_XATTR_MERGE_ACL_CLEAR,
             [acl_clear],
         ));
     }
+
     XattrEntry::sort(&mut entries);
     entries
 }
@@ -409,6 +405,7 @@ fn fixup_links(
         if let Some(&count) = counts.get(&group) {
             node.nlink = count;
         }
+
         if let Some(meta) = groups.meta.get(&group) {
             node.mode = meta.mode;
             node.uid = meta.uid;
@@ -417,6 +414,7 @@ fn fixup_links(
             node.mtime_nsec = meta.mtime_nsec;
             node.xattrs = meta.xattrs.clone().into();
         }
+
         if groups.cross_dir.contains(&group) {
             if let Some(origin) = groups.origin.get(&group) {
                 if live_origins.contains(&group) {
@@ -425,6 +423,7 @@ fn fixup_links(
                         NYDUS_XATTR_MERGE_LINK_ORIGIN,
                         encoded,
                     ));
+
                     if let Some(order) = origin.order {
                         node.xattrs.insert_sorted(XattrEntry::new_nydus(
                             NYDUS_XATTR_MERGE_TAR_ORDER,
@@ -441,6 +440,7 @@ fn fixup_links(
             }
         }
     }
+
     if let TarNodeData::Dir(children) = &mut node.data {
         for child in children.values_mut() {
             fixup_links(child, counts, groups, live_origins);
@@ -702,6 +702,7 @@ impl TarLayerState {
             kind,
             Kind::Reg(_) | Kind::Char(_) | Kind::Block(_) | Kind::Fifo
         );
+
         let mut node = match kind {
             Kind::Reg(size) => {
                 let data = if blob_writer.z_erofs_enabled() {
@@ -713,6 +714,7 @@ impl TarLayerState {
                         chunk_size_bits,
                     }))
                 };
+
                 TarNode {
                     mode: 0o100000 | (mode & 0o7777),
                     uid,
@@ -783,6 +785,7 @@ impl TarLayerState {
         };
 
         let parent = ensure_dir(&mut self.root, &mut self.orders, parent_comps, order);
+
         if inherits_parent_acl {
             if let Some(parent_default_acl) = default_acl_of(parent) {
                 let mut node_xattrs = node.xattrs.take();
@@ -790,11 +793,13 @@ impl TarLayerState {
                 node.xattrs = node_xattrs.into();
             }
         }
+
         if let Some(prev) = parent.children_mut().insert(name.as_slice().into(), node) {
             if prev.is_dir() {
                 self.orders.prune(&path);
             }
         }
+
         self.orders.record(&path, order);
         Ok(())
     }
@@ -851,6 +856,7 @@ impl TarLayerState {
         let (name, parent_comps) = path.split_last().expect("whiteout is below the root");
         let children =
             ensure_dir(&mut self.root, &mut self.orders, parent_comps, order).children_mut();
+
         match children.get_mut(name.as_slice()) {
             Some(existing) if existing.is_dir() => {
                 if !existing.xattrs.any(XattrEntry::is_nydus_merge_dir_whiteout) {
@@ -868,6 +874,7 @@ impl TarLayerState {
                         chunk_size_bits,
                     }))
                 };
+
                 children.insert(
                     name.as_slice().into(),
                     TarNode {
@@ -885,6 +892,7 @@ impl TarLayerState {
                 );
             }
         }
+
         Ok(())
     }
 
@@ -923,9 +931,11 @@ impl TarLayerState {
         } else {
             preserve_inherited_dir_acls(&mut xattrs, dir.xattrs.as_slice(), mode);
         }
+
         if preserve_whiteout {
             xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_DIR_WHITEOUT, b"1"));
         }
+
         if is_implicit {
             xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_DIR_IMPLICIT, b"1"));
             self.orders.record_implicit(path, order);
@@ -938,9 +948,11 @@ impl TarLayerState {
         } else {
             self.orders.record(path, order);
         }
+
         if preserve_whiteout || is_implicit || was_implicit_or_promoted {
             XattrEntry::sort(&mut xattrs);
         }
+
         dir.xattrs = xattrs.into();
     }
 
@@ -1067,12 +1079,15 @@ impl TarLayerState {
         let mut link_counts = HashMap::new();
         count_links(&self.root, &mut link_counts);
         fixup_links(&mut self.root, &link_counts, &self.groups, &live_origins);
+
         // `stamp_xattrs` reads `link_group` on surviving singletons whose
         // original alias was replaced, so `clear_singleton_link_groups` runs after.
         self.orders.stamp_xattrs(&mut self.root, &self.groups);
         clear_singleton_link_groups(&mut self.root);
+
         self.root.mtime = 0;
         self.root.mtime_nsec = 0;
+
         flatten_tree(self.root, &mut ())
     }
 }
@@ -1088,16 +1103,19 @@ fn merge_hardlink_xattrs(
     inherit_gid: bool,
 ) {
     let new_acl_clear = acl_clear_mask(&member_xattrs);
-    let new_has_access_acl = find_acl(&member_xattrs, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS).is_some();
+    let new_has_access_acl = find_access_acl(&member_xattrs).is_some();
     let mut merged_acl_clear = acl_clear_mask(target_xattrs);
     let mut merged_acl_inherited = acl_inherited_mask(target_xattrs);
+
     if new_has_access_acl {
         merged_acl_clear &= !NYDUS_ACL_ACCESS_BIT;
         merged_acl_inherited &= !NYDUS_ACL_ACCESS_BIT;
     }
+
     if new_acl_clear & NYDUS_ACL_ACCESS_BIT != 0 {
         merged_acl_inherited &= !NYDUS_ACL_ACCESS_BIT;
     }
+
     merged_acl_clear |= new_acl_clear;
 
     target_xattrs.retain(|x| {
@@ -1106,30 +1124,34 @@ fn merge_hardlink_xattrs(
             && x.nydus_merge_acl_clear_mask().is_none()
             && x.nydus_merge_acl_inherited_mask().is_none()
             && !x.is_nydus_merge_gid_inherit()
-            && !(new_acl_clear & NYDUS_ACL_ACCESS_BIT != 0
-                && x.is_posix_acl(EROFS_XATTR_INDEX_POSIX_ACL_ACCESS))
+            && !(new_acl_clear & NYDUS_ACL_ACCESS_BIT != 0 && x.is_posix_acl_access())
             && !member_xattrs
                 .iter()
                 .any(|new| key == (new.name_index, new.suffix.as_slice()))
     });
+
     target_xattrs.extend(
         member_xattrs
             .into_iter()
             .filter(|x| x.nydus_merge_acl_clear_mask().is_none()),
     );
+
     if inherit_gid {
         target_xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_GID_INHERIT, b"1"));
     }
+
     if !is_symlink && chmod_access_acl_in_xattrs(target_xattrs, target_mode) {
         merged_acl_clear |= NYDUS_ACL_ACCESS_BIT;
         merged_acl_inherited &= !NYDUS_ACL_ACCESS_BIT;
     }
+
     if merged_acl_clear != 0 {
         target_xattrs.push(XattrEntry::new_nydus(
             NYDUS_XATTR_MERGE_ACL_CLEAR,
             [merged_acl_clear],
         ));
     }
+
     set_acl_inherited_mask(target_xattrs, merged_acl_inherited);
     XattrEntry::sort(target_xattrs);
 }
@@ -1197,8 +1219,6 @@ mod tests {
         header
     }
 
-    /// Appends a PAX extended header carrying the given `SCHILY.xattr.*`
-    /// records ahead of the next entry.
     fn append_pax_xattrs(builder: &mut tar::Builder<Vec<u8>>, xattrs: &[(&str, &[u8])]) {
         let mut body = Vec::new();
         for (name, value) in xattrs {
@@ -1208,7 +1228,6 @@ mod tests {
                 b"\n".to_vec(),
             ]
             .concat();
-            // PAX records are "<len> key=value\n" where len counts itself.
             let mut len = record.len() + 1;
             len += len.to_string().len();
             if len.to_string().len() + record.len() + 1 != len {
@@ -1269,7 +1288,6 @@ mod tests {
         let (usr_ref, _) = child(&inodes, 0, "usr");
         assert_eq!(usr_ref.file_type, EROFS_FT_DIR);
         let (_, usr) = child(&inodes, 0, "usr");
-        // Implicit directories get root-owned 0755.
         assert_eq!(usr.mode & 0o7777, 0o755);
         assert_eq!((usr.uid, usr.gid), (0, 0));
         let bin_index = child(&inodes, usr_ref.inode_index, "bin").0.inode_index;
@@ -1298,7 +1316,6 @@ mod tests {
             panic!("empty must be chunk based");
         };
         assert!(chunk_index_entries.is_empty());
-        // Root mtime is normalized for reproducibility.
         assert_eq!(inodes[0].mtime, 0);
     }
 
@@ -1316,7 +1333,6 @@ mod tests {
         builder.append(&h, &b""[..]).unwrap();
         let inodes = build(&builder.into_inner().unwrap()).unwrap();
 
-        // Apply ignores the root member.
         assert_eq!(inodes[0].mode, 0o040755);
         assert_eq!((inodes[0].uid, inodes[0].gid), (0, 0));
         let a = child(&inodes, 0, "a").0.inode_index;
@@ -1394,7 +1410,6 @@ mod tests {
             h.set_cksum();
             builder.append(&h, &b""[..]).unwrap();
         }
-        // Linking through "file" again must not revert what "b" set via "a".
         let mut h = header(tar::EntryType::Link, "c", 0, 0o600);
         h.set_link_name("file").unwrap();
         h.set_cksum();
@@ -1543,7 +1558,6 @@ mod tests {
         assert_eq!(pipe_ref.file_type, EROFS_FT_FIFO);
         assert!(matches!(pipe.data, InodeData::FifoOrSocket));
 
-        // Whiteouts survive as plain regular files for `merge`.
         let etc = child(&inodes, 0, "etc").0.inode_index;
         assert_eq!(
             child(&inodes, etc, ".wh.old.conf").0.file_type,
@@ -1661,7 +1675,6 @@ mod tests {
         assert_eq!(child(&inodes, 0, "f").1.size, 3);
 
         let mut builder = tar::Builder::new(Vec::new());
-        // 'V' is a GNU volume header: a valid entry nydus has no use for.
         let mut h = header(tar::EntryType::new(b'V'), "volume", 0, 0o644);
         h.set_cksum();
         builder.append(&h, &b""[..]).unwrap();
@@ -1674,9 +1687,6 @@ mod tests {
 
     #[test]
     fn plain_tar_with_gzip_magic_filename_is_not_misidentified_as_gzip() {
-        // Construct a raw valid USTAR tar block whose filename begins with the
-        // 3-byte gzip DEFLATE header (`1f 8b 08`) so 2- or 3-byte magic
-        // sniffing alone would misclassify it as gzip.
         let mut block = [0u8; 512];
         let name = b"\x1f\x8b\x08not-gzip";
         block[..name.len()].copy_from_slice(name);
@@ -1774,13 +1784,8 @@ mod tests {
         builder.append(&h, b"z".as_slice()).unwrap();
 
         let inodes = build(&builder.into_inner().unwrap()).unwrap();
-        let access_acl = |name: &str| {
-            find_acl(
-                &child(&inodes, 0, name).1.xattrs,
-                EROFS_XATTR_INDEX_POSIX_ACL_ACCESS,
-            )
-            .map(Vec::from)
-        };
+        let access_acl =
+            |name: &str| find_access_acl(&child(&inodes, 0, name).1.xattrs).map(Vec::from);
         assert_eq!(access_acl("d"), Some(want_dir_acl));
         assert_eq!(access_acl("f"), Some(want_file_acl));
         assert_eq!(access_acl("src"), Some(want_link_acl.clone()));
@@ -1872,53 +1877,44 @@ mod tests {
         let (_, link_inode) = child(&inodes, d_idx, "link");
         assert_eq!(new_inode.mode & 0o7777, 0o620);
         assert_eq!(
-            find_acl(&new_inode.xattrs, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS),
+            find_access_acl(&new_inode.xattrs),
             Some(want_link_mask2.as_slice())
         );
         assert_eq!(
-            find_acl(&link_inode.xattrs, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS),
+            find_access_acl(&link_inode.xattrs),
             Some(want_link_mask2.as_slice())
         );
 
         let (sub_ref, sub_inode) = child(&inodes, d_idx, "sub");
         assert_eq!(
-            find_acl(&sub_inode.xattrs, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT),
+            find_default_acl(&sub_inode.xattrs),
             Some(default_acl.as_slice())
         );
         assert_eq!(
-            find_acl(&sub_inode.xattrs, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS),
+            find_access_acl(&sub_inode.xattrs),
             Some(want_implicit_dir_acc.as_slice())
         );
         let (_, sub_f) = child(&inodes, sub_ref.inode_index, "f");
         assert_eq!(
-            find_acl(&sub_f.xattrs, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS),
+            find_access_acl(&sub_f.xattrs),
             Some(want_file_0644.as_slice())
         );
 
         let (_, late_inode) = child(&inodes, d_idx, "late");
         assert_eq!(
-            find_acl(&late_inode.xattrs, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT),
+            find_default_acl(&late_inode.xattrs),
             Some(default_acl.as_slice())
         );
         assert_eq!(
-            find_acl(&late_inode.xattrs, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS),
+            find_access_acl(&late_inode.xattrs),
             Some(want_late_dir_0740.as_slice())
         );
 
         let (cleared_ref, cleared_inode) = child(&inodes, d_idx, "cleared");
-        assert_eq!(
-            find_acl(&cleared_inode.xattrs, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT),
-            None
-        );
-        assert_eq!(
-            find_acl(&cleared_inode.xattrs, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS),
-            None
-        );
+        assert_eq!(find_default_acl(&cleared_inode.xattrs), None);
+        assert_eq!(find_access_acl(&cleared_inode.xattrs), None);
         let (_, cleared_child) = child(&inodes, cleared_ref.inode_index, "child");
-        assert_eq!(
-            find_acl(&cleared_child.xattrs, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS),
-            None
-        );
+        assert_eq!(find_access_acl(&cleared_child.xattrs), None);
     }
 
     #[test]

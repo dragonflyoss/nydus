@@ -192,6 +192,7 @@ impl MergeLayer {
         if index.blkaddr == EROFS_NULL_ADDR || index.device_id == 0 {
             return Ok(index);
         }
+
         let mapped = self
             .device_id_map
             .get(&index.device_id)
@@ -202,6 +203,7 @@ impl MergeLayer {
                     index.device_id
                 ))
             })?;
+
         Ok(self
             .deduplicated_chunks
             .get(&index.blkaddr)
@@ -228,6 +230,7 @@ impl MergeLayer {
         if !is_named_dir_entry(entry) {
             return Ok(ClassifiedEntry::Skip);
         }
+
         if entry.file_type == EROFS_FT_DIR {
             if let Some(kind) = spec
                 .has_whiteout_prefix(&entry.name)
@@ -239,6 +242,7 @@ impl MergeLayer {
                 if xattrs.iter().any(XattrEntry::is_nydus_merge_dir_whiteout) {
                     return Ok(ClassifiedEntry::VisibleAndWhiteout(kind));
                 }
+
                 let is_implicit = xattrs.iter().any(XattrEntry::is_nydus_merge_dir_implicit);
                 if !is_implicit
                     && self
@@ -250,18 +254,21 @@ impl MergeLayer {
                     return Ok(ClassifiedEntry::Whiteout(kind));
                 }
             }
+
             return Ok(ClassifiedEntry::Visible);
         }
 
         if let Some(kind) = spec.whiteout_kind(&entry.name) {
             return Ok(ClassifiedEntry::Whiteout(kind));
         }
+
         if overlay_whiteouts
             && entry.file_type == EROFS_FT_CHRDEV
             && self.read_inode(entry.nid)?.rdev() == 0
         {
             return Ok(ClassifiedEntry::Whiteout(WhiteoutKind::Target(&entry.name)));
         }
+
         Ok(ClassifiedEntry::Visible)
     }
 
@@ -283,11 +290,13 @@ impl MergeLayer {
         let raw = self.read_dir_entries(dir_nid)?;
         let mut entries = HashMap::with_capacity(raw.len());
         let mut whiteouts = HashSet::new();
+
         for entry in &raw {
             let child = CachedChild {
                 file_type: entry.file_type,
                 nid: entry.nid,
             };
+
             match self.classify_dir_entry(entry, spec, false)? {
                 ClassifiedEntry::Skip => continue,
                 ClassifiedEntry::Visible => {
@@ -305,6 +314,7 @@ impl MergeLayer {
                 }
             }
         }
+
         let result = (
             entries.get(component).copied(),
             whiteouts.contains(component),
@@ -312,6 +322,7 @@ impl MergeLayer {
         self.mkparent_dir_cache
             .borrow_mut()
             .insert(dir_nid, CachedDirIndex { entries, whiteouts });
+
         Ok(result)
     }
 
@@ -357,6 +368,7 @@ impl MergeLayer {
                 }
             }
         }
+
         if !saw_symlink {
             return Ok(LayerPathLookup::Dir {
                 nid: dir_nid,
@@ -369,6 +381,7 @@ impl MergeLayer {
             joined.push(b'/');
             joined.extend_from_slice(component);
         }
+
         let Some(final_path) = resolve_root_path(&joined, |cleaned| {
             let comps = split_components(cleaned);
             Ok(match self.lstat_in_layer(&comps, spec)? {
@@ -382,6 +395,7 @@ impl MergeLayer {
         else {
             return Ok(LayerPathLookup::NonDir);
         };
+
         let comps = split_components(&final_path);
         match self.lstat_in_layer(&comps, spec)? {
             LayerLstat::Dir(nid) => Ok(LayerPathLookup::Dir {
@@ -404,9 +418,11 @@ impl MergeLayer {
         if comps.is_empty() {
             return Ok(LayerLstat::Dir(dir_nid));
         }
+
         for (idx, component) in comps.iter().enumerate() {
             let (found, whited_out) = self.lookup_cached_child(dir_nid, component, spec)?;
             let is_last = idx + 1 == comps.len();
+
             let Some(child) = found else {
                 return Ok(if self.has_effective_whiteout(whited_out) {
                     if is_last {
@@ -418,6 +434,7 @@ impl MergeLayer {
                     LayerLstat::NotFound
                 });
             };
+
             if is_last {
                 return Ok(match child.file_type {
                     EROFS_FT_DIR => LayerLstat::Dir(child.nid),
@@ -428,11 +445,14 @@ impl MergeLayer {
                     _ => LayerLstat::NonDir,
                 });
             }
+
             if child.file_type != EROFS_FT_DIR {
                 return Ok(LayerLstat::IntermediateNotDir);
             }
+
             dir_nid = child.nid;
         }
+
         Ok(LayerLstat::Dir(dir_nid))
     }
 }
@@ -507,6 +527,7 @@ impl MergedDir {
         if opaque {
             self.entries.clear();
         }
+
         // Under containerd's overlayfs Apply, a same-layer `.wh.<dir>` followed
         // by an explicit `<dir>/` removes the whiteout and runs `mkdir` without
         // `trusted.overlay.opaque`, so lower children still merge unless `<dir>/`
@@ -522,17 +543,20 @@ impl MergedDir {
                 }
             }
         }
+
         for target in whited_out {
             if !explicit_recreated_dirs.contains(target) {
                 self.entries.remove(target);
             }
         }
+
         for entry in regular {
             let is_dir = entry.file_type == EROFS_FT_DIR;
             let item = LayerInode {
                 layer_index,
                 nid: entry.nid,
             };
+
             match self.entries.get_mut(&entry.name) {
                 Some(existing) if is_dir && existing.is_dir => {
                     existing.entries.push(item);
@@ -548,6 +572,7 @@ impl MergedDir {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -566,14 +591,17 @@ impl MergedDir {
         let mut opaque = false;
         let mut whited_out: HashSet<Vec<u8>> = HashSet::new();
         let mut regular = Vec::with_capacity(entries.len());
+
         for entry in entries {
             if !is_named_dir_entry(&entry) {
                 continue;
             }
+
             if entry.file_type == EROFS_FT_DIR {
                 regular.push(entry);
                 continue;
             }
+
             match spec.whiteout_kind(&entry.name) {
                 Some(WhiteoutKind::Opaque) => opaque = true,
                 Some(WhiteoutKind::Target(target)) => {
@@ -582,6 +610,7 @@ impl MergedDir {
                 None => regular.push(entry),
             }
         }
+
         self.apply_partitioned(layer_index, opaque, &whited_out, regular, None)
             .expect("infallible without layer lookup");
     }

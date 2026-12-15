@@ -79,6 +79,7 @@ impl PackedInodeConcat {
         let Some(packed_nid) = reader.superblock().packed_nid() else {
             return Ok(base);
         };
+
         let packed = reader
             .inode(packed_nid)
             .with_context(|| format!("failed to read packed inode {packed_nid}"))?;
@@ -88,6 +89,7 @@ impl PackedInodeConcat {
                 source.display()
             )));
         }
+
         let relocation = ZRelocation {
             old_mapped_blkaddr,
             new_mapped_blkaddr,
@@ -97,12 +99,14 @@ impl PackedInodeConcat {
             reader.read_z_inode_tail(packed_nid, &packed)?,
             packed.size(),
         )?;
+
         if self.tail.is_empty() {
             self.tail.extend_from_slice(&tail);
         } else {
             self.tail
                 .extend_from_slice(&tail[Z_EROFS_LCLUSTER_INDEX_OFFSET..]);
         }
+
         self.size += packed.size();
         self.blocks += u64::from(packed.i_u());
         self.by_slot.insert(
@@ -112,6 +116,7 @@ impl PackedInodeConcat {
                 size: packed.size(),
             },
         );
+
         Ok(base)
     }
 
@@ -186,10 +191,12 @@ fn collect_z_device_slots(
                 source.display()
             )));
         };
+
         if info.blocks == 0 && reader.superblock().packed_nid().is_none() {
             layer_slots.push(None);
             continue;
         }
+
         // Full blobs carry their full-blob digest as the file name; standalone
         // bootstraps already carry that digest in their device slot.
         let blob_id = if BlobFooter::from_blob_path(source).is_ok() {
@@ -198,6 +205,7 @@ fn collect_z_device_slots(
         } else {
             info.blob_id
         };
+
         if let Some(&existing_slot) = blob_to_slot.get(&blob_id) {
             if device_slots[existing_slot].blocks() != info.blocks {
                 return Err(Error::InvalidImage(format!(
@@ -255,6 +263,7 @@ pub(super) fn merge_z_image(
             new_mapped_blkaddr,
             packed_base,
         };
+
         layers.push(MergeLayer::new(
             layer_id as u32,
             reader,
@@ -272,12 +281,14 @@ pub(super) fn merge_z_image(
     let epoch = choose_epoch(&inodes);
     let packed_index = packed.finish_into_inodes(&mut inodes, epoch)?;
     fit_z_devices_past_bootstrap(&mut inodes, epoch, &mut device_slots)?;
+
     BootstrapBuilder::new(&mut inodes)
         .epoch(epoch)
         .device_slots(&device_slots)
         .z_erofs(z_cfgs, packed_index)
         .write_to(writer)
         .context("failed to write merged bootstrap")?;
+
     Ok(())
 }
 

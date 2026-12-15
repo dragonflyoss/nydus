@@ -544,10 +544,7 @@ fn flatten_tree_node<C, N: TreeNode<C>>(
         *has_visible_xattrs = if inode_index == 0 {
             attrs.xattrs.iter().any(|entry| !entry.is_nydus())
         } else {
-            attrs
-                .xattrs
-                .iter()
-                .any(|entry| !entry.is_nydus_merge_internal())
+            attrs.xattrs.iter().any(|entry| !entry.is_nydus_merge())
         };
     }
 
@@ -1199,12 +1196,17 @@ fn read_xattrs_from_path(path: &Path) -> Result<Vec<XattrEntry>> {
         else {
             continue;
         };
-        xattrs.extend(XattrEntry::new(name.as_bytes(), value));
+
+        if let Ok(entry) = XattrEntry::new(name.as_bytes(), value) {
+            xattrs.push(entry);
+        }
     }
+
     // listxattr returns attributes in whatever order the source filesystem
     // stored them, which is the order they were set in. Sorting keeps the
     // bootstrap identical for two trees that differ only in that order.
-    xattrs.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
+    XattrEntry::sort(&mut xattrs);
+
     Ok(xattrs)
 }
 
@@ -1212,6 +1214,7 @@ fn read_xattrs_from_path(path: &Path) -> Result<Vec<XattrEntry>> {
 mod tests {
     use super::*;
     use nydus_format::erofs::{ErofsInode, EROFS_XATTR_INDEX_TRUSTED, EROFS_XATTR_INDEX_USER};
+    use std::os::unix::fs::PermissionsExt;
 
     fn root_inode_with_xattrs(xattrs: Vec<XattrEntry>) -> InodeInfo {
         InodeInfo {
@@ -1623,15 +1626,12 @@ mod tests {
         );
 
         assert!(icount(vec![entry(1, u16::MAX as usize)]).is_ok());
-        // Linux allows 64 KiB values, one byte more than e_value_size holds.
         let err = icount(vec![entry(1, u16::MAX as usize + 1)]).unwrap_err();
         assert!(
             err.to_string().contains("user.k value is 65536 bytes"),
             "{err}"
         );
 
-        // Three 64 KiB entries plus one sized to fill the body exactly give
-        // the largest icount; one more value byte needs another slot.
         let full = 65536 - EROFS_XATTR_ENTRY_HEADER_SIZE;
         let last = EROFS_XATTR_IBODY_MAX_SIZE
             - EROFS_XATTR_IBODY_HEADER_SIZE
@@ -1656,8 +1656,6 @@ mod tests {
 
     #[test]
     fn build_tree_normalizes_root_mode_to_0755() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("restricted-root");
         std::fs::create_dir(&root).unwrap();
@@ -1666,6 +1664,7 @@ mod tests {
 
         let mut writer = BlobWriter::plain(Vec::new(), EROFS_BLOCK_SIZE);
         let inodes = build_tree(&root, &mut writer, EROFS_BLOCK_SIZE, &HashSet::new()).unwrap();
+
         assert_eq!(inodes[0].mode, 0o040755);
         assert_eq!(inodes[0].mtime, 0);
         assert_eq!(inodes[0].mtime_nsec, 0);

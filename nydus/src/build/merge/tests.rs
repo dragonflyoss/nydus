@@ -1,20 +1,30 @@
+use crc32c::crc32c_append;
+use nydus_backend::Local;
+use nydus_core::build::bootstrap::{BootstrapBuilder, FLATTENED_BLOB_ALIGNMENT};
+use nydus_core::build::inode::{build_tree, resolve_chunk_addrs, ChildRef, InodeData, InodeInfo};
+use nydus_core::reader::RawDirEntry;
+use nydus_format::blob::{
+    BlobMetadataChunkGroup, BlobMetadataChunkLength, BlobMetadataCompressor, BlobMetadataDigester,
+};
+use nydus_format::erofs::{
+    ErofsInodeExtended, ErofsSuperblock, XattrEntry, ZErofsCompressor, EROFS_BLOCK_SIZE,
+    EROFS_FT_DIR, EROFS_FT_REG_FILE, EROFS_FT_SYMLINK, EROFS_INODE_COMPACT_SIZE,
+    EROFS_INODE_COMPRESSED_FULL, EROFS_INODE_FLAT_INLINE, EROFS_INODE_FLAT_PLAIN,
+    EROFS_SUPER_OFFSET, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT,
+    Z_EROFS_FRAGMENT_INODE_FLAG, Z_EROFS_LCLUSTER_INDEX_SIZE, Z_EROFS_LCLUSTER_TYPE_NONHEAD,
+    Z_EROFS_LI_D0_CBLKCNT, Z_EROFS_LI_LCLUSTER_TYPE_MASK, Z_EROFS_MAP_HEADER_SIZE,
+};
+use nydus_test_utils::blob::FullBlob;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::sync::Arc;
+
 use super::layer::MergedDir;
 use super::tree::{LayerInode, LayerStack};
 use super::*;
-use crate::build::{build_image, BuildImageOptions, NativeLayout};
-use nydus_backend::Local;
-use nydus_core::build::bootstrap::FLATTENED_BLOB_ALIGNMENT;
-use nydus_core::build::inode::InodeData;
-use nydus_core::reader::RawDirEntry;
-use nydus_format::blob::BlobMetadataCompressor;
-use nydus_format::erofs::{
-    ErofsInodeExtended, ErofsSuperblock, XattrEntry, ZErofsCompressor, EROFS_BLOCK_SIZE,
-    EROFS_FT_DIR, EROFS_FT_REG_FILE, EROFS_FT_SYMLINK, EROFS_INODE_COMPRESSED_FULL,
-    EROFS_SUPER_OFFSET, Z_EROFS_MAP_HEADER_SIZE,
-};
-use std::collections::{BTreeMap, HashSet};
-use std::fs;
-use std::sync::Arc;
+use crate::build::{build_image, build_image_from_tar_layer, BuildImageOptions, NativeLayout};
 
 const OPAQUE: &str = ".wh..wh..opq";
 
@@ -26,9 +36,11 @@ fn build_dir_layer(
 ) -> PathBuf {
     let source = directory.join(name);
     fs::create_dir(&source).unwrap();
+
     for (name, contents) in files {
         fs::write(source.join(name), contents).unwrap();
     }
+
     let mut options = BuildImageOptions::new(
         source,
         EROFS_BLOCK_SIZE,
@@ -40,10 +52,12 @@ fn build_dir_layer(
     if let Some(layout) = layout {
         options = options.with_native(layout, 0).unwrap();
     }
+
     let blob = directory.join(format!("{name}.blob"));
     let image = build_image(&options, fs::File::create(&blob).unwrap()).unwrap();
     let path = directory.join(hex::encode(image.full_blob_digest));
     fs::rename(blob, &path).unwrap();
+
     path
 }
 
@@ -149,13 +163,6 @@ fn merge_rejects_mixed_layouts_z_then_chunk() {
 }
 
 fn assert_same_algorithm_merge_contents(algorithm: nydus_format::erofs::ZErofsCompressor) {
-    use nydus_backend::Local;
-    use nydus_format::erofs::{
-        Z_EROFS_LCLUSTER_INDEX_SIZE, Z_EROFS_LCLUSTER_TYPE_NONHEAD, Z_EROFS_LI_D0_CBLKCNT,
-        Z_EROFS_LI_LCLUSTER_TYPE_MASK,
-    };
-    use std::sync::Arc;
-
     let directory = tempfile::tempdir().unwrap();
     let lower = [
         ("lower-fragment", vec![b'a'; 8193]),
@@ -167,6 +174,7 @@ fn assert_same_algorithm_merge_contents(algorithm: nydus_format::erofs::ZErofsCo
         ("upper-fragment-2", vec![b'e'; 17003]),
         ("upper-large", vec![b'f'; 98321]),
     ];
+
     let mut sources = Vec::new();
     for (name, files) in [("lower", &lower), ("upper", &upper)] {
         let files: Vec<_> = files
@@ -180,6 +188,7 @@ fn assert_same_algorithm_merge_contents(algorithm: nydus_format::erofs::ZErofsCo
             &files,
         ));
     }
+
     sources.insert(
         1,
         build_merge_layer(
@@ -189,6 +198,7 @@ fn assert_same_algorithm_merge_contents(algorithm: nydus_format::erofs::ZErofsCo
             &[("empty-file", b"")],
         ),
     );
+
     let nonhead_indexes = |tail: &[u8]| {
         tail[Z_EROFS_MAP_HEADER_SIZE + 8..]
             .chunks_exact(Z_EROFS_LCLUSTER_INDEX_SIZE)
@@ -199,10 +209,12 @@ fn assert_same_algorithm_merge_contents(algorithm: nydus_format::erofs::ZErofsCo
             .map(|index| index.to_vec())
             .collect::<Vec<_>>()
     };
+
     for reverse in [false, true] {
         if reverse {
             sources.reverse();
         }
+
         let mut expected_packed_size = 0;
         let mut expected_nonhead = Vec::new();
         for source in &sources {
@@ -210,14 +222,17 @@ fn assert_same_algorithm_merge_contents(algorithm: nydus_format::erofs::ZErofsCo
             let Some(nid) = reader.superblock().packed_nid() else {
                 continue;
             };
+
             let inode = reader.inode(nid).unwrap();
             expected_packed_size += inode.size();
+
             let indexes = nonhead_indexes(reader.read_z_inode_tail(nid, &inode).unwrap());
             assert!(indexes.iter().any(|index| {
                 u16::from_le_bytes([index[4], index[5]]) & Z_EROFS_LI_D0_CBLKCNT != 0
             }));
             expected_nonhead.extend(indexes);
         }
+
         let bootstrap = directory.path().join(format!("merged-{reverse}"));
         merge_image(
             &sources,
@@ -225,6 +240,7 @@ fn assert_same_algorithm_merge_contents(algorithm: nydus_format::erofs::ZErofsCo
             &mut fs::File::create(&bootstrap).unwrap(),
         )
         .unwrap();
+
         let reader = ErofsReader::open_bootstrap(
             &bootstrap,
             Arc::new(Local::new(
@@ -236,6 +252,7 @@ fn assert_same_algorithm_merge_contents(algorithm: nydus_format::erofs::ZErofsCo
             nydus_core::CacheOptions::default(),
         )
         .unwrap();
+
         let packed_nid = reader.superblock().packed_nid().unwrap();
         let packed = reader.inode(packed_nid).unwrap();
         assert_eq!(packed.size(), expected_packed_size);
@@ -243,6 +260,7 @@ fn assert_same_algorithm_merge_contents(algorithm: nydus_format::erofs::ZErofsCo
             nonhead_indexes(reader.read_z_inode_tail(packed_nid, &packed).unwrap()),
             expected_nonhead
         );
+
         let root_nid = reader.superblock().root_nid();
         let root = reader.inode(root_nid).unwrap();
         let empty_nid = reader
@@ -257,18 +275,21 @@ fn assert_same_algorithm_merge_contents(algorithm: nydus_format::erofs::ZErofsCo
                 .unwrap(),
             0
         );
+
         for (name, expected) in lower.iter().chain(&upper) {
             let nid = reader
                 .lookup_dir_entry(root_nid, &root, name.as_bytes())
                 .unwrap()
                 .unwrap();
             let inode = reader.inode(nid).unwrap();
+
             for (offset, size) in [(0, expected.len()), (4091, 19)] {
                 let end = expected.len().min(offset + size);
                 let mut contents = Vec::new();
                 let written = reader
                     .write_file_data_to(nid, &inode, offset as u64, size as u32, &mut contents)
                     .unwrap();
+
                 assert_eq!(written, end - offset, "{algorithm}: {name}");
                 assert_eq!(contents, expected[offset..end], "{algorithm}: {name}");
             }
@@ -307,18 +328,13 @@ fn merged_names(merged: &BTreeMap<Vec<u8>, LayerStack>) -> Vec<String> {
 
 #[test]
 fn build_merge_and_optimize_choose_epoch_from_visible_compact_candidates() {
-    use crate::build::{build_image, BuildImageOptions, NativeLayout};
-    use nydus_format::blob::BlobMetadataCompressor;
-    use nydus_format::erofs::{ZErofsCompressor, EROFS_INODE_COMPACT_SIZE};
-    use std::collections::HashSet;
-    use std::os::unix::fs::MetadataExt;
-
     for algorithm in [None, Some(ZErofsCompressor::Lz4)] {
         let directory = tempfile::tempdir().unwrap();
         let lower = directory.path().join("lower");
         let upper = directory.path().join("upper");
         fs::create_dir(&lower).unwrap();
         fs::create_dir(&upper).unwrap();
+
         let lower_times = [
             ("a", 100, 0, 1),
             ("b", 100, 0, 1),
@@ -331,6 +347,7 @@ fn build_merge_and_optimize_choose_epoch_from_visible_compact_candidates() {
             ("survivor", 300, 0, 1),
         ];
         let upper_times = [("a", 300, 0, 1), ("b", 300, 0, 1), ("c", 300, 0, 1)];
+
         let verify = |path: &Path, expected: &BTreeMap<&str, (u64, u32, u32, u32, u32)>| {
             let mut counts = BTreeMap::<u64, usize>::new();
             for &(seconds, nanoseconds, nlink, uid, gid) in expected.values() {
@@ -338,12 +355,14 @@ fn build_merge_and_optimize_choose_epoch_from_visible_compact_candidates() {
                     *counts.entry(seconds).or_default() += 1;
                 }
             }
+
             let epoch = counts
                 .into_iter()
                 .min_by_key(|&(seconds, count)| (std::cmp::Reverse(count), seconds))
                 .map_or(0, |(seconds, _)| seconds);
             let reader = ErofsReader::open_metadata_only(path).unwrap();
             assert_eq!(reader.superblock().epoch(), epoch, "{}", path.display());
+
             if BlobFooter::from_blob_path(path).is_err() {
                 assert_eq!(
                     reader.superblock().blocks() * EROFS_BLOCK_SIZE as u64,
@@ -352,18 +371,22 @@ fn build_merge_and_optimize_choose_epoch_from_visible_compact_candidates() {
                     path.display()
                 );
             }
+
             let root_nid = reader.superblock().root_nid();
             let root = reader.inode(root_nid).unwrap();
             assert_eq!(root.mtime(epoch), 0);
             assert_eq!(root.mtime_nsec(reader.superblock().fixed_nsec()), 0);
+
             let mut actual = BTreeMap::new();
             for entry in reader.read_dir(root_nid, &root).unwrap() {
                 if entry.name == b"." || entry.name == b".." {
                     continue;
                 }
+
                 let inode = reader.inode(entry.nid).unwrap();
                 let name = String::from_utf8(entry.name).unwrap();
                 let &(seconds, nanoseconds, nlink, uid, gid) = expected.get(name.as_str()).unwrap();
+
                 assert_eq!(inode.mtime(epoch), seconds);
                 assert_eq!(
                     inode.mtime_nsec(reader.superblock().fixed_nsec()),
@@ -381,8 +404,10 @@ fn build_merge_and_optimize_choose_epoch_from_visible_compact_candidates() {
                 );
                 actual.insert(name, (seconds, nanoseconds, nlink));
             }
+
             assert_eq!(actual.len(), expected.len());
         };
+
         let mut expected = BTreeMap::new();
         let mut sources = Vec::new();
         for (index, (source, times)) in [
@@ -397,6 +422,7 @@ fn build_merge_and_optimize_choose_epoch_from_visible_compact_candidates() {
                 let path = source.join(name);
                 fs::write(&path, b"contents").unwrap();
                 set_mtime(&path, seconds, nanoseconds);
+
                 let metadata = fs::metadata(&path).unwrap();
                 layer_expected.insert(
                     name,
@@ -409,10 +435,12 @@ fn build_merge_and_optimize_choose_epoch_from_visible_compact_candidates() {
                     ),
                 );
             }
+
             if index == 0 {
                 fs::hard_link(source.join("linked"), source.join("linked-alias")).unwrap();
                 layer_expected.insert("linked-alias", layer_expected["linked"]);
             }
+
             let blob = directory.path().join(format!("layer-{index}"));
             let mut options = BuildImageOptions::new(
                 source.to_path_buf(),
@@ -427,16 +455,20 @@ fn build_merge_and_optimize_choose_epoch_from_visible_compact_candidates() {
                     .with_native(NativeLayout::Compressed(algorithm), 0)
                     .unwrap();
             }
+
             let image = build_image(&options, fs::File::create(&blob).unwrap()).unwrap();
             let standalone = directory.path().join(format!("standalone-{index}"));
             fs::write(&standalone, image.standalone_bootstrap.unwrap()).unwrap();
+
             verify(&blob, &layer_expected);
             verify(&standalone, &layer_expected);
+
             let source_blob = directory.path().join(hex::encode(image.full_blob_digest));
             fs::rename(blob, &source_blob).unwrap();
             sources.push(source_blob);
             expected.extend(layer_expected);
         }
+
         let merged = directory.path().join("merged");
         merge_image(
             &sources,
@@ -445,6 +477,7 @@ fn build_merge_and_optimize_choose_epoch_from_visible_compact_candidates() {
         )
         .unwrap();
         verify(&merged, &expected);
+
         let optimized = directory.path().join("optimized");
         fs::write(
             &optimized,
@@ -457,13 +490,6 @@ fn build_merge_and_optimize_choose_epoch_from_visible_compact_candidates() {
 
 #[test]
 fn merge_and_optimize_reselect_epoch_and_reencode_parent_inodes() {
-    use nydus_core::build::bootstrap::BootstrapBuilder;
-    use nydus_core::build::inode::{ChildRef, InodeInfo};
-    use nydus_format::erofs::{
-        EROFS_INODE_COMPACT_SIZE, EROFS_INODE_FLAT_INLINE, EROFS_INODE_FLAT_PLAIN,
-    };
-    use nydus_test_utils::blob::FullBlob;
-
     for (uid, gid) in [(0, 0), (u16::MAX as u32 + 1, 0), (0, u16::MAX as u32 + 1)] {
         let directory = tempfile::tempdir().unwrap();
         let target = vec![b'a'; 4040];
@@ -602,11 +628,6 @@ fn merge_and_optimize_reselect_epoch_and_reencode_parent_inodes() {
 
 #[test]
 fn merge_accepts_full_blob_when_file_size_matches_primary_image() {
-    use crate::build::{build_image, BuildImageOptions};
-    use crc32c::crc32c_append;
-    use nydus_format::blob::BlobMetadataCompressor;
-    use std::collections::HashSet;
-
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source");
     fs::create_dir(&source).unwrap();
@@ -674,10 +695,6 @@ fn merge_accepts_full_blob_when_file_size_matches_primary_image() {
 
 #[test]
 fn no_xattr_marker_is_recomputed_after_merge_and_optimize() {
-    use crate::build::{build_image, BuildImageOptions};
-    use nydus_format::blob::BlobMetadataCompressor;
-    use std::collections::HashSet;
-
     for (operation, source_has_xattrs, expected_no_xattr) in [
         ("keep", true, false),
         ("without-xattrs", false, true),
@@ -691,10 +708,12 @@ fn no_xattr_marker_is_recomputed_after_merge_and_optimize() {
         fs::create_dir_all(lower.join("nested")).unwrap();
         fs::create_dir_all(upper.join("nested")).unwrap();
         fs::write(lower.join("nested/entry"), vec![b'x'; 8193]).unwrap();
+
         if source_has_xattrs {
             xattr::set(lower.join("nested/entry"), "user.test", b"preserved value").unwrap();
             xattr::set(lower.join("nested/entry"), "user.empty", b"").unwrap();
         }
+
         let upper_entry = match operation {
             "whiteout" => "nested/.wh.entry",
             "replace" => "nested/entry",
@@ -702,6 +721,7 @@ fn no_xattr_marker_is_recomputed_after_merge_and_optimize() {
             _ => "unrelated",
         };
         fs::write(upper.join(upper_entry), b"").unwrap();
+
         let mut sources = Vec::new();
         for (index, source) in [lower, upper].into_iter().enumerate() {
             let blob = directory.path().join(format!("layer-{index}"));
@@ -717,8 +737,10 @@ fn no_xattr_marker_is_recomputed_after_merge_and_optimize() {
                 fs::File::create(&blob).unwrap(),
             )
             .unwrap();
+
             let standalone = directory.path().join(format!("bootstrap-{index}"));
             fs::write(&standalone, image.standalone_bootstrap.unwrap()).unwrap();
+
             for path in [&blob, &standalone] {
                 let reader = ErofsReader::open_metadata_only(path).unwrap();
                 let root_nid = reader.superblock().root_nid();
@@ -732,10 +754,12 @@ fn no_xattr_marker_is_recomputed_after_merge_and_optimize() {
                     index == 1 || !source_has_xattrs
                 );
             }
+
             let source = directory.path().join(hex::encode(image.full_blob_digest));
             fs::rename(blob, &source).unwrap();
             sources.push(source);
         }
+
         let merged = directory.path().join("merged");
         merge_image(
             &sources,
@@ -743,12 +767,14 @@ fn no_xattr_marker_is_recomputed_after_merge_and_optimize() {
             &mut fs::File::create(&merged).unwrap(),
         )
         .unwrap();
+
         let optimized = directory.path().join("optimized");
         fs::write(
             &optimized,
             rewrite_bootstrap_with_ondemand_blob(&merged, &[0x55; 32], 1).unwrap(),
         )
         .unwrap();
+
         for path in [&merged, &optimized] {
             let reader = ErofsReader::open_metadata_only(path).unwrap();
             let root_nid = reader.superblock().root_nid();
@@ -775,15 +801,18 @@ fn no_xattr_marker_is_recomputed_after_merge_and_optimize() {
                     .filter(|entry| nid != root_nid || !entry.is_nydus())
                     .map(|entry| (entry.name(), entry.value))
                     .collect();
+
                 if !xattrs.is_empty() {
                     xattrs.sort();
                     visible_xattrs.insert(relative_path.clone(), xattrs);
                 }
+
                 if inode.file_type() == EROFS_FT_DIR {
                     for entry in reader.read_dir(nid, &inode).unwrap() {
                         if entry.name == b"." || entry.name == b".." {
                             continue;
                         }
+
                         let mut child_path = relative_path.clone();
                         if !child_path.is_empty() {
                             child_path.push(b'/');
@@ -793,6 +822,7 @@ fn no_xattr_marker_is_recomputed_after_merge_and_optimize() {
                     }
                 }
             }
+
             let expected_xattrs = if expected_no_xattr {
                 BTreeMap::new()
             } else {
@@ -804,6 +834,7 @@ fn no_xattr_marker_is_recomputed_after_merge_and_optimize() {
                     ],
                 )])
             };
+
             assert_eq!(
                 visible_xattrs,
                 expected_xattrs,
@@ -951,7 +982,6 @@ fn upper_file_replaces_lower_directory() {
 }
 
 fn set_mtime(path: &Path, secs: i64, nanoseconds: i64) {
-    use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
     let times = [
         libc::timespec {
@@ -974,18 +1004,8 @@ fn set_mtime(path: &Path, secs: i64, nanoseconds: i64) {
     assert_eq!(rc, 0, "utimensat failed for {}", path.display());
 }
 
-/// Guards against the build and merge flatteners drifting apart: building
-/// a directory tree directly and merging a single layer built from that
-/// same tree must emit identical inode sequences (the merged root's
-/// prefetch xattr aside, which is stamped on after flattening).
 #[test]
 fn build_and_single_layer_merge_produce_identical_inodes() {
-    use crate::build::{build_image, BuildImageOptions};
-    use nydus_core::build::inode::build_tree;
-    use nydus_format::blob::BlobMetadataCompressor;
-    use std::collections::HashSet;
-    use std::os::unix::ffi::OsStrExt;
-
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source");
     fs::create_dir_all(source.join("dir1").join("subdir")).unwrap();
@@ -996,13 +1016,8 @@ fn build_and_single_layer_merge_produce_identical_inodes() {
     std::os::unix::fs::symlink("file_b", source.join("sym")).unwrap();
     let fifo = std::ffi::CString::new(source.join("fifo").as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
-    // Hardlinks to non-regular files must also survive the merge round
-    // trip as shared inodes (on Linux link(2) does not follow symlinks,
-    // so `link_sym` shares the symlink's inode).
     fs::hard_link(source.join("fifo"), source.join("link_fifo")).unwrap();
     fs::hard_link(source.join("sym"), source.join("link_sym")).unwrap();
-    // `link_a` shares its inode with `dir1/file_a`, so its mtime is set
-    // through that path.
     for (i, rel) in [
         "dir1/subdir",
         "dir1/file_a",
@@ -1022,7 +1037,6 @@ fn build_and_single_layer_merge_produce_identical_inodes() {
         );
     }
 
-    // Path A: build the tree straight from the host directory.
     let excludes = HashSet::new();
     let scratch_blob = dir.path().join("scratch.blob");
     let mut blob_writer =
@@ -1031,8 +1045,6 @@ fn build_and_single_layer_merge_produce_identical_inodes() {
     blob_writer.finish().unwrap();
     nydus_core::build::inode::resolve_chunk_addrs(&mut built, &blob_writer).unwrap();
 
-    // Path B: build the same tree into a full blob, then load it back as
-    // a single merge layer and flatten it.
     let blob_path = dir.path().join("layer.blob");
     let image = build_image(
         &BuildImageOptions::new(
@@ -1043,7 +1055,6 @@ fn build_and_single_layer_merge_produce_identical_inodes() {
             false,
         )
         .unwrap()
-        // The same pack geometry `plain_blob_writer` picks for path A.
         .with_chunk_group_min_size(EROFS_BLOCK_SIZE)
         .unwrap(),
         fs::File::create(&blob_path).unwrap(),
@@ -1074,8 +1085,6 @@ fn build_and_single_layer_merge_produce_identical_inodes() {
     let root = MergedNode::root_for_rewrite(&layers);
     let mut merged = flatten_tree(root, &mut ()).unwrap();
 
-    // The layer bootstrap carries the prefetch xattr the build stamps on
-    // its root after flattening; drop it so the roots compare equal.
     merged[0]
         .xattrs
         .retain(|entry| !entry.is_nydus_prefetch_blobs());
@@ -1167,10 +1176,6 @@ fn build_and_single_layer_merge_produce_identical_inodes() {
         }
     }
 
-    // Pin the directory policy host-independently: nlink counts `.`, the
-    // parent's entry, and one `..` per subdirectory, and the format
-    // decision uses the computed values — whatever the host filesystem
-    // reports for directories.
     let mut directories = 0;
     for (i, inode) in built.iter().enumerate() {
         if let InodeData::Directory(dir) = &inode.data {
@@ -1201,6 +1206,7 @@ fn build_and_single_layer_merge_produce_identical_inodes() {
         .unwrap();
     let merged_path = dir.path().join("merged.bootstrap");
     fs::write(&merged_path, merged_bytes).unwrap();
+
     let reader = ErofsReader::open_metadata_only(&merged_path).unwrap();
     for (expected, rendered) in built.iter().zip(&merged) {
         let inode = reader.inode(rendered.nid).unwrap();
@@ -1210,12 +1216,14 @@ fn build_and_single_layer_merge_produce_identical_inodes() {
             expected.mtime_nsec
         );
     }
+
     let optimized_path = dir.path().join("optimized.bootstrap");
     fs::write(
         &optimized_path,
         rewrite_bootstrap_with_ondemand_blob(&merged_path, &[0xab; EROFS_BLOB_ID_SIZE], 1).unwrap(),
     )
     .unwrap();
+
     let optimized = ErofsReader::open_metadata_only(&optimized_path).unwrap();
     let optimized_layer = [MergeLayer::new(
         0,
@@ -1226,6 +1234,7 @@ fn build_and_single_layer_merge_produce_identical_inodes() {
     )];
     let optimized_root = MergedNode::root(&optimized_layer, WhiteoutSpec::Oci);
     let optimized_inodes = flatten_tree(optimized_root, &mut ()).unwrap();
+
     assert_eq!(built.len(), optimized_inodes.len());
     for (expected, actual) in built.iter().zip(optimized_inodes) {
         assert_eq!(actual.mtime, expected.mtime);
@@ -1233,17 +1242,8 @@ fn build_and_single_layer_merge_produce_identical_inodes() {
     }
 }
 
-/// Hardlink groups must survive a multi-layer merge: links within one
-/// layer keep sharing a single merged inode (special files included),
-/// and an upper layer shadowing one name splits only that name out of
-/// its group.
 #[test]
 fn merge_preserves_hardlink_groups_across_layers() {
-    use crate::build::{build_image, BuildImageOptions};
-    use nydus_format::blob::BlobMetadataCompressor;
-    use std::collections::HashSet;
-    use std::os::unix::ffi::OsStrExt;
-
     let dir = tempfile::tempdir().unwrap();
     let build_layer = |source: &Path, scratch: &str| -> PathBuf {
         let blob_path = dir.path().join(scratch);
@@ -1259,13 +1259,11 @@ fn merge_preserves_hardlink_groups_across_layers() {
             fs::File::create(&blob_path).unwrap(),
         )
         .unwrap();
-        // Merge sources are named by their full blob digest.
         let merge_source = dir.path().join(hex::encode(image.full_blob_digest));
         fs::rename(&blob_path, &merge_source).unwrap();
         merge_source
     };
 
-    // Lower layer: a hardlinked fifo pair and a hardlinked regular pair.
     let lower = dir.path().join("lower");
     fs::create_dir_all(&lower).unwrap();
     let fifo = std::ffi::CString::new(lower.join("fifo").as_os_str().as_bytes()).unwrap();
@@ -1274,8 +1272,6 @@ fn merge_preserves_hardlink_groups_across_layers() {
     fs::write(lower.join("shared_a"), b"lower contents").unwrap();
     fs::hard_link(lower.join("shared_a"), lower.join("shared_b")).unwrap();
 
-    // Upper layer: shadows one name of the regular pair and carries its
-    // own hardlinked symlink pair.
     let upper = dir.path().join("upper");
     fs::create_dir_all(&upper).unwrap();
     fs::write(upper.join("shared_b"), b"upper replacement").unwrap();
@@ -1345,8 +1341,6 @@ fn merge_preserves_hardlink_groups_across_layers() {
     );
 }
 
-/// Writes an OCI layer tarball with the given regular files (`.wh.` names
-/// are whiteouts) and returns its path.
 fn write_tar_layer(dir: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
     let path = dir.join(name);
     let mut builder = tar::Builder::new(fs::File::create(&path).unwrap());
@@ -1365,8 +1359,6 @@ fn write_tar_layer(dir: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
     path
 }
 
-/// The block address of every lcluster index of a file of `size` bytes,
-/// `None` for indexes that address no data (NONHEAD and EOF indexes).
 fn lcluster_addrs(tail: &[u8], size: u64) -> Vec<Option<u32>> {
     tail[Z_EROFS_MAP_HEADER_SIZE + 8..]
         .chunks_exact(8)
@@ -1380,14 +1372,7 @@ fn lcluster_addrs(tail: &[u8], size: u64) -> Vec<Option<u32>> {
 
 #[test]
 fn z_layers_merge_into_one_device_table_with_relocated_addresses() {
-    use crate::build::{build_image_from_tar_layer, BuildImageOptions, NativeLayout};
-    use nydus_format::blob::BlobMetadataCompressor;
-    use nydus_format::erofs::{ZErofsCompressor, EROFS_FT_REG_FILE, Z_EROFS_FRAGMENT_INODE_FLAG};
-    use std::collections::HashSet;
-
     let dir = tempfile::tempdir().unwrap();
-    // Incompressible data so the big files keep one PLAIN/HEAD lcluster per
-    // block and stay above the 64KiB fragment threshold.
     let noise: Vec<u8> = (0..200_000u32)
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
         .collect();
@@ -1422,8 +1407,6 @@ fn z_layers_merge_into_one_device_table_with_relocated_addresses() {
     .with_native(NativeLayout::Compressed(ZErofsCompressor::Lz4), 0)
     .unwrap();
 
-    // Merge sources are the full blobs named by their digest, like chunk
-    // layers; the standalone bootstraps only serve the per-layer checks.
     let store = dir.path().join("store");
     fs::create_dir(&store).unwrap();
     let mut sources = Vec::new();
@@ -1435,7 +1418,6 @@ fn z_layers_merge_into_one_device_table_with_relocated_addresses() {
                 .unwrap();
         let blob_path = store.join(hex::encode(layer.full_blob_digest));
         fs::rename(&tmp_path, &blob_path).unwrap();
-        // A full blob: the layer data leads, a footer trails.
         let footer = nydus_format::blob::BlobFooter::from_blob_path(&blob_path).unwrap();
         assert_eq!(footer, layer.blob_footer);
         let bootstrap = layer.standalone_bootstrap.expect("requested");
@@ -1513,7 +1495,6 @@ fn z_layers_merge_into_one_device_table_with_relocated_addresses() {
         let tail = reader.read_z_inode_tail(nid, &inode).unwrap().to_vec();
         (inode.size(), tail)
     };
-    // Big files: every lcluster address lies inside its layer's device.
     for (name, info) in [
         (&b"big_lower"[..], &infos[0]),
         (&b"big_upper"[..], &infos[1]),
@@ -1522,7 +1503,6 @@ fn z_layers_merge_into_one_device_table_with_relocated_addresses() {
         assert_eq!(size, 100_000);
         let addrs = lcluster_addrs(&tail, size);
         assert_eq!(addrs.len(), 25);
-        // An EOF index survives the merge with its block address 0.
         let last = &tail[tail.len() - 8..];
         if u16::from_le_bytes([last[2], last[3]]) != 0 {
             assert_eq!(addrs[24], None);
@@ -1539,8 +1519,6 @@ fn z_layers_merge_into_one_device_table_with_relocated_addresses() {
             );
         }
     }
-    // Small files: fragments whose offsets are shifted by the packed
-    // streams merged before their layer.
     let fragment_offset = |name: &[u8]| {
         let (_, tail) = lookup(name);
         assert_eq!(tail.len(), Z_EROFS_MAP_HEADER_SIZE);
@@ -1550,7 +1528,6 @@ fn z_layers_merge_into_one_device_table_with_relocated_addresses() {
     };
     assert_eq!(fragment_offset(b"small_lower"), 0);
     assert_eq!(fragment_offset(b"small_upper"), layer_packed_sizes[0]);
-    // Empty files are z inodes too, with no lclusters and no fragment.
     let (size, tail) = lookup(b"empty_upper");
     assert_eq!(size, 0);
     assert_eq!(tail.len(), Z_EROFS_MAP_HEADER_SIZE + 8);
@@ -1698,11 +1675,6 @@ fn merge_implicit_upper_parent_preserves_lower_dir_metadata() {
 
 #[test]
 fn deduplicate_points_repeated_large_chunks_at_the_lowest_layer() {
-    use nydus_format::blob::{
-        BlobMetadataChunkGroup, BlobMetadataChunkLength, BlobMetadataCompressor,
-        BlobMetadataDigester,
-    };
-
     let a = vec![1u8; EROFS_BLOCK_SIZE as usize];
     let b = vec![2u8; EROFS_BLOCK_SIZE as usize];
     let ab = [&a[..], &b[..]].concat();
@@ -1862,12 +1834,6 @@ fn deduplicate_points_repeated_large_chunks_at_the_lowest_layer() {
 
 #[test]
 fn merge_image_deduplicates_chunks_across_layers() {
-    use crate::build::{build_image, BuildImageOptions, NativeLayout};
-    use nydus_backend::Local;
-    use nydus_format::blob::{BlobMetadataCompressor, BlobMetadataDigester};
-    use std::collections::HashSet;
-    use std::sync::Arc;
-
     let data = (0..(2 << 20) + 12345u32)
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
         .collect::<Vec<_>>();
@@ -2059,8 +2025,6 @@ fn merged_file(reader: &ErofsReader, name: &[u8]) -> (u64, Vec<u8>) {
 
 #[test]
 fn merge_z_erofs_skips_empty_layers_and_deduplicates_identical_blobs() {
-    use nydus_format::erofs::ZErofsCompressor;
-
     let dir = tempfile::tempdir().unwrap();
     let layer1 = build_merge_layer(
         dir.path(),
@@ -2077,7 +2041,6 @@ fn merge_z_erofs_skips_empty_layers_and_deduplicates_identical_blobs() {
         &[("frag2", &vec![b'c'; 5000])],
     );
 
-    // Merge with two empty layers and one duplicate blob: only 2 device slots should remain.
     let merged = merge_to_bootstrap_bytes(
         &[
             layer1.clone(),
@@ -2111,7 +2074,6 @@ fn merge_z_erofs_skips_empty_layers_and_deduplicates_identical_blobs() {
         assert_eq!(got, expected);
     }
 
-    // Merging ONLY empty z_erofs layers produces a valid zero-device bootstrap.
     let all_empty = merge_to_bootstrap_bytes(&[empty1, empty2], WhiteoutSpec::Oci).unwrap();
     let all_empty_path = dir.path().join("empty.bootstrap");
     fs::write(&all_empty_path, &all_empty).unwrap();
@@ -2121,8 +2083,6 @@ fn merge_z_erofs_skips_empty_layers_and_deduplicates_identical_blobs() {
 
 #[test]
 fn merge_packed_inode_multi_block_and_extended_size_boundary() {
-    use nydus_format::erofs::ZErofsCompressor;
-
     let dir = tempfile::tempdir().unwrap();
     let mut sources = Vec::new();
     let mut expected: Vec<(String, Vec<u8>)> = Vec::new();
@@ -2171,7 +2131,6 @@ fn merge_packed_inode_multi_block_and_extended_size_boundary() {
         assert_eq!(&got, data, "fragment mismatch for {name}");
     }
 
-    // Verify packed_inode promotes to extended inode format above 4 GiB.
     let huge_size = u32::MAX as u64 + EROFS_BLOCK_SIZE as u64;
     let extended = packed_inode(&[], vec![0u8; 16], 1, huge_size, 0);
     assert!(extended.is_extended);
@@ -2192,8 +2151,6 @@ fn merge_permissive_same_layer_whiteout_handling() {
     let late_wh_tar = dir.path().join("late_wh.tar");
     {
         let mut b = ::tar::Builder::new(fs::File::create(&late_wh_tar).unwrap());
-        // `b/.wh.x` creates implicit `b/` before `.wh.b`.
-        // Permitting this cleanly removes same-layer `b/` and hides lower `b/`.
         append_tar_file(&mut b, "b/.wh.x", b"");
         append_tar_file(&mut b, ".wh.b", b"");
         b.finish().unwrap();
@@ -2201,20 +2158,16 @@ fn merge_permissive_same_layer_whiteout_handling() {
     let wh_before_implicit_tar = dir.path().join("wh_before_implicit.tar");
     {
         let mut b = ::tar::Builder::new(fs::File::create(&wh_before_implicit_tar).unwrap());
-        // `.wh.b` before `b/new` without an explicit `b/` header:
-        // wipes lower `b/` and keeps upper `b/new` without blocking builds.
         append_tar_file(&mut b, ".wh.b", b"");
         append_tar_file(&mut b, "b/new", b"ok");
         b.finish().unwrap();
     }
 
-    // Layer 0 accepts both sequences.
     let r0 = merge_native_tar_layers(dir.path(), &[&late_wh_tar]);
     assert!(lookup_path(&r0, &[b"b"]).is_none());
     let r0_imp = merge_native_tar_layers(dir.path(), &[&wh_before_implicit_tar]);
     assert!(lookup_path(&r0_imp, &[b"b", b"new"]).is_some());
 
-    // Layer > 0 also succeeds permissively and produces a clean merged view.
     let r_late = merge_native_tar_layers(dir.path(), &[&lower_tar, &late_wh_tar]);
     assert!(lookup_path(&r_late, &[b"b"]).is_none());
 
@@ -2228,11 +2181,6 @@ fn merge_permissive_same_layer_whiteout_handling() {
 
 #[test]
 fn merge_z_erofs_sandwich_duplicate_layers_with_whiteout_and_hardlinks() {
-    use crate::build::{BuildImageOptions, NativeLayout};
-    use nydus_format::blob::BlobMetadataCompressor;
-    use nydus_format::erofs::ZErofsCompressor;
-    use std::collections::HashSet;
-
     let dir = tempfile::tempdir().unwrap();
     let frag_payload = chunk_test_data(5000, 7);
     let big_payload = chunk_test_data(80_000, 9);
@@ -2279,7 +2227,6 @@ fn merge_z_erofs_sandwich_duplicate_layers_with_whiteout_and_hardlinks() {
 
     let blob_a = build_tar(&layer_a_tar);
     let blob_wh = build_tar(&wh_tar);
-    // Sandwich: [A, wh, A] — whiteout layer is empty-data (skipped), duplicate A shares 1 slot.
     let merged =
         merge_to_bootstrap_bytes(&[blob_a.clone(), blob_wh, blob_a], WhiteoutSpec::Oci).unwrap();
     let boot_path = dir.path().join("sandwich.boot");
@@ -2324,10 +2271,6 @@ fn merge_z_erofs_sandwich_duplicate_layers_with_whiteout_and_hardlinks() {
 
 #[test]
 fn merge_erofs_none_skips_empty_layers() {
-    use crate::build::{build_image, BuildImageOptions, NativeLayout};
-    use nydus_format::blob::BlobMetadataCompressor;
-    use std::collections::HashSet;
-
     let dir = tempfile::tempdir().unwrap();
     let data = chunk_test_data(9000, 51);
     let data_layer = build_dir_layer(
@@ -2375,12 +2318,6 @@ fn merge_erofs_none_skips_empty_layers() {
 
 #[test]
 fn rewrite_bootstrap_preserves_acl_cleared_subdir() {
-    use nydus_core::build::inode::{build_tree, resolve_chunk_addrs};
-    use nydus_format::erofs::{
-        EROFS_XATTR_INDEX_POSIX_ACL_ACCESS, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT,
-    };
-    use std::collections::HashSet;
-
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
     fs::create_dir_all(src.join("p/sub")).unwrap();
@@ -2394,9 +2331,6 @@ fn rewrite_bootstrap_preserves_acl_cleared_subdir() {
     writer.finish().unwrap();
     resolve_chunk_addrs(&mut inodes, &writer).unwrap();
 
-    // Attach a default ACL to `p/` while leaving `p/sub/` with no ACLs
-    // (matching an already-merged bootstrap where `p/sub/` pre-dated `p/`'s
-    // default ACL or explicitly cleared it).
     let mut def_acl = 2u32.to_le_bytes().to_vec();
     for (tag, perm, id) in [
         (0x01u16, 7u16, u32::MAX),
@@ -2461,10 +2395,6 @@ fn rewrite_bootstrap_preserves_acl_cleared_subdir() {
 
 #[test]
 fn merge_handles_nonempty_whiteout_dirs_and_ignores_root_opaque() {
-    use crate::build::{build_image_from_tar_layer, BuildImageOptions};
-    use nydus_format::blob::BlobMetadataCompressor;
-    use std::collections::HashSet;
-
     let dir = tempfile::tempdir().unwrap();
     let build_tar_layer = |name: &str, entries: &[(&str, tar::EntryType, u32, &[u8])]| {
         let mut tb = tar::Builder::new(Vec::new());

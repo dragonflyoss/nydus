@@ -61,11 +61,13 @@ impl ErofsFs {
             .blob_infos()?
             .iter()
             .fold(sb.blocks(), |acc, info| acc.saturating_add(info.blocks));
+
         let root = reader.inode(root_nid)?;
         let no_xattr = reader
             .read_xattrs(root_nid, &root)?
             .iter()
             .any(|entry| entry.is_nydus_no_xattr() && entry.value == b"1");
+
         Ok(Self {
             metrics: reader.metrics().clone(),
             reader,
@@ -320,7 +322,7 @@ fn erofs_ft_to_kind(ft: u8) -> FileType {
 }
 
 fn should_hide_xattr(ino: u64, entry: &XattrEntry) -> bool {
-    (ino == FUSE_ROOT_ID && entry.is_nydus()) || entry.is_nydus_merge_internal()
+    (ino == FUSE_ROOT_ID && entry.is_nydus()) || entry.is_nydus_merge()
 }
 
 /// Derives a deterministic 32-bit FUSE inode generation from the EROFS
@@ -750,6 +752,7 @@ impl Filesystem for ErofsFs {
 
     fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
         let mut m = FsOpMetric::new(&self.metrics.fs, metrics::FsOp::Listxattr);
+
         if self.no_xattr {
             // Return an empty xattr list rather than ENOSYS/EOPNOTSUPP so
             // tools (`tar --xattrs`, `rsync -X`, `getfattr`) and OverlayFS
@@ -762,6 +765,7 @@ impl Filesystem for ErofsFs {
             }
             return;
         }
+
         let nid = self.ino_to_nid(ino.0);
         let vi = match self.reader.inode(nid) {
             Ok(vi) => vi,
@@ -771,6 +775,7 @@ impl Filesystem for ErofsFs {
                 return;
             }
         };
+
         let xattrs = match self.reader.read_xattrs(nid, &vi) {
             Ok(x) => x,
             Err(err) => {

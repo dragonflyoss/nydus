@@ -99,14 +99,17 @@ pub fn merge_image(
             "merge requires at least one source".to_string(),
         ));
     }
+
     let first = ErofsReader::open_metadata_only(&sources[0])
         .with_context(|| format!("failed to load layer: {}", sources[0].display()))?;
     let is_z = first.z_compr_cfgs()?.is_some();
+
     let mut readers = Vec::with_capacity(sources.len());
     readers.push(first);
     for source in &sources[1..] {
         let reader = ErofsReader::open_metadata_only(source)
             .with_context(|| format!("failed to load layer: {}", source.display()))?;
+
         if reader.z_compr_cfgs()?.is_some() != is_z {
             return Err(Error::Unsupported(format!(
                 "cannot merge mixed chunk-based and z_erofs layers: {} and {} have different data layouts",
@@ -114,8 +117,10 @@ pub fn merge_image(
                 source.display()
             )));
         }
+
         readers.push(reader);
     }
+
     if is_z {
         z_erofs::merge_z_image(sources, readers, whiteout_spec, writer)?;
         return Ok(ChunkDedupStats::default());
@@ -131,6 +136,7 @@ pub fn merge_image(
             .with_context(|| format!("invalid merge source: {}", source.display()))?;
         let footer = validate_single_layer_blob_source(source, &reader)?;
         let is_empty_raw_device = footer.is_raw_device() && reader.blob_infos()?[0].blocks == 0;
+
         let (device_id_map, deduplicated_chunks) = if is_empty_raw_device {
             (HashMap::new(), HashMap::new())
         } else {
@@ -140,6 +146,7 @@ pub fn merge_image(
                 &mut device_slots,
                 &mut blob_indexes,
             )?;
+
             let deduplicated_chunks = match BlobMetadata::from_blob_path(source)
                 .with_context(|| format!("failed to load blob meta: {}", source.display()))?
             {
@@ -152,8 +159,10 @@ pub fn merge_image(
                 }
                 None => HashMap::new(),
             };
+
             (device_id_map, deduplicated_chunks)
         };
+
         layers.push(MergeLayer::new(
             layer_id as u32,
             reader,
@@ -192,11 +201,13 @@ pub(crate) fn rewrite_bootstrap_with_ondemand_blob(
     let reader = ErofsReader::open_metadata_only(parent_bootstrap)
         .with_context(|| format!("failed to open bootstrap: {}", parent_bootstrap.display()))?;
     let blob_infos = reader.blob_infos()?.to_vec();
+
     if blob_infos.is_empty() {
         return Err(Error::InvalidImage(
             "parent bootstrap contains no blobs".to_string(),
         ));
     }
+
     if blob_infos
         .iter()
         .any(|info| info.blob_id == *ondemand_blob_id)
@@ -222,6 +233,7 @@ pub(crate) fn rewrite_bootstrap_with_ondemand_blob(
             packed_base: 0,
         }),
     )];
+
     let root = MergedNode::root_for_rewrite(&layers);
     let mut inodes = flatten_tree(root, &mut ()).with_context(|| {
         format!(
@@ -242,6 +254,7 @@ pub(crate) fn rewrite_bootstrap_with_ondemand_blob(
             Ok(slot)
         })
         .collect::<nydus_format::error::Result<_>>()?;
+
     let ondemand_blob_index = u16::try_from(device_slots.len() + 1).map_err(|err| {
         Error::Overflow(format!(
             "ondemand blob index exceeds u16 device table range: {err}"
@@ -276,6 +289,7 @@ pub(crate) fn rewrite_bootstrap_with_ondemand_blob(
         } else {
             None
         };
+
         let end_blocks = blob_infos.iter().try_fold(0u64, |end, info| {
             info.mapped_blkaddr
                 .checked_add(info.blocks)
@@ -285,7 +299,9 @@ pub(crate) fn rewrite_bootstrap_with_ondemand_blob(
         let end_bytes = end_blocks
             .checked_mul(EROFS_BLOCK_SIZE as u64)
             .ok_or_else(|| Error::Overflow("z device byte range overflow".to_string()))?;
+
         place_z_device_slots(&mut device_slots[blob_infos.len()..], end_bytes)?;
+
         return z_erofs::build_z_bootstrap(
             &mut inodes,
             epoch,
@@ -294,6 +310,7 @@ pub(crate) fn rewrite_bootstrap_with_ondemand_blob(
             packed_index,
         );
     }
+
     BootstrapBuilder::new(&mut inodes)
         .epoch(epoch)
         .device_slots(&device_slots)

@@ -9,7 +9,6 @@ use nydus_error::{Error, Result};
 use nydus_format::erofs::{
     ErofsInode, XattrEntry, EROFS_FT_BLKDEV, EROFS_FT_CHRDEV, EROFS_FT_FIFO, EROFS_FT_REG_FILE,
     EROFS_FT_SOCK, EROFS_FT_SYMLINK, EROFS_INODE_CHUNK_BASED, EROFS_INODE_COMPRESSED_FULL,
-    EROFS_XATTR_INDEX_POSIX_ACL_ACCESS, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT,
     EROFS_XATTR_INDEX_TRUSTED, NYDUS_ACL_ACCESS_BIT, NYDUS_ACL_DEFAULT_BIT,
     NYDUS_XATTR_MERGE_ACL_CLEAR, NYDUS_XATTR_MERGE_DIR_IMPLICIT, NYDUS_XATTR_MERGE_DIR_PROMOTED,
     NYDUS_XATTR_MERGE_GID_INHERIT, NYDUS_XATTR_MERGE_LINK_ORIGIN, NYDUS_XATTR_MERGE_TAR_ORDER,
@@ -20,7 +19,8 @@ use super::layer::{
     LayerPathLookup, MergeLayer, MergeLinkId, MergedDir, MkparentCopyUp, WhiteoutSpec,
 };
 use crate::build::acl::{
-    acl_inherited_mask, apply_inherited_acls, chmod_access_acl_in_xattrs, find_acl,
+    acl_inherited_mask, apply_inherited_acls, chmod_access_acl_in_xattrs, find_access_acl,
+    find_default_acl,
 };
 use crate::build::path::split_components;
 
@@ -232,10 +232,9 @@ impl<'a> MergedNode<'a> {
             return;
         }
         xattrs.retain(|entry| {
-            let drop_access = inherited & NYDUS_ACL_ACCESS_BIT != 0
-                && entry.is_posix_acl(EROFS_XATTR_INDEX_POSIX_ACL_ACCESS);
-            let drop_default = inherited & NYDUS_ACL_DEFAULT_BIT != 0
-                && entry.is_posix_acl(EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT);
+            let drop_access = inherited & NYDUS_ACL_ACCESS_BIT != 0 && entry.is_posix_acl_access();
+            let drop_default =
+                inherited & NYDUS_ACL_DEFAULT_BIT != 0 && entry.is_posix_acl_default();
             !(drop_access || drop_default)
         });
     }
@@ -322,12 +321,10 @@ impl<'a> MergedNode<'a> {
         let mut merged: Vec<XattrEntry> = base_xattrs
             .into_iter()
             .filter(|entry| {
-                let drop = entry.is_nydus_merge_internal()
+                let drop = entry.is_nydus_merge()
                     || entry.name_index == EROFS_XATTR_INDEX_TRUSTED
-                    || (acl_clear & NYDUS_ACL_ACCESS_BIT != 0
-                        && entry.is_posix_acl(EROFS_XATTR_INDEX_POSIX_ACL_ACCESS))
-                    || (acl_clear & NYDUS_ACL_DEFAULT_BIT != 0
-                        && entry.is_posix_acl(EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT));
+                    || (acl_clear & NYDUS_ACL_ACCESS_BIT != 0 && entry.is_posix_acl_access())
+                    || (acl_clear & NYDUS_ACL_DEFAULT_BIT != 0 && entry.is_posix_acl_default());
                 !drop
             })
             .collect();
@@ -350,6 +347,7 @@ impl<'a> MergedNode<'a> {
         if path.is_empty() || before_layer == 0 {
             return Ok(None);
         }
+
         for layer_index in (0..before_layer).rev() {
             match self.layers[layer_index].lookup_for_mkparent(path, self.whiteout_spec)? {
                 LayerPathLookup::NotFound => continue,
@@ -365,6 +363,7 @@ impl<'a> MergedNode<'a> {
                                 .into_iter()
                                 .filter(|e| e.name_index != EROFS_XATTR_INDEX_TRUSTED)
                                 .collect();
+
                             return Ok(Some(MkparentCopyUp {
                                 mode: attrs.mode,
                                 uid: attrs.uid,
@@ -373,14 +372,15 @@ impl<'a> MergedNode<'a> {
                             }));
                         }
                     }
+
                     let (_, inode, xattrs) = self.read_variant(layer_index, nid)?;
                     let xattrs = xattrs
                         .into_iter()
                         .filter(|e| {
-                            !e.is_nydus_merge_internal()
-                                && e.name_index != EROFS_XATTR_INDEX_TRUSTED
+                            !e.is_nydus_merge() && e.name_index != EROFS_XATTR_INDEX_TRUSTED
                         })
                         .collect();
+
                     return Ok(Some(MkparentCopyUp {
                         mode: inode.mode(),
                         uid: inode.uid(),
@@ -390,6 +390,7 @@ impl<'a> MergedNode<'a> {
                 }
             }
         }
+
         Ok(None)
     }
 
@@ -405,7 +406,7 @@ impl<'a> MergedNode<'a> {
         else {
             return;
         };
-        let had_default = find_acl(&state.xattrs, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT).is_some();
+        let had_default = find_default_acl(&state.xattrs).is_some();
         apply_inherited_acls(&mut state.xattrs, parent_default_acl, state.mode, true, 0);
         if !had_default {
             let setgid_gid = state.timeline.last().and_then(|point| point.setgid_gid);
@@ -431,19 +432,22 @@ impl<'a> MergedNode<'a> {
         state.mode = inode.mode();
         state.uid = inode.uid();
         state.gid = inode.gid();
+
         if creating_layer == 0 || (!hints.is_implicit && hints.promoted_order.is_none()) {
             return Ok(());
         }
+
         let Some(copy_up) = self.mkparent_copy_up(&self.path, creating_layer)? else {
             return Ok(());
         };
+
         state.mode = copy_up.mode;
         state.uid = copy_up.uid;
         state.gid = copy_up.gid;
         state.xattrs = copy_up.xattrs;
         state.has_copy_up = true;
-        let default_acl =
-            find_acl(&state.xattrs, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT).map(Vec::from);
+
+        let default_acl = find_default_acl(&state.xattrs).map(Vec::from);
         if (copy_up.mode & 0o2000 != 0) || default_acl.is_some() {
             state.timeline.push(DirInheritancePoint {
                 layer_index: creating_layer,
@@ -452,6 +456,7 @@ impl<'a> MergedNode<'a> {
                 default_acl,
             });
         }
+
         Ok(())
     }
 
@@ -539,8 +544,7 @@ impl<'a> MergedNode<'a> {
             inode.gid()
         };
 
-        let default_acl =
-            find_acl(&state.xattrs, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT).map(Vec::from);
+        let default_acl = find_default_acl(&state.xattrs).map(Vec::from);
         state.timeline.push(DirInheritancePoint {
             layer_index,
             tar_order: hints.tar_order,
@@ -554,7 +558,7 @@ impl<'a> MergedNode<'a> {
         if self.preserve_merged_attrs {
             let top = self.stack.top();
             let (layer, inode, mut xattrs) = self.read_variant_raw(top.layer_index, top.nid)?;
-            xattrs.retain(|entry| !entry.is_nydus_merge_internal());
+            xattrs.retain(|entry| !entry.is_nydus_merge());
             self.resolved_inheritance = Some(DirInheritanceTimeline::default());
             return Ok(node_attrs_from_inode(
                 layer,
@@ -568,10 +572,12 @@ impl<'a> MergedNode<'a> {
 
         let mut state = DirAttrState::default();
         let mut creating_order = None;
+
         for (pos, &entry) in self.stack.entries.iter().enumerate() {
             let is_first = pos == 0;
             let (_, inode, mut xattrs) = self.read_variant(entry.layer_index, entry.nid)?;
             let hints = MergeXattrHints::from_xattrs(&xattrs);
+
             if is_first {
                 creating_order = hints.promoted_order.or(hints.tar_order);
                 self.init_from_first_variant(
@@ -582,6 +588,7 @@ impl<'a> MergedNode<'a> {
                     &hints,
                 )?;
             }
+
             if hints.is_implicit {
                 self.apply_implicit_dir(
                     &mut state,
@@ -592,7 +599,7 @@ impl<'a> MergedNode<'a> {
                     inode,
                 );
             } else {
-                xattrs.retain(|e| !e.is_nydus_merge_internal());
+                xattrs.retain(|e| !e.is_nydus_merge());
                 self.apply_explicit_dir(
                     &mut state,
                     is_first,
@@ -609,9 +616,7 @@ impl<'a> MergedNode<'a> {
             .or(state.first_implicit_inode)
             .expect("a non-empty directory stack always resolves an inode");
         self.resolved_inheritance = Some(DirInheritanceTimeline::from_points(state.timeline));
-        state
-            .xattrs
-            .retain(|entry| !entry.is_nydus_merge_internal());
+        state.xattrs.retain(|entry| !entry.is_nydus_merge());
         XattrEntry::sort(&mut state.xattrs);
 
         Ok(node_attrs_from_inode(
@@ -636,16 +641,15 @@ impl<'a> MergedNode<'a> {
         if top.layer_index == 0 {
             if !is_symlink {
                 if clear_access {
-                    xattrs.retain(|e| !e.is_posix_acl(EROFS_XATTR_INDEX_POSIX_ACL_ACCESS));
+                    xattrs.retain(|e| !e.is_posix_acl_access());
                 } else {
                     chmod_access_acl_in_xattrs(&mut xattrs, mode);
                 }
             }
         } else {
             Self::strip_inherited_acls(&mut xattrs);
-            let needs_access_acl = !is_symlink
-                && !clear_access
-                && find_acl(&xattrs, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS).is_none();
+            let needs_access_acl =
+                !is_symlink && !clear_access && find_access_acl(&xattrs).is_none();
             let parent_point = if hints.inherit_gid || needs_access_acl {
                 if let Some(origin) = hints.link_origin {
                     let comps: Vec<Vec<u8>> = split_components(&origin)
@@ -669,7 +673,7 @@ impl<'a> MergedNode<'a> {
             }
             if !is_symlink {
                 if clear_access {
-                    xattrs.retain(|e| !e.is_posix_acl(EROFS_XATTR_INDEX_POSIX_ACL_ACCESS));
+                    xattrs.retain(|e| !e.is_posix_acl_access());
                 } else if needs_access_acl {
                     if let Some(default_acl) =
                         parent_point.as_ref().and_then(|p| p.default_acl.as_deref())
@@ -682,7 +686,7 @@ impl<'a> MergedNode<'a> {
             }
         }
 
-        xattrs.retain(|entry| !entry.is_nydus_merge_internal());
+        xattrs.retain(|entry| !entry.is_nydus_merge());
         XattrEntry::sort(&mut xattrs);
         Ok(node_attrs_from_inode(
             layer,
@@ -742,9 +746,11 @@ impl TreeNode<()> for MergedNode<'_> {
         if !self.stack.is_dir {
             return Ok(None);
         }
+
         if self.resolved_inheritance.is_none() {
             self.resolve_dir_attrs()?;
         }
+
         let child_inheritance = self
             .resolved_inheritance
             .clone()
@@ -752,6 +758,7 @@ impl TreeNode<()> for MergedNode<'_> {
         let overlay_whiteouts = self.layers.len() > 1;
         let is_root = self.path.is_empty();
         let mut merged = MergedDir::default();
+
         for &entry in &self.stack.entries {
             let layer = &self.layers[entry.layer_index];
             merged.apply_layer(
@@ -763,6 +770,7 @@ impl TreeNode<()> for MergedNode<'_> {
                 is_root,
             )?;
         }
+
         Ok(Some(
             merged
                 .into_entries()
@@ -776,6 +784,7 @@ impl TreeNode<()> for MergedNode<'_> {
                     } else {
                         Vec::new()
                     };
+
                     (
                         name,
                         MergedNode {

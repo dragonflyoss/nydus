@@ -4,9 +4,9 @@
 //! ACL inheritance so tar layers and merged EROFS images match `containerd`
 //! overlayfs apply semantics.
 
+use nydus_error::{Error, Result};
 use nydus_format::erofs::{
-    XattrEntry, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT,
-    NYDUS_ACL_ACCESS_BIT, NYDUS_ACL_DEFAULT_BIT, NYDUS_XATTR_MERGE_ACL_INHERITED,
+    XattrEntry, NYDUS_ACL_ACCESS_BIT, NYDUS_ACL_DEFAULT_BIT, NYDUS_XATTR_MERGE_ACL_INHERITED,
 };
 
 /// Full xattr name for a POSIX access ACL.
@@ -40,7 +40,7 @@ const ACL_MASK: u16 = 0x10;
 const ACL_OTHER: u16 = 0x20;
 
 /// Outcome of applying Linux `posix_acl_chmod` / `posix_acl_equiv_mode` to a
-/// POSIX v2 ACL payload.
+/// valid POSIX v2 ACL payload.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum PosixAccessAcl {
     /// Extended ACL updated so `ACL_USER_OBJ`, `ACL_MASK`, and `ACL_OTHER`
@@ -50,9 +50,6 @@ pub(super) enum PosixAccessAcl {
     /// Empty or minimal 3-entry ACL that Linux folds into mode bits and removes
     /// from xattrs.
     Minimal,
-
-    /// Unrecognized or malformed payload; callers leave it untouched.
-    Invalid,
 }
 
 /// Returns whether `value` represents an explicit POSIX ACL clear (empty bytes
@@ -61,18 +58,45 @@ pub(super) fn is_clear_value(value: &[u8]) -> bool {
     value.is_empty() || value == POSIX_ACL_V2_HEADER
 }
 
-/// Returns whether `value` is a structurally valid non-empty POSIX ACL v2 payload.
-pub(super) fn is_valid_v2_payload(value: &[u8]) -> bool {
-    value.len() >= POSIX_ACL_V2_HEADER.len() + POSIX_ACL_ENTRY_SIZE
-        && (value.len() - POSIX_ACL_V2_HEADER.len()).is_multiple_of(POSIX_ACL_ENTRY_SIZE)
-        && value[..POSIX_ACL_V2_HEADER.len()] == POSIX_ACL_V2_HEADER
+/// Validates that `value` is a structurally valid non-empty POSIX ACL v2
+/// payload.
+pub(super) fn validate_v2_payload(value: &[u8]) -> Result<()> {
+    if value.len() < POSIX_ACL_V2_HEADER.len() + POSIX_ACL_ENTRY_SIZE {
+        return Err(Error::InvalidParameter(format!(
+            "POSIX ACL payload shorter than one v2 entry ({} bytes)",
+            value.len()
+        )));
+    }
+
+    if !(value.len() - POSIX_ACL_V2_HEADER.len()).is_multiple_of(POSIX_ACL_ENTRY_SIZE) {
+        return Err(Error::InvalidParameter(format!(
+            "POSIX ACL payload length {} is not aligned to {POSIX_ACL_ENTRY_SIZE}-byte entries",
+            value.len()
+        )));
+    }
+
+    if value[..POSIX_ACL_V2_HEADER.len()] != POSIX_ACL_V2_HEADER {
+        return Err(Error::InvalidParameter(
+            "unsupported POSIX ACL header version".to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
-/// Returns the value of a POSIX ACL xattr (`EROFS_XATTR_INDEX_POSIX_ACL_*`) if present.
-pub(super) fn find_acl(xattrs: &[XattrEntry], name_index: u8) -> Option<&[u8]> {
+/// Returns the value of `system.posix_acl_access` in `xattrs` if present.
+pub(super) fn find_access_acl(xattrs: &[XattrEntry]) -> Option<&[u8]> {
     xattrs
         .iter()
-        .find(|entry| entry.is_posix_acl(name_index))
+        .find(|entry| entry.is_posix_acl_access())
+        .map(|entry| entry.value.as_slice())
+}
+
+/// Returns the value of `system.posix_acl_default` in `xattrs` if present.
+pub(super) fn find_default_acl(xattrs: &[XattrEntry]) -> Option<&[u8]> {
+    xattrs
+        .iter()
+        .find(|entry| entry.is_posix_acl_default())
         .map(|entry| entry.value.as_slice())
 }
 
@@ -108,22 +132,20 @@ pub(super) fn set_acl_inherited_mask(xattrs: &mut Vec<XattrEntry>, mask: u8) {
 ///
 /// Returns `true` when a minimal access ACL was folded into mode bits and removed.
 pub(super) fn chmod_access_acl_in_xattrs(xattrs: &mut Vec<XattrEntry>, mode: u16) -> bool {
-    let Some(idx) = xattrs
-        .iter()
-        .position(|entry| entry.is_posix_acl(EROFS_XATTR_INDEX_POSIX_ACL_ACCESS))
-    else {
+    let Some(idx) = xattrs.iter().position(XattrEntry::is_posix_acl_access) else {
         return false;
     };
+
     match chmod_access_acl(&xattrs[idx].value, mode) {
-        PosixAccessAcl::Extended(updated) => {
+        Ok(PosixAccessAcl::Extended(updated)) => {
             xattrs[idx].value = updated;
             false
         }
-        PosixAccessAcl::Minimal => {
+        Ok(PosixAccessAcl::Minimal) => {
             xattrs.remove(idx);
             true
         }
-        PosixAccessAcl::Invalid => false,
+        Err(_) => false,
     }
 }
 
@@ -140,41 +162,30 @@ pub(super) fn apply_inherited_acls(
     acl_clear: u8,
 ) -> u8 {
     let mut synthesized = 0u8;
-    if is_dir
-        && acl_clear & NYDUS_ACL_DEFAULT_BIT == 0
-        && find_acl(xattrs, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT).is_none()
-    {
-        xattrs.push(XattrEntry::posix_acl(
-            EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT,
-            parent_default_acl.to_vec(),
-        ));
+
+    if is_dir && acl_clear & NYDUS_ACL_DEFAULT_BIT == 0 && find_default_acl(xattrs).is_none() {
+        xattrs.push(XattrEntry::new_posix_acl_default(parent_default_acl));
         synthesized |= NYDUS_ACL_DEFAULT_BIT;
     }
-    if acl_clear & NYDUS_ACL_ACCESS_BIT == 0
-        && find_acl(xattrs, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS).is_none()
-    {
-        if let PosixAccessAcl::Extended(access_acl) = chmod_access_acl(parent_default_acl, mode) {
-            xattrs.push(XattrEntry::posix_acl(
-                EROFS_XATTR_INDEX_POSIX_ACL_ACCESS,
-                access_acl,
-            ));
+
+    if acl_clear & NYDUS_ACL_ACCESS_BIT == 0 && find_access_acl(xattrs).is_none() {
+        if let Ok(PosixAccessAcl::Extended(access_acl)) = chmod_access_acl(parent_default_acl, mode)
+        {
+            xattrs.push(XattrEntry::new_posix_acl_access(access_acl));
             synthesized |= NYDUS_ACL_ACCESS_BIT;
         }
     }
+
     synthesized
 }
 
 /// Applies Linux `posix_acl_chmod` and minimal-ACL folding to a POSIX v2 ACL payload.
-pub(super) fn chmod_access_acl(acl: &[u8], mode: u16) -> PosixAccessAcl {
-    if acl.len() < POSIX_ACL_V2_HEADER.len()
-        || !(acl.len() - POSIX_ACL_V2_HEADER.len()).is_multiple_of(POSIX_ACL_ENTRY_SIZE)
-        || acl[..POSIX_ACL_V2_HEADER.len()] != POSIX_ACL_V2_HEADER
-    {
-        return PosixAccessAcl::Invalid;
+pub(super) fn chmod_access_acl(acl: &[u8], mode: u16) -> Result<PosixAccessAcl> {
+    if acl == POSIX_ACL_V2_HEADER {
+        return Ok(PosixAccessAcl::Minimal);
     }
-    if acl.len() == POSIX_ACL_V2_HEADER.len() {
-        return PosixAccessAcl::Minimal;
-    }
+
+    validate_v2_payload(acl)?;
 
     let mut out = acl.to_vec();
     let mut has_extended = false;
@@ -201,17 +212,25 @@ pub(super) fn chmod_access_acl(acl: &[u8], mode: u16) -> PosixAccessAcl {
                 other += 1;
                 chunk[2..4].copy_from_slice(&(mode & 7).to_le_bytes());
             }
-            _ => return PosixAccessAcl::Invalid,
+            _ => {
+                return Err(Error::InvalidParameter(format!(
+                    "unknown POSIX ACL entry tag {tag:#x}"
+                )));
+            }
         }
     }
 
     if has_extended {
-        PosixAccessAcl::Extended(out)
-    } else if user_obj == 1 && group_obj == 1 && other == 1 {
-        PosixAccessAcl::Minimal
-    } else {
-        PosixAccessAcl::Invalid
+        return Ok(PosixAccessAcl::Extended(out));
     }
+
+    if user_obj == 1 && group_obj == 1 && other == 1 {
+        return Ok(PosixAccessAcl::Minimal);
+    }
+
+    Err(Error::InvalidParameter(format!(
+        "malformed minimal POSIX ACL entries (user_obj={user_obj}, group_obj={group_obj}, other={other})"
+    )))
 }
 
 #[cfg(test)]
@@ -266,18 +285,88 @@ mod tests {
         ]);
 
         let test_cases = vec![
-            (extended, 0o640, PosixAccessAcl::Extended(expected_extended)),
-            (minimal, 0o640, PosixAccessAcl::Minimal),
-            (POSIX_ACL_V2_HEADER.to_vec(), 0o640, PosixAccessAcl::Minimal),
-            (vec![], 0o640, PosixAccessAcl::Invalid),
-            (vec![2, 0, 0, 0, 1], 0o640, PosixAccessAcl::Invalid),
-            (bad_version, 0o640, PosixAccessAcl::Invalid),
-            (unknown_tag, 0o640, PosixAccessAcl::Invalid),
-            (duplicate_user_obj, 0o640, PosixAccessAcl::Invalid),
+            (
+                extended,
+                0o640,
+                Ok(PosixAccessAcl::Extended(expected_extended)),
+            ),
+            (minimal, 0o640, Ok(PosixAccessAcl::Minimal)),
+            (
+                POSIX_ACL_V2_HEADER.to_vec(),
+                0o640,
+                Ok(PosixAccessAcl::Minimal),
+            ),
+            (
+                vec![],
+                0o640,
+                Err("POSIX ACL payload shorter than one v2 entry (0 bytes)"),
+            ),
+            (
+                vec![2, 0, 0, 0, 1],
+                0o640,
+                Err("POSIX ACL payload shorter than one v2 entry (5 bytes)"),
+            ),
+            (
+                bad_version,
+                0o640,
+                Err("unsupported POSIX ACL header version"),
+            ),
+            (unknown_tag, 0o640, Err("unknown POSIX ACL entry tag 0x99")),
+            (
+                duplicate_user_obj,
+                0o640,
+                Err("malformed minimal POSIX ACL entries (user_obj=2, group_obj=1, other=1)"),
+            ),
         ];
 
         for (acl, mode, expected) in test_cases {
-            assert_eq!(chmod_access_acl(&acl, mode), expected);
+            assert_eq!(
+                chmod_access_acl(&acl, mode).map_err(|err| err.to_string()),
+                expected.map_err(String::from)
+            );
+        }
+    }
+
+    #[test]
+    fn validate_v2_payload_accepts_non_empty_v2_and_rejects_malformed_inputs() {
+        let valid = encode_acl(&[
+            (ACL_USER_OBJ, 7, u32::MAX),
+            (ACL_GROUP_OBJ, 5, u32::MAX),
+            (ACL_OTHER, 5, u32::MAX),
+        ]);
+        let bad_version = {
+            let mut bytes = valid.clone();
+            bytes[0] = 3;
+            bytes
+        };
+        let unaligned = {
+            let mut bytes = valid.clone();
+            bytes.push(0);
+            bytes
+        };
+
+        let test_cases = vec![
+            (valid, Ok(())),
+            (
+                vec![],
+                Err("POSIX ACL payload shorter than one v2 entry (0 bytes)"),
+            ),
+            (
+                POSIX_ACL_V2_HEADER.to_vec(),
+                Err("POSIX ACL payload shorter than one v2 entry (4 bytes)"),
+            ),
+            (
+                unaligned,
+                Err("POSIX ACL payload length 29 is not aligned to 8-byte entries"),
+            ),
+            (bad_version, Err("unsupported POSIX ACL header version")),
+        ];
+
+        for (payload, expected) in test_cases {
+            assert_eq!(
+                validate_v2_payload(&payload).map_err(|err| err.to_string()),
+                expected.map_err(String::from)
+            );
         }
     }
 
@@ -291,28 +380,34 @@ mod tests {
             (ACL_OTHER, 0, u32::MAX),
         ]);
 
-        let mut dir_xattrs = Vec::new();
-        let mask = apply_inherited_acls(&mut dir_xattrs, &parent_default, 0o750, true, 0);
-        assert_eq!(mask, NYDUS_ACL_ACCESS_BIT | NYDUS_ACL_DEFAULT_BIT);
-        assert!(find_acl(&dir_xattrs, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT).is_some());
-        assert!(find_acl(&dir_xattrs, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS).is_some());
+        let test_cases = vec![
+            (
+                0o750,
+                true,
+                0,
+                NYDUS_ACL_ACCESS_BIT | NYDUS_ACL_DEFAULT_BIT,
+                true,
+                true,
+            ),
+            (0o640, false, 0, NYDUS_ACL_ACCESS_BIT, false, true),
+            (
+                0o750,
+                true,
+                NYDUS_ACL_ACCESS_BIT | NYDUS_ACL_DEFAULT_BIT,
+                0,
+                false,
+                false,
+            ),
+        ];
 
-        let mut file_xattrs = Vec::new();
-        let mask = apply_inherited_acls(&mut file_xattrs, &parent_default, 0o640, false, 0);
-        assert_eq!(mask, NYDUS_ACL_ACCESS_BIT);
-        assert!(find_acl(&file_xattrs, EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT).is_none());
-        assert!(find_acl(&file_xattrs, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS).is_some());
+        for (mode, is_dir, acl_clear, expected_mask, expect_default, expect_access) in test_cases {
+            let mut xattrs = Vec::new();
+            let mask = apply_inherited_acls(&mut xattrs, &parent_default, mode, is_dir, acl_clear);
 
-        let mut cleared_xattrs = Vec::new();
-        let mask = apply_inherited_acls(
-            &mut cleared_xattrs,
-            &parent_default,
-            0o750,
-            true,
-            NYDUS_ACL_ACCESS_BIT | NYDUS_ACL_DEFAULT_BIT,
-        );
-        assert_eq!(mask, 0);
-        assert!(cleared_xattrs.is_empty());
+            assert_eq!(mask, expected_mask);
+            assert_eq!(find_default_acl(&xattrs).is_some(), expect_default);
+            assert_eq!(find_access_acl(&xattrs).is_some(), expect_access);
+        }
     }
 
     #[test]
