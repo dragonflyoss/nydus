@@ -2,31 +2,31 @@
 
 Benchmark results for Nydus v3 compared with OCI and Nydus v2 (RAFS) across cold start, global cache deduplication, image builds, mount read paths, and block-device cache disks.
 
-## Cold start: training/inference and Kata microVMs
+## Cold start: training/inference and Kata containers
 
 ![Nydus v3 startup performance](../assets/perf-startup.svg)
 
-Nydus starts a container after fetching only a small metadata bootstrap; file data loads lazily on read. With Dragonfly P2P, reads come from the P2P cache without hitting the registry. Running `nydus optimize` builds a hot-data "ondemand" blob from a startup access trace and streams it in one pass at mount time, avoiding scattered cold-start requests.
+Nydus starts a container after fetching only a small metadata bootstrap; file data loads lazily on read. With Dragonfly P2P, reads come from the P2P cache without hitting the registry. Running `nydus optimize` builds a hot-data ondemand layer from a startup access trace and streams it in one pass at mount time, avoiding scattered cold-start requests.
 
 ### PyTorch (`nvcr.io/nvidia/pytorch:24.10-py3`)
 
-| Metric | Nydus v2 | Nydus v3 | Nydus v2 + Dragonfly | Nydus v3 + Dragonfly | Nydus v3 + Dragonfly (ondemand blob) |
+| Metric | Nydus v2 | Nydus v3 | Nydus v2 + Dragonfly | Nydus v3 + Dragonfly | Nydus v3 + Dragonfly (ondemand layer) |
 | --- | --- | --- | --- | --- | --- |
 | End-to-end startup | 41.2s | 24.6s | 18.7s | 14.9s | 9.4s |
 
-### Kata secure container (`openclaw`, 4.04 GB, 52 layers)
+### Kata container (`openclaw`, 4.04 GB, 52 layers)
 
-Three image solutions under a Kata secure container, where E2E = Pull + Create + Ready. OCI downloads and unpacks every layer before start. Nydus v2 serves the guest via FUSE + VirtioFS; Nydus v3 exposes the image as EROFS over `virtio-pmem` filled on page faults by `nydus uffd`.
+Three image solutions under a Kata container, where E2E = Pull + Create + Ready. OCI downloads and unpacks every layer before start. Nydus v2 serves the guest via FUSE + VirtioFS; Nydus v3 exposes the image as EROFS over `virtio-pmem` filled on page faults by `nydus uffd`.
 
 | Solution | Pull size | Pull | Create | Ready | E2E |
 | --- | --- | --- | --- | --- | --- |
 | OCI | 4.04 GB | 14.76s | 1.37s | 6.49s | 22.62s |
 | Nydus v2 FUSE + VirtioFS | 11.36 MiB | 2.09s | 1.38s | 14.28s | 17.75s |
 | Nydus v3 + PMEM + UFFD | 6.44 MiB | 1.75s | 1.53s | 7.50s | 10.78s |
-| Nydus v3 + PMEM + UFFD (optimize) | 6.44 MiB | 1.75s | 1.47s | 5.72s | 8.94s |
-| Nydus v3 + PMEM + UFFD (optimize, local cache hit) | n/a | n/a | 0.79s | 5.42s | 6.21s |
+| Nydus v3 + PMEM + UFFD (ondemand layer) | 6.44 MiB | 1.75s | 1.47s | 5.72s | 8.94s |
+| Nydus v3 + PMEM + UFFD (ondemand layer, local cache hit) | n/a | n/a | 0.79s | 5.42s | 6.21s |
 
-Nydus v3 (optimize) cold-start E2E is 2.5x faster than OCI and 2.0x faster than Nydus v2.
+Nydus v3 with an ondemand layer cuts cold-start E2E to 2.5x faster than OCI and 2.0x faster than Nydus v2.
 
 ## Global cache deduplication and image build
 
@@ -65,7 +65,7 @@ With FUSE, every metadata and data read goes through userspace. In the four kern
 
 Time from cold start to first HTTP 200 of a Next.js application (`node:20`, 1.6 GiB rootfs, 35k files) across added registry RTTs:
 
-| Mode | RTT ~0ms | +30ms | +50ms | optimize RTT ~0ms | optimize +30ms | optimize +50ms |
+| Mode | RTT ~0ms | +30ms | +50ms | ondemand layer RTT ~0ms | ondemand layer +30ms | ondemand layer +50ms |
 | --- | --- | --- | --- | --- | --- | --- |
 | Nydus v2 FUSE | 1.72s | 5.51s | 8.64s | n/a | n/a | n/a |
 | FUSE | 1.44s | 3.48s | 4.90s | 0.92s | 1.56s | 1.75s |
@@ -74,7 +74,7 @@ Time from cold start to first HTTP 200 of a Next.js application (`node:20`, 1.6 
 | fileio | 1.17s | 3.21s | 4.83s | 0.72s | 1.18s | 1.51s |
 | fanotify | 1.10s | 3.20s | 4.60s | 0.59s | 1.08s | 1.38s |
 
-Every v3 mode is faster than v2 FUSE (up to 1.6x at RTT ~0ms, 1.8x at +50ms, and 6.3x at +50ms after `nydus optimize`). All four kernel EROFS modes beat FUSE at every point, with `fanotify` + `optimize` fastest overall.
+Every v3 mode is faster than v2 FUSE (up to 1.6x at RTT ~0ms, 1.8x at +50ms, and 6.3x at +50ms with an ondemand layer). All four kernel EROFS modes beat FUSE at every point, with `fanotify` + ondemand layer fastest overall.
 
 ## Block-device cache disks (EBS)
 
