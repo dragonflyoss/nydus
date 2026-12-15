@@ -1,17 +1,17 @@
-FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS nydus-builder
+FROM quay.io/pypa/manylinux2014:latest@sha256:5146d863e392b5de74ce7440113ab7dafcd68e06055c4d9f716211b5fcb07afd AS nydus-builder
+
+ARG PROTOC_VERSION=21.12
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+RUN curl -sSfLo /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-$(uname -m | sed s/aarch64/aarch_64/).zip && \
+    unzip -q /tmp/protoc.zip -d /usr/local
+ENV PATH=/root/.cargo/bin:$PATH
 
 WORKDIR /app/nydus
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    cmake libprotobuf-dev musl-tools protobuf-compiler \
-    && rm -rf /var/lib/apt/lists/*
-
 COPY . .
 
-RUN target="$(uname -m)-unknown-linux-musl" && \
-    rustup target add "${target}" && \
-    cargo build --release --locked --target "${target}" -p nydus --features cli,uffd,fanotify,fileio,dragonfly && \
-    cp "target/${target}/release/nydus" /usr/local/bin/nydus
+RUN cargo build --release --locked -p nydus --features cli,uffd,fanotify,fileio,dragonfly && \
+    cp target/release/nydus /usr/local/bin/nydus
 
 FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS snapshotter-builder
 
