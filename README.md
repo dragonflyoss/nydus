@@ -13,14 +13,9 @@
 [![LICENSE](https://img.shields.io/github/license/dragonflyoss/nydus.svg?style=flat-square)](LICENSE)
 [![DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/dragonflyoss/nydus)
 
-> [!NOTE]
-> This branch (`main`) is **Nydus v3**, a ground-up redesign with a new image format. It does not read Nydus v2 (RAFS v5/v6) images. For Nydus v2 (`nydusd` / `nydus-image`), use the [`master`](https://github.com/dragonflyoss/nydus/tree/master) branch.
-
 ## Introduction
 
 Nydus is an EROFS-native container image format and lazy-loading runtime written in Rust, part of the CNCF Graduated [Dragonfly](https://d7y.io/) project. It converts OCI container layers into chunk-based or native EROFS filesystems so containers start after fetching only a small metadata bootstrap, while file data loads lazily in compressed chunk groups on read.
-
-The repository ships three binaries (`nydus`, `nydusify`, and `nydus-snapshotter`) and the embeddable `nydus-core` Rust crate. It supports host FUSE with zero-downtime hot upgrade, kernel EROFS read paths (`nbd`, `ublk`, `fileio`, `fanotify`), microVM `virtio-pmem` (`uffd`), native Dragonfly P2P distribution, and containerd / Kubernetes integration.
 
 ## Performance
 
@@ -70,32 +65,6 @@ Full documentation index: [docs/README.md](docs/README.md) and [nydus.dev](https
 
 - User guides: [Installation](docs/guides/installation.md), [Image conversion](docs/guides/image-conversion.md), [Mounting and storage](docs/guides/mounting.md), [Optimization and preheat](docs/guides/optimization.md), [containerd snapshotter](docs/guides/snapshotter.md), [Hot upgrade and observability](docs/guides/hot-upgrade.md), [Performance](docs/guides/performance.md)
 - Design and internals: [Nydus design](docs/design/nydus.md), [Snapshotter](docs/design/snapshotter.md), [EROFS](docs/design/erofs.md), [Hot upgrade](docs/design/upgrade.md), [UFFD](docs/design/uffd.md), [ublk](docs/design/ublk.md), [Fanotify](docs/design/fanotify.md), [NBD](docs/design/nbd.md)
-
-## Community
-
-Join the Dragonfly and Nydus community:
-
-| Channel | Link / ID |
-| --- | --- |
-| CNCF Slack | [#dragonfly](https://cloud-native.slack.com/messages/dragonfly/) on [CNCF Slack](https://slack.cncf.io/) |
-| GitHub Discussions | [Dragonfly Discussion Forum](https://github.com/dragonflyoss/dragonfly/discussions) |
-| Mailing lists | Developers: <dragonfly-developers@googlegroups.com>, Maintainers: <dragonfly-maintainers@googlegroups.com> |
-| Twitter | [@dragonfly_oss](https://twitter.com/dragonfly_oss) |
-| DingTalk | Nydus `34971767`, Dragonfly `22880028764` |
-
-More details live in the [community repository](https://github.com/dragonflyoss/community).
-
-## Security
-
-Report security vulnerabilities following the [Security Policy](https://github.com/dragonflyoss/community/blob/master/SECURITY.md).
-
-## Contributing
-
-Check out [CONTRIBUTING.md](CONTRIBUTING.md) to get started.
-
-## Code of Conduct
-
-This project follows the [Dragonfly Code of Conduct](https://github.com/dragonflyoss/community/blob/master/CODE_OF_CONDUCT.md).
 
 ## License
 
