@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="370" viewBox="0 0 980 370" role="img" aria-label="Nydus v3 read path comparison across registry RTTs">
+  <title>Nydus v3 read path comparison across registry RTTs</title>
+  <style>
+    text { font-family: DejaVu Sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+    .title { font-size: 15px; font-weight: 700; fill: #0F172A; }
+    .sub { font-size: 11.5px; fill: #64748B; }
+    .label { font-size: 11.5px; fill: #0F172A; }
+    .label-bold { font-size: 11.5px; font-weight: 700; fill: #0F172A; }
+    .label-muted { font-size: 11px; fill: #475569; }
+    .val { font-size: 11.5px; font-weight: 700; fill: #0F172A; }
+    .val-muted { font-size: 11px; font-weight: 600; fill: #475569; }
+    .axis { font-size: 10.5px; fill: #64748B; }
+    .pill-text-green { font-size: 10.5px; font-weight: 700; fill: #065F46; }
+    .pill-text-blue { font-size: 10.5px; font-weight: 700; fill: #1E40AF; }
+  </style>
+  <rect x="0.5" y="0.5" width="979" height="369" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="26" y="36" class="title">Mount read paths: Next.js cold start to first HTTP 200</text>
+  <text x="26" y="53" class="sub">node:20 (1.6 GiB rootfs, 35k files), across added registry RTT. Lower is better (seconds).</text>
+  <rect x="670" y="31" width="10" height="10" rx="2" fill="#93C5FD"/>
+  <text x="684" y="40" class="axis">RTT ~0ms</text>
+  <rect x="766" y="31" width="10" height="10" rx="2" fill="#3B82F6"/>
+  <text x="780" y="40" class="axis">+30ms RTT</text>
+  <rect x="862" y="31" width="10" height="10" rx="2" fill="#1E3A8A"/>
+  <text x="876" y="40" class="axis">+50ms RTT</text>
+  <line x1="490" y1="70" x2="490" y2="348" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="26" y="86" class="label-bold">Default (no optimize)</text>
+  <line x1="130.0" y1="98" x2="130.0" y2="346" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="130.0" y="358" text-anchor="middle" class="axis">0s</text>
+  <line x1="226.7" y1="98" x2="226.7" y2="346" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="226.7" y="358" text-anchor="middle" class="axis">3s</text>
+  <line x1="323.3" y1="98" x2="323.3" y2="346" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="323.3" y="358" text-anchor="middle" class="axis">6s</text>
+  <line x1="420.0" y1="98" x2="420.0" y2="346" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="420.0" y="358" text-anchor="middle" class="axis">9s</text>
+  <text x="26" y="123" class="label-muted">Nydus v2 FUSE</text>
+  <rect x="130" y="105" width="55.4" height="7.5" rx="2" fill="#CBD5E1"/>
+  <rect x="130" y="114" width="177.5" height="7.5" rx="2" fill="#94A3B8"/>
+  <rect x="130" y="123" width="278.4" height="7.5" rx="2" fill="#64748B"/>
+  <text x="414.4" y="130" class="val-muted">8.64s</text>
+  <text x="191.4" y="112.5" class="axis">1.72s</text>
+  <text x="26" y="165" class="label-bold">v3 FUSE</text>
+  <rect x="130" y="147" width="46.4" height="7.5" rx="2" fill="#93C5FD"/>
+  <rect x="130" y="156" width="112.1" height="7.5" rx="2" fill="#3B82F6"/>
+  <rect x="130" y="165" width="157.9" height="7.5" rx="2" fill="#1E3A8A"/>
+  <text x="293.9" y="172" class="val-muted">4.90s</text>
+  <text x="182.4" y="154.5" class="axis">1.44s</text>
+  <text x="26" y="207" class="label-bold">v3 NBD</text>
+  <rect x="130" y="189" width="37.1" height="7.5" rx="2" fill="#93C5FD"/>
+  <rect x="130" y="198" width="105.7" height="7.5" rx="2" fill="#3B82F6"/>
+  <rect x="130" y="207" width="153.7" height="7.5" rx="2" fill="#1E3A8A"/>
+  <text x="289.7" y="214" class="val-muted">4.77s</text>
+  <text x="173.1" y="196.5" class="axis">1.15s</text>
+  <text x="26" y="249" class="label-bold">v3 fileio</text>
+  <rect x="130" y="231" width="37.7" height="7.5" rx="2" fill="#93C5FD"/>
+  <rect x="130" y="240" width="103.4" height="7.5" rx="2" fill="#3B82F6"/>
+  <rect x="130" y="249" width="155.6" height="7.5" rx="2" fill="#1E3A8A"/>
+  <text x="291.6" y="256" class="val-muted">4.83s</text>
+  <text x="173.7" y="238.5" class="axis">1.17s</text>
+  <text x="26" y="291" class="label-bold">v3 ublk</text>
+  <rect x="130" y="273" width="33.5" height="7.5" rx="2" fill="#93C5FD"/>
+  <rect x="130" y="282" width="99.6" height="7.5" rx="2" fill="#3B82F6"/>
+  <rect x="130" y="291" width="148.9" height="7.5" rx="2" fill="#1E3A8A"/>
+  <text x="284.9" y="298" class="val-muted">4.62s</text>
+  <text x="169.5" y="280.5" class="axis">1.04s</text>
+  <text x="26" y="333" class="label-bold">v3 fanotify</text>
+  <rect x="130" y="315" width="35.4" height="7.5" rx="2" fill="#93C5FD"/>
+  <rect x="130" y="324" width="103.1" height="7.5" rx="2" fill="#3B82F6"/>
+  <rect x="130" y="333" width="148.2" height="7.5" rx="2" fill="#1E3A8A"/>
+  <text x="284.2" y="340" class="val-muted">4.60s</text>
+  <text x="171.4" y="322.5" class="axis">1.10s</text>
+  <text x="516" y="86" class="label-bold">After nydus optimize (ondemand prefetch)</text>
+  <rect x="805.0" y="73.0" width="116.4" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="863.2" y="85.0" text-anchor="middle" class="pill-text-green">up to 6.3x vs v2</text>
+  <line x1="608.0" y1="98" x2="608.0" y2="346" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="608.0" y="358" text-anchor="middle" class="axis">0.0s</text>
+  <line x1="680.5" y1="98" x2="680.5" y2="346" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="680.5" y="358" text-anchor="middle" class="axis">0.5s</text>
+  <line x1="753.0" y1="98" x2="753.0" y2="346" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="753.0" y="358" text-anchor="middle" class="axis">1.0s</text>
+  <line x1="825.5" y1="98" x2="825.5" y2="346" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="825.5" y="358" text-anchor="middle" class="axis">1.5s</text>
+  <line x1="898.0" y1="98" x2="898.0" y2="346" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="898.0" y="358" text-anchor="middle" class="axis">2.0s</text>
+  <text x="516" y="131" class="label-bold">v3 FUSE</text>
+  <rect x="608" y="112" width="133.4" height="8.5" rx="2" fill="#93C5FD"/>
+  <rect x="608" y="122" width="226.2" height="8.5" rx="2" fill="#3B82F6"/>
+  <rect x="608" y="132" width="253.8" height="8.5" rx="2" fill="#1E3A8A"/>
+  <text x="867.8" y="140" class="val-muted">1.75s</text>
+  <text x="747.4" y="120.5" class="axis">0.92s</text>
+  <text x="516" y="178" class="label-bold">v3 NBD</text>
+  <rect x="608" y="159" width="104.4" height="8.5" rx="2" fill="#93C5FD"/>
+  <rect x="608" y="169" width="181.2" height="8.5" rx="2" fill="#3B82F6"/>
+  <rect x="608" y="179" width="242.1" height="8.5" rx="2" fill="#1E3A8A"/>
+  <text x="856.1" y="187" class="val-muted">1.67s</text>
+  <text x="718.4" y="167.5" class="axis">0.72s</text>
+  <text x="516" y="225" class="label-bold">v3 fileio</text>
+  <rect x="608" y="206" width="104.4" height="8.5" rx="2" fill="#93C5FD"/>
+  <rect x="608" y="216" width="171.1" height="8.5" rx="2" fill="#3B82F6"/>
+  <rect x="608" y="226" width="218.9" height="8.5" rx="2" fill="#1E3A8A"/>
+  <text x="833.0" y="234" class="val-muted">1.51s</text>
+  <text x="718.4" y="214.5" class="axis">0.72s</text>
+  <text x="516" y="272" class="label-bold">v3 ublk</text>
+  <rect x="608" y="253" width="124.7" height="8.5" rx="2" fill="#93C5FD"/>
+  <rect x="608" y="263" width="165.3" height="8.5" rx="2" fill="#3B82F6"/>
+  <rect x="608" y="273" width="210.2" height="8.5" rx="2" fill="#1E3A8A"/>
+  <text x="824.2" y="281" class="val-muted">1.45s</text>
+  <text x="738.7" y="261.5" class="axis">0.86s</text>
+  <text x="516" y="319" class="label-bold">v3 fanotify</text>
+  <rect x="608" y="300" width="85.5" height="8.5" rx="2" fill="#93C5FD"/>
+  <rect x="608" y="310" width="156.6" height="8.5" rx="2" fill="#3B82F6"/>
+  <rect x="608" y="320" width="200.1" height="8.5" rx="2" fill="#1E3A8A"/>
+  <text x="814.1" y="328" class="val">1.38s</text>
+  <rect x="860.1" y="315.5" width="58.8" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="889.5" y="327.5" text-anchor="middle" class="pill-text-green">fastest</text>
+  <text x="699.5" y="308.5" class="axis">0.59s</text>
+</svg>

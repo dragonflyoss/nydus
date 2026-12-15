@@ -6,7 +6,7 @@ This document describes the current `nydus fanotify` daemon, which serves a
 real kernel EROFS mount on demand through fanotify pre-content hooks.
 Requires Linux 6.15+.
 
-See the [documentation index](../README.md#documentation) and
+See the [documentation index](../README.md) and
 [current format contract](nydus.md#blob-meta-region-layout). The fanotify event
 ABI is independent of the chunk-table `.blob.meta` version (currently 1).
 
@@ -343,7 +343,7 @@ core builds unless explicitly enabled.
 ## Verification
 
 `make e2e-experimental` runs the end-to-end suite
-([`tests/e2e/experimental/fanotify`](../tests/e2e/experimental/fanotify)).
+([`tests/e2e/experimental/fanotify`](../../tests/e2e/experimental/fanotify)).
 It serves images from an in-process registry and runs the filesystem
 contract shared by every mount mode, plus demand-paged cache growth,
 concurrent readers, restart persistence and — via an `strace` case — that
@@ -351,7 +351,7 @@ the daemon reads pre-content events, writes responses, and pwrites the
 cache, i.e. that it is on the read path. `make benchmark` runs the
 unified cold-start benchmark that compares fanotify against the FUSE,
 fileio, NBD, and ublk transports
-([`tests/e2e/bench`](../tests/e2e/bench)).
+([`tests/e2e/bench`](../../tests/e2e/bench)).
 
 Sources: dragonflyoss/nydus#1826; erofs-utils `lib/backends/fanotify.c` and
 `mount/main.c` (`erofsmount_fanotify`); LWN "fanotify: add pre-content hooks".

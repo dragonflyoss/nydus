@@ -7,7 +7,7 @@ is exposed as a read-only block device through the Linux Network Block Device
 driver, the kernel socket protocol the daemon serves, the ioctl session setup,
 and the mount lifecycle.
 
-See the [documentation index](../README.md#documentation) and
+See the [documentation index](../README.md) and
 [kernel/format requirements](nydus.md#kernel-compatibility-and-format-limits).
 The NBD wire protocol is unchanged by chunk-table `.blob.meta` v1. This
 flattened EROFS layout requires flatdev support (Linux 6.4+).

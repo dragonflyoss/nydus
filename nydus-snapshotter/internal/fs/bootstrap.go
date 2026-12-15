@@ -30,7 +30,7 @@ const (
 )
 
 // BootstrapLayer is an unpacked nydus bootstrap layer under a snapshot's fs
-// dir, refer to the Paths section of docs/snapshotter.md. Its content is
+// dir, refer to the Paths section of docs/design/snapshotter.md. Its content is
 // untrusted layer content: paths resolve within the layer and only regular
 // files are used.
 //

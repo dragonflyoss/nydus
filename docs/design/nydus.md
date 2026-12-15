@@ -1,7 +1,7 @@
 # Nydus Design
 
 Current contract for Nydus v3. Start at the
-[documentation index](../README.md#documentation) for the EROFS format and
+[documentation index](../README.md) for the EROFS format and
 transport guides.
 The private `.blob.meta` and footer layouts carry no version: compatibility is
 decided by feature bits, and older development layouts are unsupported.
@@ -1355,7 +1355,7 @@ nydus check --bootstrap layer.bootstrap --config storage.yaml
 The `registry` backend serves blobs on demand from an OCI registry instead of a
 local directory. A blob id is the full-blob SHA256 digest, fetched via
 `GET /v2/<repository>/blobs/sha256:<hex>` with HTTP range requests. A ready-to-edit
-example lives at [`config/registry.example.yaml`](../config/registry.example.yaml).
+example lives at [`config/registry.example.yaml`](../../config/registry.example.yaml).
 
 ```yaml
 backend:

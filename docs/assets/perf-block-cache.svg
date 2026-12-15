@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="360" viewBox="0 0 980 360" role="img" aria-label="Block-device cache disk performance and EBS deduplication">
+  <title>Block-device cache disk performance and EBS deduplication</title>
+  <style>
+    text { font-family: DejaVu Sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+    .title { font-size: 15px; font-weight: 700; fill: #0F172A; }
+    .sub { font-size: 11.5px; fill: #64748B; }
+    .label { font-size: 11.5px; fill: #0F172A; }
+    .label-bold { font-size: 11.5px; font-weight: 700; fill: #0F172A; }
+    .label-muted { font-size: 11px; fill: #475569; }
+    .val { font-size: 11.5px; font-weight: 700; fill: #0F172A; }
+    .val-muted { font-size: 11px; font-weight: 600; fill: #475569; }
+    .axis { font-size: 10.5px; fill: #64748B; }
+    .pill-text-green { font-size: 10.5px; font-weight: 700; fill: #065F46; }
+    .pill-text-blue { font-size: 10.5px; font-weight: 700; fill: #1E40AF; }
+  </style>
+  <rect x="0.5" y="0.5" width="979" height="359" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <line x1="560" y1="24" x2="560" y2="336" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="26" y="38" class="title">Block-device (EBS) pull and runtime</text>
+  <text x="26" y="55" class="sub">Normalized to OCI = 100%, lower is better</text>
+  <rect x="26" y="68" width="10" height="10" rx="2" fill="#94A3B8"/>
+  <text x="40" y="77" class="axis">OCI</text>
+  <rect x="80" y="68" width="10" height="10" rx="2" fill="#2563EB"/>
+  <text x="94" y="77" class="axis">Nydus v3 (EROFS LZ4)</text>
+  <text x="26" y="111" class="label">WordPress ready</text>
+  <rect x="186" y="98" width="194" height="10.5" rx="3" fill="#94A3B8"/>
+  <text x="388" y="107" class="val-muted">13.0s</text>
+  <rect x="186" y="111.5" width="29.8" height="11.5" rx="3" fill="#2563EB"/>
+  <text x="223.8" y="121" class="val">2.0s</text>
+  <rect x="490.0" y="103.0" width="46.0" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="513.0" y="115.0" text-anchor="middle" class="pill-text-green">6.5x</text>
+  <text x="26" y="153" class="label">WordPress settle (sync)</text>
+  <rect x="186" y="140" width="194" height="10.5" rx="3" fill="#94A3B8"/>
+  <text x="388" y="149" class="val-muted">31.0s</text>
+  <rect x="186" y="153.5" width="56.3" height="11.5" rx="3" fill="#2563EB"/>
+  <text x="250.3" y="163" class="val">9.0s</text>
+  <rect x="490.0" y="145.0" width="46.0" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="513.0" y="157.0" text-anchor="middle" class="pill-text-green">3.4x</text>
+  <text x="26" y="195" class="label">WordPress EBS usage</text>
+  <rect x="186" y="182" width="194" height="10.5" rx="3" fill="#94A3B8"/>
+  <text x="388" y="191" class="val-muted">1171 MB</text>
+  <rect x="186" y="195.5" width="72.2" height="11.5" rx="3" fill="#2563EB"/>
+  <text x="266.2" y="205" class="val">436 MB</text>
+  <rect x="490.0" y="187.0" width="46.0" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="513.0" y="199.0" text-anchor="middle" class="pill-text-green">-63%</text>
+  <text x="26" y="237" class="label">9-layer full read E2E</text>
+  <rect x="186" y="224" width="194" height="10.5" rx="3" fill="#94A3B8"/>
+  <text x="388" y="233" class="val-muted">75.4s</text>
+  <rect x="186" y="237.5" width="64.6" height="11.5" rx="3" fill="#2563EB"/>
+  <text x="258.6" y="247" class="val">25.1s</text>
+  <rect x="490.0" y="229.0" width="46.0" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="513.0" y="241.0" text-anchor="middle" class="pill-text-green">3.0x</text>
+  <text x="26" y="279" class="label">9-layer EBS read IOs</text>
+  <rect x="186" y="266" width="194" height="10.5" rx="3" fill="#94A3B8"/>
+  <text x="388" y="275" class="val-muted">69,487</text>
+  <rect x="186" y="279.5" width="29.6" height="11.5" rx="3" fill="#2563EB"/>
+  <text x="223.6" y="289" class="val">10,607</text>
+  <rect x="490.0" y="271.0" width="46.0" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="513.0" y="283.0" text-anchor="middle" class="pill-text-green">6.6x</text>
+  <text x="26" y="321" class="label">9-layer EBS read bytes</text>
+  <rect x="186" y="308" width="194" height="10.5" rx="3" fill="#94A3B8"/>
+  <text x="388" y="317" class="val-muted">2265 MiB</text>
+  <rect x="186" y="321.5" width="72.5" height="11.5" rx="3" fill="#2563EB"/>
+  <text x="266.5" y="331" class="val">846 MiB</text>
+  <rect x="490.0" y="313.0" width="46.0" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="513.0" y="325.0" text-anchor="middle" class="pill-text-green">2.7x</text>
+  <text x="586" y="38" class="title">EBS 2 MiB block deduplication</text>
+  <text x="586" y="55" class="sub">Aligned Nydus blobs + XFS, higher is better (%)</text>
+  <rect x="586" y="68" width="10" height="10" rx="2" fill="#94A3B8"/>
+  <text x="600" y="77" class="axis">OCI</text>
+  <rect x="640" y="68" width="10" height="10" rx="2" fill="#059669"/>
+  <text x="654" y="77" class="axis">Nydus v3 (2 MiB aligned)</text>
+  <line x1="586" y1="290.0" x2="954" y2="290.0" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="958" y="293.0" text-anchor="end" class="axis">0%</text>
+  <line x1="586" y1="245.5" x2="954" y2="245.5" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="958" y="248.5" text-anchor="end" class="axis">25%</text>
+  <line x1="586" y1="201.0" x2="954" y2="201.0" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="958" y="204.0" text-anchor="end" class="axis">50%</text>
+  <line x1="586" y1="156.5" x2="954" y2="156.5" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="958" y="159.5" text-anchor="end" class="axis">75%</text>
+  <line x1="586" y1="112.0" x2="954" y2="112.0" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="958" y="115.0" text-anchor="end" class="axis">100%</text>
+  <rect x="625" y="207.1" width="50" height="82.9" rx="5" fill="#94A3B8"/>
+  <text x="650.0" y="200.1" text-anchor="middle" class="val-muted">46.6%</text>
+  <rect x="687" y="119.8" width="50" height="170.2" rx="5" fill="#059669"/>
+  <text x="712.0" y="112.8" text-anchor="middle" class="val">95.6%</text>
+  <text x="681.0" y="310" text-anchor="middle" class="label-bold">WordPress incremental</text>
+  <text x="681.0" y="326" text-anchor="middle" class="axis">24 of 25 layers reused</text>
+  <rect x="800" y="231.4" width="50" height="58.6" rx="5" fill="#94A3B8"/>
+  <text x="825.0" y="224.4" text-anchor="middle" class="val-muted">32.9%</text>
+  <rect x="862" y="151.0" width="50" height="139.0" rx="5" fill="#059669"/>
+  <text x="887.0" y="144.0" text-anchor="middle" class="val">78.1%</text>
+  <text x="856.0" y="310" text-anchor="middle" class="label-bold">Node adjacent patch</text>
+  <text x="856.0" y="326" text-anchor="middle" class="axis">0 of 8 layers reused</text>
+</svg>

@@ -10,7 +10,7 @@ The protocol version described here is version `1`. The protocol is local to a
 host: it uses an `AF_UNIX` stream socket and passes file descriptors with
 `SCM_RIGHTS`.
 
-See the [documentation index](../README.md#documentation) and
+See the [documentation index](../README.md) and
 [kernel/format requirements](nydus.md#kernel-compatibility-and-format-limits).
 This UFFD protocol version is independent of the private `.blob.meta` version
 (v1) and the OCI fs-version annotation (`7`).

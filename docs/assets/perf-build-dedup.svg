@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="370" viewBox="0 0 980 370" role="img" aria-label="Global cache deduplication and image build performance">
+  <title>Global cache deduplication and image build performance</title>
+  <style>
+    text { font-family: DejaVu Sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+    .title { font-size: 15px; font-weight: 700; fill: #0F172A; }
+    .sub { font-size: 11.5px; fill: #64748B; }
+    .label { font-size: 11.5px; fill: #0F172A; }
+    .label-bold { font-size: 11.5px; font-weight: 700; fill: #0F172A; }
+    .label-muted { font-size: 11px; fill: #475569; }
+    .val { font-size: 11.5px; font-weight: 700; fill: #0F172A; }
+    .val-muted { font-size: 11px; font-weight: 600; fill: #475569; }
+    .axis { font-size: 10.5px; fill: #64748B; }
+    .pill-text-green { font-size: 10.5px; font-weight: 700; fill: #065F46; }
+    .pill-text-blue { font-size: 10.5px; font-weight: 700; fill: #1E40AF; }
+  </style>
+  <rect x="0.5" y="0.5" width="979" height="369" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <line x1="400" y1="24" x2="400" y2="346" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="26" y="38" class="title">Global cache deduplication</text>
+  <text x="26" y="55" class="sub">SWE-rebench-v2 (120k+ images), lower is better</text>
+  <line x1="26" y1="290.0" x2="376" y2="290.0" stroke="#F1F5F9" stroke-width="1"/>
+  <line x1="26" y1="242.5" x2="376" y2="242.5" stroke="#F1F5F9" stroke-width="1"/>
+  <line x1="26" y1="195.0" x2="376" y2="195.0" stroke="#F1F5F9" stroke-width="1"/>
+  <line x1="26" y1="147.5" x2="376" y2="147.5" stroke="#F1F5F9" stroke-width="1"/>
+  <line x1="26" y1="100.0" x2="376" y2="100.0" stroke="#F1F5F9" stroke-width="1"/>
+  <rect x="54" y="119.7" width="74" height="170.3" rx="6" fill="#CBD5E1"/>
+  <text x="91.0" y="111.7" text-anchor="middle" class="val">71.7 TiB</text>
+  <text x="91.0" y="310" text-anchor="middle" class="label-bold">Raw images</text>
+  <text x="91.0" y="326" text-anchor="middle" class="axis">no deduplication</text>
+  <rect x="166" y="240.6" width="74" height="49.4" rx="6" fill="#94A3B8"/>
+  <text x="203.0" y="232.6" text-anchor="middle" class="val">20.8 TiB</text>
+  <rect x="169.1" y="201.6" width="71.6" height="17" rx="8.5" fill="#DBEAFE"/>
+  <text x="204.9" y="213.6" text-anchor="middle" class="pill-text-blue">71% saved</text>
+  <text x="203.0" y="310" text-anchor="middle" class="label-bold">OCI layers</text>
+  <text x="203.0" y="326" text-anchor="middle" class="axis">per-layer dedup</text>
+  <rect x="278" y="282.0" width="74" height="8.0" rx="6" fill="#059669"/>
+  <text x="315.0" y="274.0" text-anchor="middle" class="val">~3 TiB</text>
+  <rect x="281.1" y="243.0" width="71.6" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="316.9" y="255.0" text-anchor="middle" class="pill-text-green">96% saved</text>
+  <text x="315.0" y="310" text-anchor="middle" class="label-bold">Nydus v3</text>
+  <text x="315.0" y="326" text-anchor="middle" class="axis">chunk-group dedup</text>
+  <text x="426" y="38" class="title">Image build and conversion: v2 vs v3</text>
+  <text x="426" y="55" class="sub">Normalized to Nydus v2 = 100%, lower is better</text>
+  <rect x="426" y="68" width="10" height="10" rx="2" fill="#94A3B8"/>
+  <text x="440" y="77" class="axis">Nydus v2</text>
+  <rect x="510" y="68" width="10" height="10" rx="2" fill="#2563EB"/>
+  <text x="524" y="77" class="axis">Nydus v3</text>
+  <text x="426" y="117" class="label">PyTorch convert</text>
+  <rect x="600" y="104" width="198" height="11" rx="3" fill="#94A3B8"/>
+  <text x="806" y="113.5" class="val-muted">102s</text>
+  <rect x="600" y="118" width="118.4" height="12" rx="3" fill="#2563EB"/>
+  <text x="726.4" y="128" class="val">61s</text>
+  <rect x="908.0" y="110.0" width="46.0" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="931.0" y="122.0" text-anchor="middle" class="pill-text-green">-40%</text>
+  <text x="426" y="160" class="label">SWE-rebench convert P99</text>
+  <rect x="600" y="147" width="198" height="11" rx="3" fill="#94A3B8"/>
+  <text x="806" y="156.5" class="val-muted">25.03s</text>
+  <rect x="600" y="161" width="119.4" height="12" rx="3" fill="#2563EB"/>
+  <text x="727.4" y="171" class="val">15.09s</text>
+  <rect x="908.0" y="153.0" width="46.0" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="931.0" y="165.0" text-anchor="middle" class="pill-text-green">-39%</text>
+  <text x="426" y="203" class="label">Compressed bootstrap P99</text>
+  <rect x="600" y="190" width="198" height="11" rx="3" fill="#94A3B8"/>
+  <text x="806" y="199.5" class="val-muted">10.01 MiB</text>
+  <rect x="600" y="204" width="68.4" height="12" rx="3" fill="#2563EB"/>
+  <text x="676.4" y="214" class="val">3.46 MiB</text>
+  <rect x="908.0" y="196.0" width="46.0" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="931.0" y="208.0" text-anchor="middle" class="pill-text-green">-65%</text>
+  <text x="426" y="246" class="label">Peak mem (gitlab-ce)</text>
+  <rect x="600" y="233" width="198" height="11" rx="3" fill="#94A3B8"/>
+  <text x="806" y="242.5" class="val-muted">330 MiB</text>
+  <rect x="600" y="247" width="78.0" height="12" rx="3" fill="#2563EB"/>
+  <text x="686.0" y="257" class="val">130 MiB</text>
+  <rect x="908.0" y="239.0" width="46.0" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="931.0" y="251.0" text-anchor="middle" class="pill-text-green">-61%</text>
+  <text x="426" y="289" class="label">Single-layer build (Linux)</text>
+  <rect x="600" y="276" width="198" height="11" rx="3" fill="#94A3B8"/>
+  <text x="806" y="285.5" class="val-muted">5.6-6.1s</text>
+  <rect x="600" y="290" width="59.2" height="12" rx="3" fill="#2563EB"/>
+  <text x="667.2" y="300" class="val">1.7-1.8s</text>
+  <rect x="908.0" y="282.0" width="46.0" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="931.0" y="294.0" text-anchor="middle" class="pill-text-green">-70%</text>
+  <text x="426" y="332" class="label">Single-layer mem (Linux)</text>
+  <rect x="600" y="319" width="198" height="11" rx="3" fill="#94A3B8"/>
+  <text x="806" y="328.5" class="val-muted">170 MiB</text>
+  <rect x="600" y="333" width="95.5" height="12" rx="3" fill="#2563EB"/>
+  <text x="703.5" y="343" class="val">82 MiB</text>
+  <rect x="908.0" y="325.0" width="46.0" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="931.0" y="337.0" text-anchor="middle" class="pill-text-green">-52%</text>
+</svg>

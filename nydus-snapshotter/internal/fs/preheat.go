@@ -103,7 +103,7 @@ type PreheatBlob struct {
 
 // Preheat is the preheat of an image: one process that downloads every blob
 // the image references into the cache. The JSON tags match state.json written
-// by nydus preheat, refer to the Preheat section of docs/nydus.md.
+// by nydus preheat, refer to the Preheat section of docs/design/nydus.md.
 type Preheat struct {
 	// State is the state of the preheat.
 	State PreheatState `json:"state"`

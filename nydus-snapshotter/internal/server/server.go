@@ -80,7 +80,7 @@ const (
 //
 // # On-Disk Layout
 //
-// Refer to the Paths section of docs/snapshotter.md.
+// Refer to the Paths section of docs/design/snapshotter.md.
 type Server struct {
 	// cfg is the config the server started with. A reloaded config reaches
 	// the file system only.

@@ -87,7 +87,7 @@ const (
 
 	// DefaultNydusdDragonflyRequestTimeout is nydus's default timeout of each
 	// attempt of a request through seed peers, its body included, refer to
-	// the Dragonfly section of docs/nydus.md.
+	// the Dragonfly section of docs/design/nydus.md.
 	DefaultNydusdDragonflyRequestTimeout = time.Minute
 
 	// DefaultNydusdDragonflyRequestReadTimeout is nydus's default wait of an

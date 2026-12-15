@@ -10,7 +10,7 @@ The target is feature-gated behind the `ublk` Cargo feature. The driver requires
 Linux 6.0+; the flattened EROFS device-table mapping used here requires Linux
 6.4+.
 See [kernel requirements](nydus.md#kernel-compatibility-and-format-limits) and
-the [documentation index](../README.md#documentation).
+the [documentation index](../README.md).
 
 ## Overview
 
