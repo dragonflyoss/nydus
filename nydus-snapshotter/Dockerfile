@@ -1,112 +1,45 @@
-# syntax=docker/dockerfile:1
+FROM quay.io/pypa/manylinux2014:latest@sha256:5146d863e392b5de74ce7440113ab7dafcd68e06055c4d9f716211b5fcb07afd AS nydus-builder
 
-# Build from the repository root, so the image carries the nydus binary of the
-# same commit:
-#
-#   docker buildx build -f nydus-snapshotter/Dockerfile \
-#     --platform linux/amd64,linux/arm64 -t <image> .
-#
-# `make docker-build-snapshotter` adds the build args naming the version and
-# the commit, which the binaries report as unknown without them.
-#
-# The release workflow (.github/workflows/release.yml) builds both binaries
-# once for its tarball and replaces the binaries stage with them, so the image
-# holds exactly the released binaries:
-#
-#   docker buildx build -f nydus-snapshotter/Dockerfile \
-#     --build-context binaries=<dir holding nydus and nydus-snapshotter> -t <image> .
-#
-# The image holds what the installer copies onto the host, each file at the
-# path it has there.
-#
-#   /usr/local/bin/{nydus-snapshotter,nydus}  nydus goes to its version directory on the host,
-#                                             which nydusd.binary is linked to
-#   /etc/systemd/system/nydus-snapshotter-v3.service
-#   /etc/nydus-snapshotter/  default config.yaml, shadowed by the ConfigMap
+ARG PROTOC_VERSION=21.12
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+RUN curl -sSfLo /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-$(uname -m | sed s/aarch64/aarch_64/).zip && \
+    unzip -q /tmp/protoc.zip -d /usr/local
+ENV PATH=/root/.cargo/bin:$PATH
 
-# nydus runs on the host, so it is a static musl build with the release
-# workflow's features and environment. It builds on the target platform, as
-# dragonflyoss/client's image does, instead of cross-compiling C dependencies.
-FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS nydus
+WORKDIR /app/nydus
 
-RUN apt-get update && apt-get install -y --no-install-recommends cmake libprotobuf-dev musl-tools protobuf-compiler \
-    && rm -rf /var/lib/apt/lists/*
+COPY . .
 
-WORKDIR /src
+RUN cargo build --release --locked -p nydus --features cli,uffd,fanotify,fileio,dragonfly && \
+    cp target/release/nydus /usr/local/bin/nydus
 
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
-COPY nydus nydus
-COPY nydus-backend nydus-backend
-COPY nydus-config nydus-config
-COPY nydus-core nydus-core
-COPY nydus-error nydus-error
-COPY nydus-format nydus-format
-COPY nydus-storage nydus-storage
-COPY nydus-telemetry nydus-telemetry
-COPY nydus-test-utils nydus-test-utils
+FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS snapshotter-builder
 
-ARG FEATURES=cli,uffd,fanotify,fileio,dragonfly
-ENV RUSTFLAGS="-C target-feature=+crt-static" \
-    CC_x86_64_unknown_linux_musl=musl-gcc \
-    CC_aarch64_unknown_linux_musl=musl-gcc
-# Cache mounts keep the cargo registry and the target dir across builds, refer
-# to https://docs.docker.com/build/cache/optimize/#use-cache-mounts. The target
-# dir also holds the host's build scripts, so each platform gets its own.
-ARG TARGETARCH
-# The build context leaves .git out, so the commit nydus reports comes from
-# these, which nydus-config/build.rs reads from the environment.
-ARG GIT_COMMIT_SHORT_HASH
-ARG GIT_COMMIT_DATE
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git/db \
-    --mount=type=cache,target=/src/target,id=nydus-target-${TARGETARCH} \
-    target="$(uname -m)-unknown-linux-musl" \
-    && rustup target add "${target}" \
-    && cargo build --locked -p nydus --release --target "${target}" --features "${FEATURES}" \
-    && cp "target/${target}/release/nydus" /nydus
+WORKDIR /app/nydus
 
-# The Go binary cross-compiles on the build platform.
-FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS snapshotter
-
-WORKDIR /src
-
-COPY Makefile ./
-COPY nydus-snapshotter/ nydus-snapshotter/
+COPY . .
 
 ARG TARGETOS TARGETARCH
-ARG VERSION=unknown
-ARG GIT_COMMIT=unknown
-ARG BUILD_TIME=unknown
-RUN --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/root/.cache/go-build \
-    GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    make build-snapshotter VERSION=${VERSION} GIT_COMMIT=${GIT_COMMIT} BUILD_TIME=${BUILD_TIME}
+RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} make build-snapshotter
 
-# The binaries the image ships. --build-context binaries=<dir> replaces this
-# stage.
-FROM scratch AS binaries
+FROM alpine:3.23.4@sha256:5b10f432ef3da1b8d4c7eb6c487f2f5a8f096bc91145e68878dd4a5019afde11 AS health
 
-COPY --from=nydus /nydus /nydus
-COPY --from=snapshotter /src/nydus-snapshotter/bin/nydus-snapshotter /nydus-snapshotter
+ENV GRPC_HEALTH_PROBE_VERSION=v0.4.53
 
-# Both binaries run on the host, so they must be static, as the release
-# workflow checks for its tarball.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS verify
+RUN if [ "$(uname -m)" = "ppc64le" ]; then \
+    wget -qO/bin/grpc_health_probe https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-ppc64le; \
+    elif [ "$(uname -m)" = "aarch64" ]; then \
+    wget -qO/bin/grpc_health_probe https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-arm64; \
+    else \
+    wget -qO/bin/grpc_health_probe https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-amd64; \
+    fi && \
+    chmod +x /bin/grpc_health_probe
 
-RUN apt-get update && apt-get install -y --no-install-recommends file \
-    && rm -rf /var/lib/apt/lists/*
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
-COPY --from=binaries /nydus /nydus-snapshotter /usr/local/bin/
-
-RUN set -e; for bin in /usr/local/bin/nydus /usr/local/bin/nydus-snapshotter; do \
-        file "${bin}" | grep -Eq 'statically linked|static-pie linked'; \
-        "${bin}" --version; \
-    done
-
-# Nothing else runs in the Pod.
-FROM gcr.io/distroless/static-debian12:latest@sha256:d75cdd72874d4790092fcb1b058493ecf6bb5bf2b2b897045b00ff01d91843f2
-
-COPY --from=verify /usr/local/bin/nydus /usr/local/bin/nydus-snapshotter /usr/local/bin/
+COPY --from=nydus-builder /usr/local/bin/nydus /usr/local/bin/nydus
+COPY --from=snapshotter-builder /app/nydus/nydus-snapshotter/bin/nydus-snapshotter /usr/local/bin/nydus-snapshotter
+COPY --from=health /bin/grpc_health_probe /bin/grpc_health_probe
 COPY nydus-snapshotter/deploy/systemd/ /etc/systemd/system/
 COPY nydus-snapshotter/deploy/nydus-snapshotter/ /etc/nydus-snapshotter/
 

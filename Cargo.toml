@@ -40,7 +40,7 @@ incremental = true
 [profile.release]
 opt-level = 3
 strip = "symbols"
-lto = "fat"
+lto = "thin"
 panic = "abort"
 codegen-units = 1
 
