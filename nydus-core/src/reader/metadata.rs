@@ -86,11 +86,9 @@ impl ErofsReader {
             let block_len = (dir_size - pos).min(block_size) as usize;
             // Reading one block at a time also keeps FLAT_INLINE tails zero-copy.
             let data = self.read_flat_data(nid, inode, pos, block_len)?;
-            let (block_data, count) = Self::dir_block(data, block_len, 0)
-                .filter(|(_, count)| *count > 0)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid directory block")
-                })?;
+            let (block_data, count) = Self::dir_block(data, block_len, 0).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid directory block")
+            })?;
             for i in start..count {
                 let (entry_nid, name) =
                     Self::dir_block_entry(block_data, count, i).ok_or_else(|| {
@@ -133,10 +131,10 @@ impl ErofsReader {
         Ok(entries)
     }
 
-    /// Look up `name` in directory `nid` by binary search over the sorted
-    /// EROFS dirents (across blocks, then within the block), the same
-    /// algorithm the kernel driver uses. Returns the child nid, or `None`
-    /// when the name is absent or the directory data is malformed.
+    /// Looks up `name` in directory `nid` by binary search over the sorted
+    /// EROFS dirents (across blocks, then within the block), matching the
+    /// kernel driver. Returns `Ok(None)` when absent, or `Err(InvalidData)`
+    /// when directory metadata is malformed.
     pub fn lookup_dir_entry(
         &self,
         nid: u64,
@@ -485,8 +483,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn read_xattrs_rejects_an_inode_that_references_shared_xattrs() {
+    fn xattr_ibody_reader(
+        mode: u16,
+        icount: u16,
+        ibody_offset: usize,
+        bytes: &[u8],
+    ) -> ErofsReader {
         let block_size = EROFS_BLOCK_SIZE as usize;
         let superblock = ErofsSuperblock::new(0, 0, 0, 1, 0, 2, 1, 0, 0, &[0u8; 16]).unwrap();
         let mut bootstrap = vec![0u8; 2 * block_size];
@@ -494,16 +496,20 @@ mod tests {
         bootstrap[offset..offset + superblock.as_bytes().len()]
             .copy_from_slice(superblock.as_bytes());
 
-        // An xattr ibody with `h_shared_count` 1 at byte 4 and one shared id.
-        let mut root =
-            ErofsInodeCompact::new(EROFS_INODE_FLAT_PLAIN, 0o040755, 2, 0, 0, 0, 0, 0, 0);
-        root.i_xattr_icount = 2u16.to_le_bytes();
-        let ibody = block_size + root.as_bytes().len();
-        bootstrap[block_size..ibody].copy_from_slice(root.as_bytes());
-        bootstrap[ibody + 4] = 1;
+        let mut inode = ErofsInodeCompact::new(EROFS_INODE_FLAT_PLAIN, mode, 1, 0, 0, 1, 0, 0, 0);
+        inode.i_xattr_icount = icount.to_le_bytes();
+        let ibody = block_size + inode.as_bytes().len();
+        bootstrap[block_size..ibody].copy_from_slice(inode.as_bytes());
+        bootstrap[ibody + ibody_offset..ibody + ibody_offset + bytes.len()].copy_from_slice(bytes);
+
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(&bootstrap).unwrap();
-        let reader = ErofsReader::open_metadata_only(file.path()).unwrap();
+        ErofsReader::open_metadata_only(file.path()).unwrap()
+    }
+
+    #[test]
+    fn read_xattrs_rejects_an_inode_that_references_shared_xattrs() {
+        let reader = xattr_ibody_reader(0o040755, 2, 4, &[1]);
         let inode = reader.inode(0).unwrap();
 
         let err = reader.read_xattrs(0, &inode).unwrap_err();
@@ -592,6 +598,13 @@ mod tests {
 
     #[test]
     fn directory_iteration_handles_empty_and_invalid_blocks() {
+        let mut overlapping_nameoff = Vec::new();
+        overlapping_nameoff
+            .extend_from_slice(ErofsDirent::new(1, 24, EROFS_FT_REG_FILE).as_bytes());
+        overlapping_nameoff
+            .extend_from_slice(ErofsDirent::new(2, 12, EROFS_FT_REG_FILE).as_bytes());
+        overlapping_nameoff.extend_from_slice(b"ab");
+
         for data in [
             vec![],
             vec![0; EROFS_DIRENT_SIZE - 1],
@@ -599,6 +612,7 @@ mod tests {
             ErofsDirent::new(1, u16::MAX, EROFS_FT_REG_FILE)
                 .as_bytes()
                 .to_vec(),
+            overlapping_nameoff,
         ] {
             let reader = directory_reader(&data);
             let inode = reader.inode(0).unwrap();
@@ -620,28 +634,14 @@ mod tests {
 
     #[test]
     fn read_xattrs_rejects_truncated_inline_entry() {
-        let block_size = EROFS_BLOCK_SIZE as usize;
-        let mut image = vec![0u8; 2 * block_size];
-        let superblock = ErofsSuperblock::new(0, 0, 0, 1, 0, 2, 1, 0, 0, &[0u8; 16]).unwrap();
-        let offset = EROFS_SUPER_OFFSET as usize;
-        image[offset..offset + superblock.as_bytes().len()].copy_from_slice(superblock.as_bytes());
+        let mut entry = [0u8; 4];
+        entry[0] = 1;
+        entry[1] = nydus_format::erofs::EROFS_XATTR_INDEX_USER;
+        entry[2..4].copy_from_slice(&10u16.to_le_bytes());
 
-        // Compact inode at meta block 1 with i_xattr_icount = 2 (12 + 4 = 16 bytes
-        // ibody): 12-byte ibody header + 4-byte entry header claiming 10-byte value.
-        let mut inode_bytes =
-            ErofsInodeCompact::new(EROFS_INODE_FLAT_PLAIN, 0o100644, 1, 0, 0, 1, 0, 0, 0);
-        inode_bytes.i_xattr_icount = 2u16.to_le_bytes();
-        image[block_size..block_size + inode_bytes.as_bytes().len()]
-            .copy_from_slice(inode_bytes.as_bytes());
-        let entry_off = block_size + inode_bytes.as_bytes().len() + EROFS_XATTR_IBODY_HEADER_SIZE;
-        image[entry_off] = 1; // e_name_len
-        image[entry_off + 1] = 1; // EROFS_XATTR_INDEX_USER
-        image[entry_off + 2..entry_off + 4].copy_from_slice(&10u16.to_le_bytes());
-
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        file.write_all(&image).unwrap();
-        let reader = ErofsReader::open_metadata_only(file.path()).unwrap();
+        let reader = xattr_ibody_reader(0o100644, 2, EROFS_XATTR_IBODY_HEADER_SIZE, &entry);
         let inode = reader.inode(0).unwrap();
+
         let err = reader.read_xattrs(0, &inode).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }

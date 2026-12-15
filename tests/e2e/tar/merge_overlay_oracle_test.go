@@ -46,7 +46,7 @@ func oracleRegXattr(name, body string, mode int64, kv ...string) tarEntry {
 	return e
 }
 
-func oracleRegGidM1(name, body string) tarEntry {
+func oracleRegGIDMinusOne(name, body string) tarEntry {
 	return tarEntry{
 		hdr:  tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Gid: -1, Size: int64(len(body)), ModTime: oracleMtime, Format: tar.FormatGNU},
 		body: []byte(body),
@@ -57,7 +57,7 @@ func oracleLink(name, target string) tarEntry {
 	return tarEntry{hdr: tar.Header{Name: name, Typeflag: tar.TypeLink, Linkname: target, Mode: 0o644, ModTime: oracleMtime}}
 }
 
-func oracleLinkGidM1(name, target string) tarEntry {
+func oracleLinkGIDMinusOne(name, target string) tarEntry {
 	return tarEntry{hdr: tar.Header{Name: name, Typeflag: tar.TypeLink, Linkname: target, Mode: 0o644, Gid: -1, ModTime: oracleMtime, Format: tar.FormatGNU}}
 }
 
@@ -490,10 +490,10 @@ func TestMergeMatchesOverlaySnapshotter(t *testing.T) {
 			layers: [][]byte{
 				layer(t, oracleSetgidACLDir("d/", 100, aclMask7)),
 				layer(t,
-					oracleRegGidM1("d/a", "orig"),
+					oracleRegGIDMinusOne("d/a", "orig"),
 					oracleSetgidACLDir("d/", 200, oracleNamedACL(2000, 0)),
-					oracleLinkGidM1("d/b", "d/a"),
-					oracleRegGidM1("d/a", "overwritten"),
+					oracleLinkGIDMinusOne("d/b", "d/a"),
+					oracleRegGIDMinusOne("d/a", "overwritten"),
 				),
 			},
 		},
@@ -562,11 +562,11 @@ func TestLayer0WhiteoutOrderMatchesContainerd(t *testing.T) {
 
 	mtimeDirPart := time.Unix(1700000123, 0)
 	reg := oracleReg
-	regGidMinusOne := oracleRegGidM1
+	regGidMinusOne := oracleRegGIDMinusOne
 	dir := oracleDir
 	setgidACLDir := oracleSetgidACLDir
 	link := oracleLink
-	linkGidMinusOne := oracleLinkGidM1
+	linkGidMinusOne := oracleLinkGIDMinusOne
 	layer := oracleLayer
 	aclNamed := oracleNamedACL(1000, 5)
 
@@ -762,13 +762,13 @@ func TestLayer0WhiteoutOrderMatchesContainerd(t *testing.T) {
 							"rec_d/old", "rec_d/sub/early", ".wh.rec_d",
 						} {
 							_, lerr := os.Lstat(filepath.Join(origRoot, gone))
-							assert.True(t, os.IsNotExist(lerr), "%s should be deleted in %s", gone, origRoot)
+							assert.ErrorIs(t, lerr, os.ErrNotExist, "%s should be deleted in %s", gone, origRoot)
 						}
 						var recSrc, recLate, recLater unix.Stat_t
 						if assert.NoError(t, unix.Lstat(filepath.Join(origRoot, "rec_src/src"), &recSrc)) &&
 							assert.NoError(t, unix.Lstat(filepath.Join(origRoot, "rec_d/sub/late"), &recLate)) &&
 							assert.NoError(t, unix.Lstat(filepath.Join(origRoot, "rec_d/sub/later"), &recLater)) {
-							assert.Equal(t, uint64(3), uint64(recSrc.Nlink)) //nolint:unconvert // Nlink is uint32 on arm64, uint64 on amd64.
+							assert.EqualValues(t, 3, recSrc.Nlink)
 							assert.Equal(t, uint32(1234), recSrc.Uid)
 							assert.Equal(t, uint32(4321), recSrc.Gid)
 							assert.Equal(t, uint32(0o640), recSrc.Mode&0o777)
@@ -791,7 +791,7 @@ func TestLayer0WhiteoutOrderMatchesContainerd(t *testing.T) {
 						if assert.NoError(t, unix.Lstat(filepath.Join(origRoot, "b_hl/a1"), &st1)) &&
 							assert.NoError(t, unix.Lstat(filepath.Join(origRoot, "a_hl/a2"), &st2)) {
 							assert.Equal(t, st1.Ino, st2.Ino)
-							assert.Equal(t, uint64(2), uint64(st1.Nlink)) //nolint:unconvert // Nlink is uint32 on arm64, uint64 on amd64.
+							assert.EqualValues(t, 2, st1.Nlink)
 							assert.Equal(t, uint32(1234), st1.Gid)
 						}
 					} else if tc.name == "SingleBind_WhThenItem" || tc.name == "WithEmptyUpper_WhThenItem" {
@@ -848,14 +848,14 @@ func TestHardlinkOriginACLInheritanceMatchesContainerd(t *testing.T) {
 	plainDir := func(name string) tarEntry { return oracleDir(name, 0o755) }
 	aclDir := oracleSetgidACLDir
 	reg := oracleReg
-	regGidM1 := oracleRegGidM1
-	linkGidM1 := oracleLinkGidM1
+	regGidM1 := oracleRegGIDMinusOne
+	linkGidM1 := oracleLinkGIDMinusOne
 	layer := oracleLayer
 
 	assertNoAccessACL := func(t *testing.T, path string) {
 		t.Helper()
 		_, err := unix.Lgetxattr(path, "system.posix_acl_access", nil)
-		assert.Equal(t, unix.ENODATA, err, "%s must not have system.posix_acl_access", path)
+		assert.ErrorIs(t, err, unix.ENODATA, "%s must not have system.posix_acl_access", path)
 	}
 	assertAccessACL := func(t *testing.T, path string, want []byte) {
 		t.Helper()
@@ -955,14 +955,14 @@ func TestHardlinkOriginACLInheritanceMatchesContainerd(t *testing.T) {
 			assertNoAccessACL(t, filepath.Join(root, p))
 			var st unix.Stat_t
 			if assert.NoError(t, unix.Lstat(filepath.Join(root, p), &st)) {
-				assert.Equal(t, uint32(0), st.Gid, "%s gid", p)
+				assert.Zero(t, st.Gid, "%s gid", p)
 			}
 		}
 		var p2a, p2b unix.Stat_t
 		if assert.NoError(t, unix.Lstat(filepath.Join(root, "a_acl1/from_plain_2a"), &p2a)) &&
 			assert.NoError(t, unix.Lstat(filepath.Join(root, "b_acl1/from_plain_2b"), &p2b)) {
 			assert.Equal(t, p2a.Ino, p2b.Ino)
-			assert.Equal(t, uint64(2), uint64(p2a.Nlink)) //nolint:unconvert // Nlink is uint32 on arm64, uint64 on amd64.
+			assert.EqualValues(t, 2, p2a.Nlink)
 		}
 
 		// HasACL -> NoACL & ACL_2000 -> ACL_1000 & deleted/recreated origin: keep ACL_2000 & GID 2222.
@@ -988,13 +988,13 @@ func TestHardlinkOriginACLInheritanceMatchesContainerd(t *testing.T) {
 		assertNoAccessACL(t, filepath.Join(root, "z_del/after"))
 		var stZdelAfter unix.Stat_t
 		if assert.NoError(t, unix.Lstat(filepath.Join(root, "z_del/after"), &stZdelAfter)) {
-			assert.Equal(t, uint32(0), stZdelAfter.Gid)
+			assert.Zero(t, stZdelAfter.Gid)
 		}
 		// Implicit recreate after .wh.wiped_acl gets NO ACL and GID 0.
 		assertNoAccessACL(t, filepath.Join(root, "wiped_acl/new"))
 		var stWiped unix.Stat_t
 		if assert.NoError(t, unix.Lstat(filepath.Join(root, "wiped_acl/new"), &stWiped)) {
-			assert.Equal(t, uint32(0), stWiped.Gid)
+			assert.Zero(t, stWiped.Gid)
 		}
 	}
 
@@ -1003,7 +1003,7 @@ func TestHardlinkOriginACLInheritanceMatchesContainerd(t *testing.T) {
 		assertNoAccessACL(t, filepath.Join(root, "a_acl1/l1_from_plain"))
 		var stPlain unix.Stat_t
 		if assert.NoError(t, unix.Lstat(filepath.Join(root, "a_acl1/l1_from_plain"), &stPlain)) {
-			assert.Equal(t, uint32(0), stPlain.Gid)
+			assert.Zero(t, stPlain.Gid)
 		}
 		for _, p := range []string{"a_plain/l1_from_acl2", "a_acl1/l1_pair_a", "b_acl1/l1_pair_b"} {
 			assertAccessACL(t, filepath.Join(root, p), wantFileACL2000)
@@ -1019,10 +1019,10 @@ func TestHardlinkOriginACLInheritanceMatchesContainerd(t *testing.T) {
 			if isOverlayRef {
 				// Linux OverlayFS hides the lower link without decrementing the
 				// lower inode's link count (3 links in L1).
-				assert.Equal(t, uint64(3), uint64(pa.Nlink)) //nolint:unconvert // Nlink is uint32 on arm64, uint64 on amd64.
+				assert.EqualValues(t, 3, pa.Nlink)
 			} else {
 				// Merged EROFS/FUSE reports the exact surviving visible link count.
-				assert.Equal(t, uint64(2), uint64(pa.Nlink)) //nolint:unconvert // Nlink is uint32 on arm64, uint64 on amd64.
+				assert.EqualValues(t, 2, pa.Nlink)
 			}
 		}
 	}
@@ -1145,7 +1145,7 @@ func TestCharZeroWhiteoutByLayerRoleMatchesContainerd(t *testing.T) {
 							assert.NoError(t, zerr, "dev/zero must be visible in %s", root)
 							assert.Equal(t, []byte("keep"), fstest.Xattr(t, filepath.Join(root, "raw_\xfe/file_\xff"), "user.bad\xff"))
 						} else {
-							assert.True(t, os.IsNotExist(zerr), "dev/zero must be hidden in %s", root)
+							assert.ErrorIs(t, zerr, os.ErrNotExist, "dev/zero must be hidden in %s", root)
 							if checkReaddir {
 								entries, rerr := os.ReadDir(filepath.Join(root, "dev"))
 								if assert.NoError(t, rerr) {

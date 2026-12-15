@@ -1073,18 +1073,16 @@ func TestLoadParentNydusArtifact(t *testing.T) {
 			},
 			expect: func(t *testing.T, parent ParentImageMetadata, err error) {
 				assert := assert.New(t)
-				otherDesc := ocispec.Descriptor{
-					MediaType: nydus.MediaTypeNydusBlob,
-					Digest:    mockOtherBlobDigest,
-					Size:      123,
-				}
-				otherMeta := nydus.BlobMetaFile{
-					Name: mockOtherBlobDigest.Encoded() + ".blob.meta",
-					Data: []byte("other-meta"),
-				}
 				assert.NoError(err)
-				assert.Equal([]ocispec.Descriptor{mockBlobDesc, otherDesc, mockBlobDesc}, parent.Blobs)
-				assert.Equal([]nydus.BlobMetaFile{mockBlobMetaFile, otherMeta}, parent.BlobMetas)
+				assert.Equal([]ocispec.Descriptor{
+					mockBlobDesc,
+					{MediaType: nydus.MediaTypeNydusBlob, Digest: mockOtherBlobDigest, Size: 123},
+					mockBlobDesc,
+				}, parent.Blobs)
+				assert.Equal([]nydus.BlobMetaFile{
+					mockBlobMetaFile,
+					{Name: mockOtherBlobDigest.Encoded() + ".blob.meta", Data: []byte("other-meta")},
+				}, parent.BlobMetas)
 			},
 		},
 		{

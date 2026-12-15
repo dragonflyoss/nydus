@@ -14,14 +14,21 @@ pub mod dirent;
 pub mod inode;
 pub mod lcluster;
 pub mod superblock;
+pub mod xattr;
 pub use chunk::{ErofsChunkAddr, ErofsChunkIndex, ErofsDeviceSlot};
 pub use compressor::{ZErofsComprCfgs, ZErofsCompressor};
 pub use dirent::ErofsDirent;
-pub use inode::{
-    ErofsInode, ErofsInodeChunkFormat, ErofsInodeCompact, ErofsInodeExtended, XattrEntry,
-};
+pub use inode::{ErofsInode, ErofsInodeChunkFormat, ErofsInodeCompact, ErofsInodeExtended};
 pub use lcluster::ZErofsLclusterIndex;
 pub use superblock::ErofsSuperblock;
+pub use xattr::{
+    XattrEntry, NYDUS_ACL_ACCESS_BIT, NYDUS_ACL_DEFAULT_BIT, NYDUS_XATTR_MERGE_ACL_CLEAR,
+    NYDUS_XATTR_MERGE_ACL_INHERITED, NYDUS_XATTR_MERGE_DIR_IMPLICIT,
+    NYDUS_XATTR_MERGE_DIR_PROMOTED, NYDUS_XATTR_MERGE_DIR_WHITEOUT, NYDUS_XATTR_MERGE_GID_INHERIT,
+    NYDUS_XATTR_MERGE_LINK_ORIGIN, NYDUS_XATTR_MERGE_PREFIX, NYDUS_XATTR_MERGE_TAR_ORDER,
+    NYDUS_XATTR_MERGE_UID_INHERIT, NYDUS_XATTR_NO_XATTR, NYDUS_XATTR_PREFETCH_BLOBS,
+    NYDUS_XATTR_SUFFIX_PREFIX,
+};
 
 /// The superblock magic.
 pub const EROFS_SUPER_MAGIC_V1: u32 = 0xe0f5_e1e2;
@@ -230,94 +237,3 @@ pub const EROFS_DEVICESLOT_SIZE: usize = 128;
 
 /// The block address of a hole in a chunk-based file.
 pub const EROFS_NULL_ADDR: u64 = u64::MAX;
-
-/// Nydus internal xattr suffix prefix behind `trusted.` (`trusted.nydus.*`).
-pub const NYDUS_XATTR_SUFFIX_PREFIX: &[u8] = b"nydus.";
-
-/// Nydus internal xattr key for prefetch blobs (`trusted.nydus.prefetch.blobs`).
-pub const NYDUS_XATTR_PREFETCH_BLOBS: &[u8] = b"prefetch.blobs";
-
-/// Nydus internal xattr key marking an image built without xattrs
-/// (`trusted.nydus.no_xattr`).
-pub const NYDUS_XATTR_NO_XATTR: &[u8] = b"no_xattr";
-
-/// Key prefix behind `trusted.nydus.` reserved for per-layer merge hints
-/// (`trusted.nydus.merge.*`). Written by `nydus build --source-type tar`,
-/// consumed and stripped by `nydus merge`, and hidden by FUSE.
-pub const NYDUS_XATTR_MERGE_PREFIX: &[u8] = b"merge.";
-
-/// Nydus internal xattr key marking a directory synthesized implicitly for
-/// a tar layer (`trusted.nydus.merge.dir.implicit`).
-pub const NYDUS_XATTR_MERGE_DIR_IMPLICIT: &[u8] = b"merge.dir.implicit";
-
-/// Nydus internal xattr key marking an explicit directory promoted from an
-/// implicit directory created earlier in the same tar layer
-/// (`trusted.nydus.merge.dir.promoted`). Payload is the 4-byte little-endian
-/// arrival sequence of the earlier implicit creation. Kept distinct from
-/// [`NYDUS_XATTR_MERGE_DIR_IMPLICIT`] so promoted directories keep their
-/// explicit metadata during merge.
-pub const NYDUS_XATTR_MERGE_DIR_PROMOTED: &[u8] = b"merge.dir.promoted";
-
-/// Nydus internal xattr key marking an implicit directory named like an OCI
-/// whiteout or opaque marker (e.g. `.wh.foo/` or `.wh..wh..opq/`) that also
-/// carries a whiteout/opaque event for that name in the same tar layer
-/// (`trusted.nydus.merge.dir.whiteout`).
-pub const NYDUS_XATTR_MERGE_DIR_WHITEOUT: &[u8] = b"merge.dir.whiteout";
-
-/// Nydus internal xattr key recording a tar member's 32-bit little-endian
-/// arrival order when needed by `nydus merge` to disambiguate same-layer
-/// symlink alias collisions or late explicit directory headers
-/// (`trusted.nydus.merge.tar.order`).
-pub const NYDUS_XATTR_MERGE_TAR_ORDER: &[u8] = b"merge.tar.order";
-
-/// Nydus internal xattr key recording the original creating parent directory
-/// path (relative, `/`-separated, empty for root) of a cross-directory hardlink
-/// inode so `nydus merge` derives inherited POSIX access ACLs from the inode's
-/// creation directory regardless of DFS traversal order
-/// (`trusted.nydus.merge.link.origin`).
-pub const NYDUS_XATTR_MERGE_LINK_ORIGIN: &[u8] = b"merge.link.origin";
-
-/// Nydus internal xattr key recording POSIX ACLs that a tar member explicitly
-/// cleared (empty value, 0-entry v2 header, or minimal 3-entry access ACL
-/// folded into mode bits) so `nydus merge` removes any copied-up or inherited
-/// ACL (`trusted.nydus.merge.acl.clear`). Payload is a 1-byte bitmask of
-/// [`NYDUS_ACL_CLEAR_ACCESS`] and [`NYDUS_ACL_CLEAR_DEFAULT`].
-pub const NYDUS_XATTR_MERGE_ACL_CLEAR: &[u8] = b"merge.acl.clear";
-
-/// Bit in [`NYDUS_XATTR_MERGE_ACL_CLEAR`] indicating `system.posix_acl_access`
-/// was explicitly cleared (or folded into mode bits as a minimal access ACL).
-pub const NYDUS_ACL_CLEAR_ACCESS: u8 = 0x01;
-
-/// Bit in [`NYDUS_XATTR_MERGE_ACL_CLEAR`] indicating `system.posix_acl_default`
-/// was explicitly cleared.
-pub const NYDUS_ACL_CLEAR_DEFAULT: u8 = 0x02;
-
-/// Nydus internal xattr key marking POSIX ACLs synthesized by `nydus build
-/// --source-type tar` via same-layer parent default ACL inheritance (rather
-/// than explicitly carried by the tar header), so `nydus merge` strips them
-/// and recomputes inheritance against the full multi-layer stack
-/// (`trusted.nydus.merge.acl.inherited`). Payload is a 1-byte bitmask of
-/// [`NYDUS_ACL_INHERITED_ACCESS`] and [`NYDUS_ACL_INHERITED_DEFAULT`].
-pub const NYDUS_XATTR_MERGE_ACL_INHERITED: &[u8] = b"merge.acl.inherited";
-
-/// Bit in [`NYDUS_XATTR_MERGE_ACL_INHERITED`] indicating
-/// `system.posix_acl_access` was synthesized from a same-layer parent default
-/// ACL.
-pub const NYDUS_ACL_INHERITED_ACCESS: u8 = 0x01;
-
-/// Bit in [`NYDUS_XATTR_MERGE_ACL_INHERITED`] indicating
-/// `system.posix_acl_default` was synthesized from a same-layer parent default
-/// ACL.
-pub const NYDUS_ACL_INHERITED_DEFAULT: u8 = 0x02;
-
-/// Nydus internal xattr key marking a promoted explicit directory whose tar
-/// header had UID `-1` (`lchown` unchanged), so `nydus merge` preserves the
-/// UID copied up by `mkparent` from a lower layer while leaving early headers
-/// and explicit UID `0` entries untouched (`trusted.nydus.merge.uid.inherit`).
-pub const NYDUS_XATTR_MERGE_UID_INHERIT: &[u8] = b"merge.uid.inherit";
-
-/// Nydus internal xattr key marking an inode whose tar header had GID `-1`
-/// (`lchown` unchanged) so `nydus merge` preserves the group inherited from a
-/// lower layer's `setgid` parent directory or copied up by `mkparent`, while
-/// leaving explicit GID `0` entries untouched (`trusted.nydus.merge.gid.inherit`).
-pub const NYDUS_XATTR_MERGE_GID_INHERIT: &[u8] = b"merge.gid.inherit";

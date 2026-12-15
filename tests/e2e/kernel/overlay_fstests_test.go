@@ -6,7 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"sync"
 	"testing"
 
@@ -24,24 +24,32 @@ import (
 // lower; writes and assertions still run through a real OverlayFS mount.
 func TestFstestsReadOnlyLower(t *testing.T) {
 	t.Parallel()
+	cases := []struct {
+		name string
+		fn   func(*testing.T, overlayLower)
+	}{
+		{name: "Overlay002", fn: fstestsPwriteFsync},
+		{name: "Overlay003", fn: fstestsWhiteoutAliases},
+		{name: "Overlay004", fn: fstestsModeOnlyCopyUp},
+		{name: "Overlay006", fn: fstestsRenameIntoUpper},
+		{name: "Overlay008", fn: fstestsRecreateOverWhiteout},
+		{name: "Overlay014", fn: fstestsOpaqueCopyUp},
+		{name: "Overlay015", fn: fstestsSGIDOverWhiteout},
+		{name: "Overlay021And032", fn: fstestsConcurrentHardlinkCopyUp},
+		{name: "Overlay023", fn: fstestsWorkdirACL},
+		{name: "Overlay024", fn: fstestsWorkdirCleanup},
+		{name: "Overlay077", fn: fstestsReaddirCacheOriginDir},
+		{name: "Overlay079And085", fn: fstestsDataOnlyLower},
+		{name: "UnionmountMatrix", fn: fstestsUnionmountReadOnlyLower},
+	}
 	for _, lower := range overlayLowers {
 		t.Run(lower.name, func(t *testing.T) {
 			t.Parallel()
 			lower.require(t)
 			lower.guardDropCaches(t)
-			t.Run("overlay002", func(t *testing.T) { fstestsPwriteFsync(t, lower) })
-			t.Run("overlay003", func(t *testing.T) { fstestsWhiteoutAliases(t, lower) })
-			t.Run("overlay004", func(t *testing.T) { fstestsModeOnlyCopyUp(t, lower) })
-			t.Run("overlay006", func(t *testing.T) { fstestsRenameIntoUpper(t, lower) })
-			t.Run("overlay008", func(t *testing.T) { fstestsRecreateOverWhiteout(t, lower) })
-			t.Run("overlay014", func(t *testing.T) { fstestsOpaqueCopyUp(t, lower) })
-			t.Run("overlay015", func(t *testing.T) { fstestsSGIDOverWhiteout(t, lower) })
-			t.Run("overlay021_032", func(t *testing.T) { fstestsConcurrentHardlinkCopyUp(t, lower) })
-			t.Run("overlay023", func(t *testing.T) { fstestsWorkdirACL(t, lower) })
-			t.Run("overlay024", func(t *testing.T) { fstestsWorkdirCleanup(t, lower) })
-			t.Run("overlay077", func(t *testing.T) { fstestsReaddirCacheOriginDir(t, lower) })
-			t.Run("overlay079_085", func(t *testing.T) { fstestsDataOnlyLower(t, lower) })
-			t.Run("unionmountMatrix", func(t *testing.T) { fstestsUnionmountReadOnlyLower(t, lower) })
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) { tc.fn(t, lower) })
+			}
 		})
 	}
 }
@@ -160,7 +168,7 @@ func fstestsSGIDOverWhiteout(t *testing.T, lower overlayLower) {
 	require.NoError(t, os.WriteFile(path("testfile"), nil, 0o644))
 	require.NoError(t, os.Link(path("testfile"), path("hardlink")))
 	ov.remount(t)
-	var stats = make(map[string]unix.Stat_t)
+	stats := make(map[string]unix.Stat_t)
 	for _, name := range []string{"newdir", "newfile", "testdir", "testfile", "hardlink"} {
 		var st unix.Stat_t
 		require.NoError(t, unix.Lstat(path(name), &st))
@@ -343,10 +351,8 @@ func fstestsConcurrentHardlinkCopyUp(t *testing.T, lower overlayLower) {
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	errs := make([]error, links)
-	for i := range links {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
+	for idx := range links {
+		wg.Go(func() {
 			<-start
 			p := filepath.Join(ov.merged, fmt.Sprintf("h%d", idx))
 			fd, err := unix.Open(p, unix.O_RDWR|unix.O_CLOEXEC, 0)
@@ -363,7 +369,7 @@ func fstestsConcurrentHardlinkCopyUp(t *testing.T, lower overlayLower) {
 			if idx == 0 {
 				errs[idx] = unix.Fchmod(fd, 0o640)
 			}
-		}(i)
+		})
 	}
 	close(start)
 	wg.Wait()
@@ -433,27 +439,12 @@ func fstestsReaddirCacheOriginDir(t *testing.T, lower overlayLower) {
 	require.NoError(t, err)
 
 	var names []string
-	buf := make([]byte, 4096)
-	for {
-		rn, rerr := unix.Getdents(fd, buf)
-		require.NoError(t, rerr)
-		if rn == 0 {
-			break
-		}
-		for off := 0; off < rn; {
-			reclen := int(uint16(buf[off+16]) | uint16(buf[off+17])<<8)
-			raw := buf[off+19 : off+reclen]
-			if nul := bytes.IndexByte(raw, 0); nul >= 0 {
-				raw = raw[:nul]
-			}
-			name := string(raw)
-			if name != "." && name != ".." {
-				names = append(names, name)
-			}
-			off += reclen
+	for _, entry := range fstest.DrainDirents(t, fd, 4096) {
+		if entry.Name != "." && entry.Name != ".." {
+			names = append(names, entry.Name)
 		}
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 
 	var want []string
 	for i := range 20 {
@@ -463,7 +454,7 @@ func fstestsReaddirCacheOriginDir(t *testing.T, lower overlayLower) {
 		want = append(want, fmt.Sprintf("low_%02d", i))
 	}
 	want = append(want, "renamed_05", "upper_new")
-	sort.Strings(want)
+	slices.Sort(want)
 	require.Equal(t, want, names)
 }
 

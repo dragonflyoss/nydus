@@ -34,16 +34,7 @@ func TestOverlayReadWrite(t *testing.T) {
 }
 
 func runOverlayReadWrite(t *testing.T, lower overlayLower) {
-	compBig := make([]byte, 192*1024)
-	for i := range compBig {
-		// Compressible patterned payload spanning 3 big pclusters (64 KiB each).
-		compBig[i] = byte('A' + (i/4096)%26)
-	}
-	randBig := make([]byte, 192*1024)
-	for i := range randBig {
-		// Deterministic high-entropy payload spanning 3 big pclusters.
-		randBig[i] = byte((uint32(i)*2654435761 + 17) >> 11)
-	}
+	compBig, randBig := bigTestPayloads(17)
 
 	_, lowerDir := lower.build(t, "genrw", func(src string) {
 		if !assert.NoError(t, os.MkdirAll(filepath.Join(src, "d_old/sub"), 0o755)) ||

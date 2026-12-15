@@ -479,7 +479,7 @@ func TestNoXattr(t *testing.T) {
 
 							n, err := unix.Llistxattr(m.Root, nil)
 							assert.NoError(t, err)
-							assert.Equal(t, 0, n)
+							assert.Zero(t, n)
 							continue
 						}
 

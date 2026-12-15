@@ -10,14 +10,15 @@ import (
 	"archive/tar"
 	"bytes"
 	"io"
-	"path"
 	"strings"
 
 	"github.com/pkg/errors"
 )
 
+// validateBootstrapEntryName reports an error if name is not a plain single
+// path component suitable for placement under image/ in a bootstrap tar.
 func validateBootstrapEntryName(name string) error {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") || path.Clean(name) != name {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
 		return errors.Errorf("invalid bootstrap tar entry name %q", name)
 	}
 	return nil
@@ -45,7 +46,7 @@ func validateBootstrapTarEntries(blobMetas []BlobMetaFile, appendFiles []AppendF
 		}
 		if prev, exists := seenMetas[meta.Name]; exists {
 			if !bytes.Equal(prev, meta.Data) {
-				return nil, errors.Errorf("conflicting duplicate blob meta %s", meta.Name)
+				return nil, errors.Errorf("conflicting blob meta %q", meta.Name)
 			}
 			continue
 		}

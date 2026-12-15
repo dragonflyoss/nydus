@@ -135,7 +135,8 @@ func testDirectIO(t *testing.T, m *mounted) {
 						_, isFileio := m.adapter.(mount.Fileio)
 						if !isFUSE && !isFileio {
 							// Block-backed kernel EROFS mounts reject unaligned O_DIRECT
-							// with EINVAL; assert that explicitly instead of skipping.
+							// with EINVAL; z_erofs page-cache fallback falls through and
+							// must return the exact bytes.
 							if errors.Is(err, unix.EINVAL) {
 								return
 							}

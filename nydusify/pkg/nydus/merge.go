@@ -114,10 +114,10 @@ func erofsDeviceDigests(bootstrapData []byte) ([]digest.Digest, error) {
 	digests := make([]digest.Digest, 0, count)
 	for i := range count {
 		tag := bootstrapData[slotOff+i*devSlotSize : slotOff+i*devSlotSize+devTagLen]
-		hexID := string(bytes.TrimRight(tag, "\x00"))
-		dgst, err := digest.Parse("sha256:" + hexID)
+		digestHex := string(bytes.TrimRight(tag, "\x00"))
+		dgst, err := digest.Parse("sha256:" + digestHex)
 		if err != nil {
-			return nil, errors.Wrapf(err, "invalid device slot %d tag %q", i, hexID)
+			return nil, errors.Wrapf(err, "invalid device slot %d tag %q", i, digestHex)
 		}
 		digests = append(digests, dgst)
 	}

@@ -168,7 +168,7 @@ func TestWriteBootstrapTarFromReader(t *testing.T) {
 					{Name: "a.blob.meta", Data: []byte("meta-a")},
 					{Name: "a.blob.meta", Data: []byte("different")},
 				}
-				assert.ErrorContains(WriteBootstrapTarFromReader(tw, strings.NewReader("boot"), 4, dupMetas, nil), "conflicting duplicate blob meta a.blob.meta")
+				assert.ErrorContains(WriteBootstrapTarFromReader(tw, strings.NewReader("boot"), 4, dupMetas, nil), `conflicting blob meta "a.blob.meta"`)
 				assert.Empty(archive.Bytes(), "validation must fail before writing tar headers")
 			},
 		},
@@ -213,7 +213,7 @@ func TestWriteBootstrapTarFromReader(t *testing.T) {
 			},
 		},
 		{
-			name: "reject blob meta colliding with image.boot or invalid entry names",
+			name: "reject blob meta colliding with image.boot",
 			expect: func(t *testing.T) {
 				assert := assert.New(t)
 				var archive bytes.Buffer
@@ -223,9 +223,15 @@ func TestWriteBootstrapTarFromReader(t *testing.T) {
 				}, nil)
 				assert.ErrorContains(err, "duplicate bootstrap tar entry image/image.boot")
 				assert.Empty(archive.Bytes())
-
+			},
+		},
+		{
+			name: "reject invalid bootstrap tar entry names",
+			expect: func(t *testing.T) {
+				assert := assert.New(t)
 				for _, bad := range []string{"", ".", "..", "sub/file", "../escape"} {
-					err = WriteBootstrapTar(tar.NewWriter(&archive), []byte("boot"), nil, []AppendFile{{Name: bad, Data: []byte("x")}})
+					var archive bytes.Buffer
+					err := WriteBootstrapTar(tar.NewWriter(&archive), []byte("boot"), nil, []AppendFile{{Name: bad, Data: []byte("x")}})
 					assert.ErrorContains(err, "invalid bootstrap tar entry name", "name=%q", bad)
 				}
 			},

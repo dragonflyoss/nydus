@@ -103,8 +103,6 @@ func mockStallingRegistry(t *testing.T) (string, <-chan bool) {
 			return
 		}
 
-		// Wait until a sibling upload is actually in flight so the rejection
-		// deterministically exercises cancellation rather than racing ahead.
 		select {
 		case <-stalled:
 		case <-r.Context().Done():

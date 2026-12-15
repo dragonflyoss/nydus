@@ -661,7 +661,6 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 	t.Run("WhiteoutThroughLowerSymlink", func(t *testing.T) {
 		t.Parallel()
 		work := env.WorkDir(t)
-		blobDir := filepath.Join(work, "blobs")
 		l0, err := io.ReadAll(tartest.TarFromWriterTo(tartest.TarAll(
 			tc.Dir("real", 0o755),
 			tc.File("real/keep", []byte("safe"), 0o644),
@@ -677,18 +676,7 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 			t.FailNow()
 		}
 
-		b0, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l0.boot"), bytes.NewReader(l0), layout)
-		b1, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l1.boot"), bytes.NewReader(l1), layout)
-		merged := filepath.Join(work, "merged.boot")
-		env.Run(t, env.Nydus(t), "merge", "--bootstrap", merged, b0, b1)
-
-		img := fixture.Image{
-			Layout:    layout,
-			Bootstrap: merged,
-			BlobDir:   blobDir,
-			Blobs:     []string{b0, b1},
-			Merged:    true,
-		}
+		img := buildMergedImage(t, work, layout, [][]byte{l0, l1})
 		forEachMergedMount(t, img, func(t *testing.T, mnt string) {
 			gotKeep, rerr := os.ReadFile(filepath.Join(mnt, "real/keep"))
 			assert.NoError(t, rerr)
@@ -710,7 +698,6 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 	t.Run("OrphanWhiteoutsMaterializeParents", func(t *testing.T) {
 		t.Parallel()
 		work := env.WorkDir(t)
-		blobDir := filepath.Join(work, "blobs")
 		mtime := time.Unix(1700000000, 0)
 		l0, err := writeGoTar(
 			tarEntry{hdr: tar.Header{Name: "sg/", Typeflag: tar.TypeDir, Mode: 0o2755, Gid: 1000, ModTime: mtime}},
@@ -731,18 +718,7 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 			t.FailNow()
 		}
 
-		b0, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l0.boot"), bytes.NewReader(l0), layout)
-		b1, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l1.boot"), bytes.NewReader(l1), layout)
-		merged := filepath.Join(work, "merged.boot")
-		env.Run(t, env.Nydus(t), "merge", "--bootstrap", merged, b0, b1)
-
-		img := fixture.Image{
-			Layout:    layout,
-			Bootstrap: merged,
-			BlobDir:   blobDir,
-			Blobs:     []string{b0, b1},
-			Merged:    true,
-		}
+		img := buildMergedImage(t, work, layout, [][]byte{l0, l1})
 		forEachMergedMount(t, img, func(t *testing.T, mnt string) {
 			for _, tc := range []struct {
 				path string
@@ -768,7 +744,7 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 		})
 	})
 
-	t.Run("EmptyAndDuplicateZLayersDeviceTableDedup", func(t *testing.T) {
+	t.Run("EmptyAndDuplicateNativeLayersDeviceTableDedup", func(t *testing.T) {
 		t.Parallel()
 		env.MustHaveRoot(t)
 		work := env.WorkDir(t)
@@ -818,14 +794,10 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 		verifyMergedTree(t, img, ref, exempt, false)
 	})
 
-	t.Run("AllEmptyZLayersMountAndOverlay", func(t *testing.T) {
+	t.Run("AllEmptyNativeLayersMountAndOverlay", func(t *testing.T) {
 		t.Parallel()
 		env.MustHaveRoot(t)
 		work := env.WorkDir(t)
-		blobDir := filepath.Join(work, "blobs")
-		if !assert.NoError(t, os.MkdirAll(blobDir, 0o755)) {
-			t.FailNow()
-		}
 
 		l0 := []byte{}
 		l1 := make([]byte, 2*512)
@@ -839,26 +811,10 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 		}
 
 		layers := [][]byte{l0, l1, l2}
-		blobs := make([]string, 0, len(layers))
-		for i, layer := range layers {
-			layerDir := filepath.Join(work, fmt.Sprintf("empty-%d", i))
-			if !assert.NoError(t, os.MkdirAll(layerDir, 0o755)) {
-				t.FailNow()
-			}
-			b, _ := fixture.BuildTar(t, layerDir, filepath.Join(work, fmt.Sprintf("e%d.boot", i)), bytes.NewReader(layer), layout)
-			dst := filepath.Join(blobDir, filepath.Base(b))
-			if _, serr := os.Stat(dst); os.IsNotExist(serr) {
-				if !assert.NoError(t, os.Link(b, dst)) {
-					t.FailNow()
-				}
-			}
-			blobs = append(blobs, dst)
-		}
+		img := buildMergedImage(t, work, layout, layers)
+		img.Blobs = nil
 
-		merged := filepath.Join(work, "merged.boot")
-		env.Run(t, env.Nydus(t), append([]string{"merge", "--bootstrap", merged}, blobs...)...)
-
-		tags, err := erofs.DeviceTags(merged)
+		tags, err := erofs.DeviceTags(img.Bootstrap)
 		if !assert.NoError(t, err) {
 			t.FailNow()
 		}
@@ -867,14 +823,6 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 		ref, exempt, err := overlayOracle(t, work, layers)
 		if !assert.NoError(t, err) {
 			t.FailNow()
-		}
-
-		img := fixture.Image{
-			Layout:    layout,
-			Bootstrap: merged,
-			BlobDir:   blobDir,
-			Blobs:     nil,
-			Merged:    true,
 		}
 		verifyMergedTree(t, img, ref, exempt, false)
 
@@ -887,7 +835,7 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 		})
 	})
 
-	t.Run("Deep210LayerStackFsopenMount", func(t *testing.T) {
+	t.Run("DeepLayerStackFsopenMount", func(t *testing.T) {
 		t.Parallel()
 		// 225 distinct data layers + 10 empty layers + 5 duplicate layers = 240 layers.
 		// 225 distinct `/dev/loopN` device= options unconditionally exceed mount(2)'s
@@ -911,10 +859,8 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 		var buildFailed sync.Once
 		var firstErr error
 
-		for i := range distinctData {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
+		for idx := range distinctData {
+			wg.Go(func() {
 				sem <- struct{}{}
 				defer func() { <-sem }()
 
@@ -953,7 +899,7 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 					return
 				}
 				dataBlobs[idx] = dst
-			}(i)
+			})
 		}
 		wg.Wait()
 		if !assert.NoError(t, firstErr) {
@@ -978,7 +924,7 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 		}
 		assert.Len(t, sources, distinctData+emptyCount+dupCount)
 
-		merged := filepath.Join(work, "merged210.boot")
+		merged := filepath.Join(work, "merged-deep.boot")
 		env.Run(t, env.Nydus(t), append([]string{"merge", "--bootstrap", merged}, sources...)...)
 
 		tags, err := erofs.DeviceTags(merged)
@@ -1010,7 +956,6 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 	t.Run("WhiteoutRootOpaque", func(t *testing.T) {
 		t.Parallel()
 		work := env.WorkDir(t)
-		blobDir := filepath.Join(work, "blobs")
 		mtime := time.Unix(1700000000, 0)
 		l0, err := writeGoTar(
 			tarEntry{hdr: tar.Header{Name: "a/", Typeflag: tar.TypeDir, Mode: 0o755, ModTime: mtime}},
@@ -1028,18 +973,7 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 			t.FailNow()
 		}
 
-		b0, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l0.boot"), bytes.NewReader(l0), layout)
-		b1, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l1.boot"), bytes.NewReader(l1), layout)
-		merged := filepath.Join(work, "merged.boot")
-		env.Run(t, env.Nydus(t), "merge", "--bootstrap", merged, b0, b1)
-
-		img := fixture.Image{
-			Layout:    layout,
-			Bootstrap: merged,
-			BlobDir:   blobDir,
-			Blobs:     []string{b0, b1},
-			Merged:    true,
-		}
+		img := buildMergedImage(t, work, layout, [][]byte{l0, l1})
 		forEachMergedMount(t, img, func(t *testing.T, mnt string) {
 			// OverlayFS ignores trusted.overlay.opaque on a layer root directory:
 			// lower root entries survive while the `.wh..wh..opq` marker itself is hidden.
@@ -1076,7 +1010,6 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 	t.Run("HardlinkSurvivingNlink", func(t *testing.T) {
 		t.Parallel()
 		work := env.WorkDir(t)
-		blobDir := filepath.Join(work, "blobs")
 		mtime := time.Unix(1700000000, 0)
 		l0, err := writeGoTar(
 			tarEntry{hdr: tar.Header{Name: "h1", Typeflag: tar.TypeReg, Mode: 0o644, Size: 6, ModTime: mtime}, body: []byte("shared")},
@@ -1096,30 +1029,19 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 			t.FailNow()
 		}
 
-		b0, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l0.boot"), bytes.NewReader(l0), layout)
-		b1, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l1.boot"), bytes.NewReader(l1), layout)
-		merged := filepath.Join(work, "merged.boot")
-		env.Run(t, env.Nydus(t), "merge", "--bootstrap", merged, b0, b1)
-
-		img := fixture.Image{
-			Layout:    layout,
-			Bootstrap: merged,
-			BlobDir:   blobDir,
-			Blobs:     []string{b0, b1},
-			Merged:    true,
-		}
+		img := buildMergedImage(t, work, layout, [][]byte{l0, l1})
 		forEachMergedMount(t, img, func(t *testing.T, mnt string) {
 			var h1, h3, p1, p2 unix.Stat_t
 			if assert.NoError(t, unix.Lstat(filepath.Join(mnt, "h1"), &h1)) {
-				assert.Equal(t, uint64(1), h1.Nlink)
+				assert.EqualValues(t, 1, h1.Nlink)
 			}
 			if assert.NoError(t, unix.Lstat(filepath.Join(mnt, "h3"), &h3)) {
-				assert.Equal(t, uint64(1), h3.Nlink)
+				assert.EqualValues(t, 1, h3.Nlink)
 			}
 			if assert.NoError(t, unix.Lstat(filepath.Join(mnt, "p1"), &p1)) &&
 				assert.NoError(t, unix.Lstat(filepath.Join(mnt, "p2"), &p2)) {
 				assert.Equal(t, p1.Ino, p2.Ino)
-				assert.Equal(t, uint64(2), p1.Nlink)
+				assert.EqualValues(t, 2, p1.Nlink)
 			}
 		})
 	})
@@ -1196,10 +1118,6 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 		t.Parallel()
 		env.MustHaveRoot(t)
 		work := env.WorkDir(t)
-		blobDir := filepath.Join(work, "blobs")
-		if !assert.NoError(t, os.MkdirAll(blobDir, 0o755)) {
-			t.FailNow()
-		}
 		mtime := time.Unix(1700000000, 0)
 
 		// L0: sparse kept, sparse->dense, sparse hardlink pair, dense->sparse.
@@ -1229,21 +1147,10 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 		l1.Write(l1Tail)
 
 		layers := [][]byte{l0.Bytes(), l1.Bytes()}
-		b0, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l0.boot"), bytes.NewReader(layers[0]), layout)
-		b1, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l1.boot"), bytes.NewReader(layers[1]), layout)
-		merged := filepath.Join(work, "merged.boot")
-		env.Run(t, env.Nydus(t), "merge", "--bootstrap", merged, b0, b1)
-
+		img := buildMergedImage(t, work, layout, layers)
 		ref, exempt, err := overlayOracle(t, work, layers)
 		if !assert.NoError(t, err) {
 			t.FailNow()
-		}
-		img := fixture.Image{
-			Layout:    layout,
-			Bootstrap: merged,
-			BlobDir:   blobDir,
-			Blobs:     []string{b0, b1},
-			Merged:    true,
 		}
 		verifyMergedTree(t, img, ref, exempt, false)
 	})
@@ -1251,10 +1158,6 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 	t.Run("LargeSparseFileMerged", func(t *testing.T) {
 		t.Parallel()
 		work := env.WorkDir(t)
-		blobDir := filepath.Join(work, "blobs")
-		if !assert.NoError(t, os.MkdirAll(blobDir, 0o755)) {
-			t.FailNow()
-		}
 		const realSize = int64(4<<30 + 16384)
 		marks := [][2]int64{
 			{0, 8},
@@ -1280,18 +1183,7 @@ func TestMultiLayerTarMergeBoundaries(t *testing.T) {
 			t.FailNow()
 		}
 
-		b0, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l0.boot"), bytes.NewReader(l0.Bytes()), layout)
-		b1, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l1.boot"), bytes.NewReader(l1), layout)
-		merged := filepath.Join(work, "merged.boot")
-		env.Run(t, env.Nydus(t), "merge", "--bootstrap", merged, b0, b1)
-
-		img := fixture.Image{
-			Layout:    layout,
-			Bootstrap: merged,
-			BlobDir:   blobDir,
-			Blobs:     []string{b0, b1},
-			Merged:    true,
-		}
+		img := buildMergedImage(t, work, layout, [][]byte{l0.Bytes(), l1})
 		forEachMergedMount(t, img, func(t *testing.T, mnt string) {
 			gotUpper, rerr := os.ReadFile(filepath.Join(mnt, "upper.txt"))
 			assert.NoError(t, rerr)

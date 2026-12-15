@@ -169,22 +169,23 @@ func mountEROFS(primary, target string, extraDevs []string, flags uintptr) error
 	return unix.Mount(primary, target, "erofs", unix.MS_RDONLY|flags, strings.Join(opts, ","))
 }
 
+var erofsMountFlagMap = []struct {
+	ms   uintptr
+	attr int
+}{
+	{unix.MS_NOSUID, unix.MOUNT_ATTR_NOSUID},
+	{unix.MS_NODEV, unix.MOUNT_ATTR_NODEV},
+	{unix.MS_NOEXEC, unix.MOUNT_ATTR_NOEXEC},
+	{unix.MS_NOATIME, unix.MOUNT_ATTR_NOATIME},
+	{unix.MS_NODIRATIME, unix.MOUNT_ATTR_NODIRATIME},
+	{unix.MS_RELATIME, unix.MOUNT_ATTR_RELATIME},
+	{unix.MS_STRICTATIME, unix.MOUNT_ATTR_STRICTATIME},
+}
+
 func erofsMountAttrs(flags uintptr) (int, bool) {
 	attrs := unix.MOUNT_ATTR_RDONLY
 	rem := flags &^ uintptr(unix.MS_RDONLY)
-	flagMap := []struct {
-		ms   uintptr
-		attr int
-	}{
-		{unix.MS_NOSUID, unix.MOUNT_ATTR_NOSUID},
-		{unix.MS_NODEV, unix.MOUNT_ATTR_NODEV},
-		{unix.MS_NOEXEC, unix.MOUNT_ATTR_NOEXEC},
-		{unix.MS_NOATIME, unix.MOUNT_ATTR_NOATIME},
-		{unix.MS_NODIRATIME, unix.MOUNT_ATTR_NODIRATIME},
-		{unix.MS_RELATIME, unix.MOUNT_ATTR_RELATIME},
-		{unix.MS_STRICTATIME, unix.MOUNT_ATTR_STRICTATIME},
-	}
-	for _, m := range flagMap {
+	for _, m := range erofsMountFlagMap {
 		if rem&m.ms != 0 {
 			attrs |= m.attr
 			rem &^= m.ms
@@ -195,34 +196,34 @@ func erofsMountAttrs(flags uintptr) (int, bool) {
 }
 
 func mountEROFSNewAPI(primary, target string, extraDevs []string, mountAttrs int) error {
-	fsfd, err := unix.Fsopen("erofs", unix.FSOPEN_CLOEXEC)
+	fsFD, err := unix.Fsopen("erofs", unix.FSOPEN_CLOEXEC)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = unix.Close(fsfd) }()
+	defer func() { _ = unix.Close(fsFD) }()
 
-	if err := unix.FsconfigSetFlag(fsfd, "ro"); err != nil {
+	if err := unix.FsconfigSetFlag(fsFD, "ro"); err != nil {
 		return err
 	}
-	if err := unix.FsconfigSetString(fsfd, "source", primary); err != nil {
+	if err := unix.FsconfigSetString(fsFD, "source", primary); err != nil {
 		return err
 	}
 	for _, dev := range extraDevs {
-		if err := unix.FsconfigSetString(fsfd, "device", dev); err != nil {
+		if err := unix.FsconfigSetString(fsFD, "device", dev); err != nil {
 			return err
 		}
 	}
-	if err := unix.FsconfigCreate(fsfd); err != nil {
+	if err := unix.FsconfigCreate(fsFD); err != nil {
 		return err
 	}
 
-	mfd, err := unix.Fsmount(fsfd, unix.FSMOUNT_CLOEXEC, mountAttrs)
+	mntFD, err := unix.Fsmount(fsFD, unix.FSMOUNT_CLOEXEC, mountAttrs)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = unix.Close(mfd) }()
+	defer func() { _ = unix.Close(mntFD) }()
 
-	return unix.MoveMount(mfd, "", unix.AT_FDCWD, target, unix.MOVE_MOUNT_F_EMPTY_PATH)
+	return unix.MoveMount(mntFD, "", unix.AT_FDCWD, target, unix.MOVE_MOUNT_F_EMPTY_PATH)
 }
 
 // DeviceFiles returns the files in dir backing the extra devices of

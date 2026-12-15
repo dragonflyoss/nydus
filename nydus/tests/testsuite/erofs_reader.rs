@@ -258,6 +258,8 @@ fn read_z_fixture_range(
     let mut output = Vec::new();
     let written = reader.write_file_data_to(nid, &inode, offset, size, &mut output)?;
     assert_eq!(written, output.len());
+    let read_data = reader.read_file_data(nid, &inode, offset, size)?;
+    assert_eq!(read_data, output);
     Ok(output)
 }
 

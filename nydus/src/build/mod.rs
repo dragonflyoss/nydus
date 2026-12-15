@@ -5,7 +5,9 @@
 //! [`build_image`] is the high-level entry point that converts a
 //! directory tree into a nydus full blob.
 
+mod acl;
 pub mod merge;
+mod path;
 pub mod tar;
 mod tar_normalize;
 

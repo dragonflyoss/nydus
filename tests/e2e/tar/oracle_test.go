@@ -100,6 +100,11 @@ func overlayOracle(t *testing.T, work string, layers [][]byte) (string, map[fste
 	return mnt, exempt, nil
 }
 
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
 // buildLayerBlobs builds every tar layer with layout into its own directory
 // and collects the resulting blobs (and `.blob.meta` sidecars) into one store.
 func buildLayerBlobs(t *testing.T, work string, layout fixture.Layout, layers [][]byte) (string, []string) {

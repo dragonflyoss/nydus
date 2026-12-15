@@ -44,17 +44,16 @@ func TestMergedMultiLayerOverlay(t *testing.T) {
 	layout := fixture.MustLayout(t, "tar-erofs-lz4")
 	mtime := time.Unix(1700000000, 0)
 
-	compBig := make([]byte, 192*1024)
-	for i := range compBig {
-		compBig[i] = byte('A' + (i/4096)%26)
-	}
-	randBig := make([]byte, 192*1024)
-	for i := range randBig {
-		randBig[i] = byte((uint32(i)*2654435761 + 29) >> 11)
-	}
+	compBig, randBig := bigTestPayloads(29)
 	l0Frag := bytes.Repeat([]byte("l0-frag-"), 600)
 	l1Frag := bytes.Repeat([]byte("l1-frag-"), 700)
 	l2Frag := bytes.Repeat([]byte("l2-frag-"), 800)
+
+	writeReg := func(tw *tar.Writer, name string, body []byte) {
+		assert.NoError(t, tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body)), ModTime: mtime}))
+		_, err := tw.Write(body)
+		assert.NoError(t, err)
+	}
 
 	l0 := buildTarBytes(t, func(tw *tar.Writer) {
 		for _, d := range []string{"usr/", "usr/bin/", "lower_dir/"} {
@@ -62,36 +61,24 @@ func TestMergedMultiLayerOverlay(t *testing.T) {
 		}
 		assert.NoError(t, tw.WriteHeader(&tar.Header{Name: "bin", Typeflag: tar.TypeSymlink, Linkname: "usr/bin", Mode: 0o777, ModTime: mtime}))
 
-		writeReg := func(name string, body []byte) {
-			assert.NoError(t, tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body)), ModTime: mtime}))
-			_, err := tw.Write(body)
-			assert.NoError(t, err)
-		}
-		writeReg("usr/bin/base_tool", l0Frag)
-		writeReg("usr/bin/obsolete", []byte("bye"))
-		writeReg("big_comp.bin", compBig)
-		writeReg("hl1", l0Frag)
+		writeReg(tw, "usr/bin/base_tool", l0Frag)
+		writeReg(tw, "usr/bin/obsolete", []byte("bye"))
+		writeReg(tw, "big_comp.bin", compBig)
+		writeReg(tw, "hl1", l0Frag)
 		assert.NoError(t, tw.WriteHeader(&tar.Header{Name: "hl2", Typeflag: tar.TypeLink, Linkname: "hl1", Mode: 0o644, ModTime: mtime}))
-		writeReg("lower_dir/item", []byte("inside-lower-dir"))
+		writeReg(tw, "lower_dir/item", []byte("inside-lower-dir"))
 	})
 
 	l1 := buildTarBytes(t, func(tw *tar.Writer) {
-		writeReg := func(name string, body []byte) {
-			assert.NoError(t, tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body)), ModTime: mtime}))
-			_, err := tw.Write(body)
-			assert.NoError(t, err)
-		}
 		// Write into canonical `usr/bin/` (accessible through lower `bin -> usr/bin`)
 		// and white out `obsolete`, matching real OCI overlayfs diffs.
-		writeReg("usr/bin/upper_tool", l1Frag)
-		writeReg("usr/bin/.wh.obsolete", nil)
-		writeReg("big_rand.bin", randBig)
+		writeReg(tw, "usr/bin/upper_tool", l1Frag)
+		writeReg(tw, "usr/bin/.wh.obsolete", nil)
+		writeReg(tw, "big_rand.bin", randBig)
 	})
 
 	l2 := buildTarBytes(t, func(tw *tar.Writer) {
-		assert.NoError(t, tw.WriteHeader(&tar.Header{Name: "layer2_frag.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(l2Frag)), ModTime: mtime}))
-		_, err := tw.Write(l2Frag)
-		assert.NoError(t, err)
+		writeReg(tw, "layer2_frag.txt", l2Frag)
 	})
 
 	for _, lower := range overlayLowers {
@@ -106,7 +93,7 @@ func TestMergedMultiLayerOverlay(t *testing.T) {
 			}
 			var blobs []string
 			for i, data := range [][]byte{l0, l1, l2} {
-				b, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, "l"+string(rune('0'+i))+".boot"), bytes.NewReader(data), layout)
+				b, _ := fixture.BuildTar(t, blobDir, filepath.Join(work, fmt.Sprintf("l%d.boot", i)), bytes.NewReader(data), layout)
 				blobs = append(blobs, b)
 			}
 			mergedBoot := filepath.Join(work, "merged.boot")
@@ -230,7 +217,6 @@ func TestMergedMultiLayerOverlay(t *testing.T) {
 // xattrs on the upperdir all succeed.
 func TestFUSENoXattrWithOverlay(t *testing.T) {
 	t.Parallel()
-	fuseLower := overlayLower{name: "FUSE", adapter: mount.FUSE{}, hasUUID: false}
 	fuseLower.require(t)
 
 	_, lowerDir := fuseLower.build(t, "fuse_noxattr", func(src string) {
@@ -239,21 +225,17 @@ func TestFUSENoXattrWithOverlay(t *testing.T) {
 		}
 	})
 
-	// Directly on FUSE mount: listxattr returns empty (matching kernel EROFS),
-	// while getxattr keeps the zero-round-trip ENOSYS/EOPNOTSUPP fast path.
 	n, lerr := unix.Llistxattr(filepath.Join(lowerDir, "plain.txt"), nil)
 	assert.NoError(t, lerr)
-	assert.Equal(t, 0, n)
+	assert.Zero(t, n)
 	_, gerr := unix.Lgetxattr(filepath.Join(lowerDir, "plain.txt"), "user.missing", nil)
 	assert.ErrorIs(t, gerr, unix.EOPNOTSUPP)
 
-	// Under OverlayFS: lower-only listxattr returns empty, and copy-up + newly
-	// set xattrs on upperdir must succeed.
 	ov := mountOverlayWith(t, []string{lowerDir}, "ext4", "index=off")
 	p := filepath.Join(ov.merged, "plain.txt")
 	n, lerr = unix.Llistxattr(p, nil)
 	assert.NoError(t, lerr)
-	assert.Equal(t, 0, n)
+	assert.Zero(t, n)
 	got, err := os.ReadFile(p)
 	assert.NoError(t, err)
 	assert.Equal(t, "no-xattrs-here", string(got))

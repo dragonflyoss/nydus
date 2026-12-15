@@ -275,7 +275,7 @@ func TestRewriteNydusManifestAnnotations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cs := mockStore(t)
 			manifest := mockNydusManifest(t, cs)
-			desc, err := rewriteNydusManifestAnnotations(context.Background(), &mockContentStore{Store: cs, failAt: tc.failAt}, manifest, mockManifestAnnotations)
+			desc, err := handleUnchangedManifest(context.Background(), &mockContentStore{Store: cs, failAt: tc.failAt}, manifest, mockManifestAnnotations)
 
 			tc.expect(t, cs, manifest, desc, err)
 		})

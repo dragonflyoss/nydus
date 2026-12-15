@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -183,7 +184,7 @@ func TestConvertDuplicateAndZeroDataLayersPipeline(t *testing.T) {
 
 		for _, hidden := range []string{".wh.nonexistent", "dir/.wh.reborn"} {
 			_, herr := os.Lstat(filepath.Join(root, hidden))
-			assert.True(t, os.IsNotExist(herr), "whiteout %s must not be exposed", hidden)
+			assert.ErrorIs(t, herr, os.ErrNotExist, "whiteout %s must not be exposed", hidden)
 		}
 	}
 
@@ -290,7 +291,7 @@ func TestConvertDuplicateAndZeroDataLayersPipeline(t *testing.T) {
 			sidecarCount := 0
 			for {
 				h, herr := tr.Next()
-				if herr == io.EOF {
+				if errors.Is(herr, io.EOF) {
 					break
 				}
 				if !assert.NoError(t, herr) {
@@ -304,10 +305,7 @@ func TestConvertDuplicateAndZeroDataLayersPipeline(t *testing.T) {
 				_, _ = io.Copy(io.Discard, tr)
 			}
 			// Drain trailing tar EOF padding so bootHash covers every uncompressed byte.
-			if !assert.NoError(t, func() error {
-				_, derr := io.Copy(io.Discard, bootStream)
-				return derr
-			}()) {
+			if _, derr := io.Copy(io.Discard, bootStream); !assert.NoError(t, derr) {
 				t.FailNow()
 			}
 			bootDiffID := v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(bootHash.Sum(nil))}
@@ -346,10 +344,7 @@ func TestConvertDuplicateAndZeroDataLayersPipeline(t *testing.T) {
 			if tc.checkEROFS {
 				t.Run("KernelEROFS", func(t *testing.T) {
 					mount.MustHaveEROFS(t, fixture.MustLayout(t, "erofs-lz4"))
-					devices := make([]string, len(tags))
-					for i, tag := range tags {
-						devices[i] = filepath.Join(img.BlobDir, tag)
-					}
+					devices := mount.DeviceFiles(t, img.Bootstrap, img.BlobDir, "")
 					mnt := filepath.Join(env.WorkDir(t), "erofs-mnt")
 					mount.EROFS(t, mnt, img.Bootstrap, devices)
 					verifyMounted(t, mnt)

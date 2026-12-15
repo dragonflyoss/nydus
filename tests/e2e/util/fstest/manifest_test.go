@@ -56,7 +56,7 @@ func TestVerifyMountLargeFileContentMismatch(t *testing.T) {
 	)
 	mtime := time.Unix(1700000000, 0)
 
-	writeLarge := func(dir string, tailByte byte) string {
+	writeLarge := func(dir string, tailByte byte) {
 		path := filepath.Join(dir, "large.bin")
 		f, err := os.Create(path)
 		if !assert.NoError(t, err) {
@@ -87,8 +87,6 @@ func TestVerifyMountLargeFileContentMismatch(t *testing.T) {
 		if !assert.NoError(t, os.Chtimes(path, mtime, mtime)) {
 			t.FailNow()
 		}
-
-		return path
 	}
 
 	wantDir := t.TempDir()

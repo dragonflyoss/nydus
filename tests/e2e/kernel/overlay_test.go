@@ -149,9 +149,25 @@ type overlayLower struct {
 	hasUUID bool
 }
 
-var overlayLowers = []overlayLower{
-	{name: "EROFS", adapter: mount.Kernel{}, hasUUID: true},
-	{name: "FUSE", adapter: mount.FUSE{}, hasUUID: false},
+var (
+	fuseLower = overlayLower{name: "FUSE", adapter: mount.FUSE{}, hasUUID: false}
+
+	overlayLowers = []overlayLower{
+		{name: "EROFS", adapter: mount.Kernel{}, hasUUID: true},
+		fuseLower,
+	}
+)
+
+func bigTestPayloads(seed uint32) (compBig, randBig []byte) {
+	compBig = make([]byte, 192*1024)
+	for i := range compBig {
+		compBig[i] = byte('A' + (i/4096)%26)
+	}
+	randBig = make([]byte, 192*1024)
+	for i := range randBig {
+		randBig[i] = byte((uint32(i)*2654435761 + seed) >> 11)
+	}
+	return compBig, randBig
 }
 
 func (l overlayLower) require(t testing.TB) {

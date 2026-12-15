@@ -7,7 +7,6 @@ import (
 	"math/rand/v2"
 	"os"
 	"path"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -36,15 +35,8 @@ var randomMergeLayouts = []fixture.Layout{
 }
 
 // TestRandomMultiLayerMerge performs differential testing across randomly
-// generated 3..6 layer OCI tar stacks: containerd's overlayfs snapshotter
-// unpack path (OverlayConvertWhiteout + WithParents mounted via Linux
-// overlayfs, i.e. overlayOracle) is the oracle, and nydus build+merge
-// mounted via EROFS and FUSE must match it entry for entry in every layout,
-// including implicit parent directories, late explicit directory headers,
-// setgid and POSIX default/access ACL inheritance, directory xattr
-// replacement, whiteouts and opaque markers of any entry type, intra-layer
-// (including cross-directory) hardlinks, extended owners and timestamps,
-// empty layers, and type flip-flops.
+// generated 3..6 layer OCI tar stacks against containerd's overlayfs unpack
+// oracle across every supported layout.
 func TestRandomMultiLayerMerge(t *testing.T) {
 	t.Parallel()
 	env.MustHaveRoot(t)
@@ -96,57 +88,15 @@ func TestRandomMultiLayerMerge(t *testing.T) {
 			for _, layout := range randomMergeLayouts {
 				t.Run(layout.Name, func(t *testing.T) {
 					t.Parallel()
-					work := env.WorkDir(t)
-					blobDir := filepath.Join(work, "blobs")
-					if !assert.NoError(t, os.MkdirAll(blobDir, 0o755)) {
-						t.FailNow()
-					}
-					blobs := make([]string, 0, len(layers))
-					for i, layer := range layers {
-						layerDir := filepath.Join(work, fmt.Sprintf("l%d-blobs", i))
-						if !assert.NoError(t, os.MkdirAll(layerDir, 0o755)) {
-							t.FailNow()
-						}
-						boot := filepath.Join(work, fmt.Sprintf("l%d.boot", i))
-						layerBlob, _ := fixture.BuildTar(t, layerDir, boot, bytes.NewReader(layer), layout)
-						dstBlob := filepath.Join(blobDir, filepath.Base(layerBlob))
-						if _, err := os.Stat(dstBlob); os.IsNotExist(err) {
-							if !assert.NoError(t, os.Link(layerBlob, dstBlob)) {
-								t.FailNow()
-							}
-							if meta := layerBlob + ".blob.meta"; fileExists(meta) {
-								if !assert.NoError(t, os.Link(meta, dstBlob+".blob.meta")) {
-									t.FailNow()
-								}
-							}
-						}
-						blobs = append(blobs, dstBlob)
-					}
-
-					mergedBoot := filepath.Join(work, "merged.boot")
-					env.Run(t, env.Nydus(t), append([]string{"merge", "--bootstrap", mergedBoot}, blobs...)...)
-
-					img := fixture.Image{
-						Layout:    layout,
-						Bootstrap: mergedBoot,
-						BlobDir:   blobDir,
-						Blobs:     blobs,
-						Merged:    true,
-					}
-					// OverlayFS reports the read-only lower layer's st_nlink
-					// when an upper layer deletes or replaces one link of a
-					// lower hardlink group, while CompareTree still verifies
-					// hardlink inode identity (Link) on every surviving group.
+					img := buildMergedImage(t, env.WorkDir(t), layout, layers)
+					// OverlayFS keeps the lower layer's st_nlink when an upper
+					// layer deletes one link of a lower hardlink group, while
+					// CompareTree still verifies hardlink inode identity.
 					verifyMergedTree(t, img, ref, exempt, false)
 				})
 			}
 		})
 	}
-}
-
-func fileExists(p string) bool {
-	_, err := os.Stat(p)
-	return err == nil
 }
 
 type simKind int
@@ -155,7 +105,7 @@ const (
 	simDir simKind = iota
 	simFile
 	simSymlink
-	simFifo
+	simFIFO
 )
 
 type simNode struct {
@@ -619,7 +569,7 @@ func generateRandomLayerStack(t *testing.T, rng *rand.Rand) [][]byte {
 					seenPaths[fullPath] = true
 				}
 			case 4: // FIFO
-				parent.children[base] = &simNode{kind: simFifo}
+				parent.children[base] = &simNode{kind: simFIFO}
 				entries = append(entries, withTime(tarEntry{
 					hdr: tar.Header{Name: fullPath, Typeflag: tar.TypeFifo, Mode: 0o644, Uid: ids[rng.IntN(len(ids))], Gid: ids[rng.IntN(len(ids))], ModTime: mtime},
 				}, mtime))
