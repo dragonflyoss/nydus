@@ -163,7 +163,7 @@ requests by itself; nothing is called from `ci.yml`.
 | `E2E Test With Compatibility / Test` | Historical and current images read by the current and the released reader |
 | `E2E Test With Snapshotter / Build`, `test (*)` | nydus-snapshotter behind containerd 1.6 and 2.x on the runner's systemd |
 | `codecov/project/rust`, `codecov/project/go` | Codecov's union of every flag for the commit; each fails below 90% |
-| `codecov/project/snapshotter` | The same union for `nydus-snapshotter/`; fails when its coverage drops |
+| `codecov/project/snapshotter` | The same union for `nydus-snapshotter/`; fails below 85% |
 
 Checks follow the dragonfly workflows: single-word job names, and matrix jobs
 named `<job> (<matrix key>)`. Display labels do not
