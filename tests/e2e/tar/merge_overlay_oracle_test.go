@@ -387,7 +387,7 @@ func TestMergeMatchesOverlaySnapshotter(t *testing.T) {
 		},
 		{
 			// Single-layer tar build pre-inherits default ACLs for standalone
-			// mounts, but marks them with trusted.nydus.acl.inherited so merge
+			// mounts, but marks them with trusted.nydus.merge.acl.inherited so merge
 			// strips them and preserves L0 d/sub/'s copied-up default ACL when
 			// L1 sets a different default ACL on d/ and touches d/sub/f.
 			name: "UpperParentDefaultACLDoesNotOverrideLowerImplicitSubdirACL",

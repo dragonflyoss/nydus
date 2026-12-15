@@ -20,9 +20,9 @@ use nydus_format::erofs::{
     ErofsChunkAddr, XattrEntry, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS,
     EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT, EROFS_XATTR_INDEX_SECURITY, NYDUS_ACL_CLEAR_ACCESS,
     NYDUS_ACL_CLEAR_DEFAULT, NYDUS_ACL_INHERITED_ACCESS, NYDUS_ACL_INHERITED_DEFAULT,
-    NYDUS_XATTR_ACL_CLEAR, NYDUS_XATTR_ACL_INHERITED, NYDUS_XATTR_DIR_IMPLICIT,
-    NYDUS_XATTR_DIR_PROMOTED, NYDUS_XATTR_DIR_WHITEOUT, NYDUS_XATTR_GID_INHERIT,
-    NYDUS_XATTR_LINK_ORIGIN, NYDUS_XATTR_TAR_ORDER, NYDUS_XATTR_UID_INHERIT,
+    NYDUS_XATTR_MERGE_ACL_CLEAR, NYDUS_XATTR_MERGE_ACL_INHERITED, NYDUS_XATTR_MERGE_DIR_IMPLICIT,
+    NYDUS_XATTR_MERGE_DIR_PROMOTED, NYDUS_XATTR_MERGE_DIR_WHITEOUT, NYDUS_XATTR_MERGE_GID_INHERIT,
+    NYDUS_XATTR_MERGE_LINK_ORIGIN, NYDUS_XATTR_MERGE_TAR_ORDER, NYDUS_XATTR_MERGE_UID_INHERIT,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -129,7 +129,7 @@ impl TarNode {
 
     fn implicit_dir() -> Self {
         let mut dir = Self::root_dir();
-        dir.xattrs = vec![XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, b"1")].into();
+        dir.xattrs = vec![XattrEntry::new_nydus(NYDUS_XATTR_MERGE_DIR_IMPLICIT, b"1")].into();
         dir
     }
 
@@ -218,7 +218,7 @@ fn set_acl_inherited_mask(xattrs: &mut Vec<XattrEntry>, inherited: u8) {
     if inherited != 0 {
         xattrs.retain(|e| e.nydus_acl_inherited_mask().is_none());
         xattrs.push(XattrEntry::new_nydus(
-            NYDUS_XATTR_ACL_INHERITED,
+            NYDUS_XATTR_MERGE_ACL_INHERITED,
             [inherited],
         ));
     }
@@ -227,7 +227,7 @@ fn set_acl_inherited_mask(xattrs: &mut Vec<XattrEntry>, inherited: u8) {
 
 /// Applies Linux default ACL inheritance from `parent_default_acl` onto a
 /// newly created node's `xattrs`, recording which ACLs were synthesized in
-/// `trusted.nydus.acl.inherited` so `nydus merge` recomputes multi-layer
+/// `trusted.nydus.merge.acl.inherited` so `nydus merge` recomputes multi-layer
 /// inheritance without mistaking them for explicit tar xattrs.
 fn apply_inherited_acls_tar(
     xattrs: &mut Vec<XattrEntry>,
@@ -353,7 +353,7 @@ fn child_dir<'a>(
         if had_whiteout {
             child
                 .xattrs
-                .insert_sorted(XattrEntry::new_nydus(NYDUS_XATTR_DIR_WHITEOUT, b"1"));
+                .insert_sorted(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_DIR_WHITEOUT, b"1"));
         }
         created = true;
     }
@@ -365,7 +365,7 @@ fn child_dir<'a>(
 /// values (matching containerd's `lsetxattr`-then-`lchmod(mode)` order so
 /// single-layer builds mounted directly match `archive.Apply`), and encodes
 /// explicit ACL clears (empty values) and folded minimal 3-entry access ACLs
-/// in `trusted.nydus.acl.clear` so `nydus merge` removes any copied-up or
+/// in `trusted.nydus.merge.acl.clear` so `nydus merge` removes any copied-up or
 /// inherited ACLs.
 fn erofs_xattrs(xattrs: norm::Xattrs, mode: u16) -> Vec<XattrEntry> {
     let mut entries = Vec::with_capacity(xattrs.len());
@@ -399,7 +399,10 @@ fn erofs_xattrs(xattrs: norm::Xattrs, mode: u16) -> Vec<XattrEntry> {
         }
     }
     if acl_clear != 0 {
-        entries.push(XattrEntry::new_nydus(NYDUS_XATTR_ACL_CLEAR, [acl_clear]));
+        entries.push(XattrEntry::new_nydus(
+            NYDUS_XATTR_MERGE_ACL_CLEAR,
+            [acl_clear],
+        ));
     }
     XattrEntry::sort_entries(&mut entries);
     entries
@@ -464,11 +467,13 @@ fn fixup_links(
             if let Some((origin_parent, origin_seq)) = groups.origin.get(&group) {
                 if live_origins.contains(&group) {
                     let encoded = origin_parent.join(&b'/');
-                    node.xattrs
-                        .insert_sorted(XattrEntry::new_nydus(NYDUS_XATTR_LINK_ORIGIN, encoded));
+                    node.xattrs.insert_sorted(XattrEntry::new_nydus(
+                        NYDUS_XATTR_MERGE_LINK_ORIGIN,
+                        encoded,
+                    ));
                     if let Some(seq) = origin_seq {
                         node.xattrs.insert_sorted(XattrEntry::new_nydus(
-                            NYDUS_XATTR_TAR_ORDER,
+                            NYDUS_XATTR_MERGE_TAR_ORDER,
                             seq.to_le_bytes(),
                         ));
                     }
@@ -504,7 +509,7 @@ fn clear_singleton_link_groups(node: &mut TarNode) {
 /// Tracks member arrival sequence numbers during `build_tar_layer_tree`
 /// without growing `TarNode` past its 64-byte cache-line budget.
 ///
-/// Only stamps `trusted.nydus.tar.order` onto inodes when a directory was
+/// Only stamps `trusted.nydus.merge.tar.order` onto inodes when a directory was
 /// initially created implicitly for earlier descendants and later promoted by
 /// an explicit `Kind::Dir` header in the same layer, so `nydus merge` knows
 /// whether a child arrived before or after the parent's `setgid`/ACL/explicit
@@ -583,7 +588,7 @@ impl TarOrderTracker {
                     .or_else(|| self.orders.get(cur_path).copied());
                 if let Some(seq) = seq {
                     child.xattrs.insert_sorted(XattrEntry::new_nydus(
-                        NYDUS_XATTR_TAR_ORDER,
+                        NYDUS_XATTR_MERGE_TAR_ORDER,
                         seq.to_le_bytes(),
                     ));
                 }
@@ -759,11 +764,11 @@ fn apply_member<W: Write>(
     if !matches!(kind, Kind::ImplicitDir | Kind::Restamp | Kind::Link(_)) {
         let mut added = false;
         if inherit_uid {
-            xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_UID_INHERIT, b"1"));
+            xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_UID_INHERIT, b"1"));
             added = true;
         }
         if inherit_gid {
-            xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_GID_INHERIT, b"1"));
+            xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_GID_INHERIT, b"1"));
             added = true;
         }
         if added {
@@ -813,9 +818,10 @@ fn apply_member<W: Write>(
                         .iter()
                         .any(XattrEntry::is_nydus_dir_whiteout)
                     {
-                        existing
-                            .xattrs
-                            .insert_sorted(XattrEntry::new_nydus(NYDUS_XATTR_DIR_WHITEOUT, b"1"));
+                        existing.xattrs.insert_sorted(XattrEntry::new_nydus(
+                            NYDUS_XATTR_MERGE_DIR_WHITEOUT,
+                            b"1",
+                        ));
                     }
                 }
                 _ => {
@@ -875,15 +881,15 @@ fn apply_member<W: Write>(
                 preserve_inherited_dir_acls_tar(&mut xattrs, &prev, mode);
             }
             if preserve_whiteout {
-                xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_DIR_WHITEOUT, b"1"));
+                xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_DIR_WHITEOUT, b"1"));
             }
             if is_implicit {
-                xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, b"1"));
+                xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_DIR_IMPLICIT, b"1"));
                 order_tracker.record_implicit(&path, seq);
             } else if was_implicit_or_promoted {
                 let implicit_seq = order_tracker.record_promoted(&path, seq);
                 xattrs.push(XattrEntry::new_nydus(
-                    NYDUS_XATTR_DIR_PROMOTED,
+                    NYDUS_XATTR_MERGE_DIR_PROMOTED,
                     implicit_seq.to_le_bytes(),
                 ));
             } else {
@@ -1015,7 +1021,7 @@ fn apply_member<W: Write>(
                     .filter(|x| x.nydus_acl_clear_mask().is_none()),
             );
             if inherit_gid {
-                target_xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_GID_INHERIT, b"1"));
+                target_xattrs.push(XattrEntry::new_nydus(NYDUS_XATTR_MERGE_GID_INHERIT, b"1"));
             }
             if !matches!(target.data, TarNodeData::Symlink(_))
                 && norm::chmod_access_acl_xattrs(&mut target_xattrs, target.mode)
@@ -1025,7 +1031,7 @@ fn apply_member<W: Write>(
             }
             if merged_acl_clear != 0 {
                 target_xattrs.push(XattrEntry::new_nydus(
-                    NYDUS_XATTR_ACL_CLEAR,
+                    NYDUS_XATTR_MERGE_ACL_CLEAR,
                     [merged_acl_clear],
                 ));
             }

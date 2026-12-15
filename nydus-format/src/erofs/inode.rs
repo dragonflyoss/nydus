@@ -7,11 +7,11 @@ use crate::erofs::{
     EROFS_I_DATALAYOUT_BIT, EROFS_I_VERSION_BIT, EROFS_XATTR_ENTRY_HEADER_SIZE,
     EROFS_XATTR_IBODY_HEADER_SIZE, EROFS_XATTR_INDEX_LUSTRE, EROFS_XATTR_INDEX_POSIX_ACL_ACCESS,
     EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT, EROFS_XATTR_INDEX_SECURITY, EROFS_XATTR_INDEX_TRUSTED,
-    EROFS_XATTR_INDEX_USER, NYDUS_XATTR_ACL_CLEAR, NYDUS_XATTR_ACL_INHERITED,
-    NYDUS_XATTR_DIR_IMPLICIT, NYDUS_XATTR_DIR_PROMOTED, NYDUS_XATTR_DIR_WHITEOUT,
-    NYDUS_XATTR_GID_INHERIT, NYDUS_XATTR_LINK_ORIGIN, NYDUS_XATTR_NO_XATTR,
-    NYDUS_XATTR_PREFETCH_BLOBS, NYDUS_XATTR_SUFFIX_PREFIX, NYDUS_XATTR_TAR_ORDER,
-    NYDUS_XATTR_UID_INHERIT,
+    EROFS_XATTR_INDEX_USER, NYDUS_XATTR_MERGE_ACL_CLEAR, NYDUS_XATTR_MERGE_ACL_INHERITED,
+    NYDUS_XATTR_MERGE_DIR_IMPLICIT, NYDUS_XATTR_MERGE_DIR_PROMOTED, NYDUS_XATTR_MERGE_DIR_WHITEOUT,
+    NYDUS_XATTR_MERGE_GID_INHERIT, NYDUS_XATTR_MERGE_LINK_ORIGIN, NYDUS_XATTR_MERGE_PREFIX,
+    NYDUS_XATTR_MERGE_TAR_ORDER, NYDUS_XATTR_MERGE_UID_INHERIT, NYDUS_XATTR_NO_XATTR,
+    NYDUS_XATTR_PREFETCH_BLOBS, NYDUS_XATTR_SUFFIX_PREFIX,
 };
 use crate::error::{Error, Result};
 use crate::utils::bytes::{
@@ -755,17 +755,17 @@ impl XattrEntry {
     }
 
     /// Whether the entry is the implicit-directory marker
-    /// (`trusted.nydus.dir.implicit`).
+    /// (`trusted.nydus.merge.dir.implicit`).
     pub fn is_nydus_dir_implicit(&self) -> bool {
-        self.nydus_key() == Some(NYDUS_XATTR_DIR_IMPLICIT)
+        self.nydus_key() == Some(NYDUS_XATTR_MERGE_DIR_IMPLICIT)
     }
 
     /// If the entry marks an explicit directory promoted from an implicit
-    /// directory created earlier in the same layer (`trusted.nydus.dir.promoted`
-    /// = 4-byte LE implicit creation order), returns that implicit creation
-    /// order.
+    /// directory created earlier in the same layer
+    /// (`trusted.nydus.merge.dir.promoted` = 4-byte LE implicit creation
+    /// order), returns that implicit creation order.
     pub fn nydus_dir_promoted_order(&self) -> Option<u32> {
-        if self.nydus_key() == Some(NYDUS_XATTR_DIR_PROMOTED) && self.value.len() == 4 {
+        if self.nydus_key() == Some(NYDUS_XATTR_MERGE_DIR_PROMOTED) && self.value.len() == 4 {
             Some(u32::from_le_bytes(self.value[0..4].try_into().ok()?))
         } else {
             None
@@ -773,19 +773,19 @@ impl XattrEntry {
     }
 
     /// Whether the entry marks a whiteout-named implicit directory that also
-    /// carries an OCI whiteout/opaque event (`trusted.nydus.dir.whiteout`).
+    /// carries an OCI whiteout/opaque event (`trusted.nydus.merge.dir.whiteout`).
     pub fn is_nydus_dir_whiteout(&self) -> bool {
-        self.nydus_key() == Some(NYDUS_XATTR_DIR_WHITEOUT)
+        self.nydus_key() == Some(NYDUS_XATTR_MERGE_DIR_WHITEOUT)
     }
 
     /// Whether the entry is the per-layer tar arrival order marker
-    /// (`trusted.nydus.tar.order`).
+    /// (`trusted.nydus.merge.tar.order`).
     pub fn is_nydus_tar_order(&self) -> bool {
-        self.nydus_key() == Some(NYDUS_XATTR_TAR_ORDER)
+        self.nydus_key() == Some(NYDUS_XATTR_MERGE_TAR_ORDER)
     }
 
     /// If the entry is the per-layer tar arrival order marker
-    /// (`trusted.nydus.tar.order`), returns its 32-bit little-endian order.
+    /// (`trusted.nydus.merge.tar.order`), returns its 32-bit little-endian order.
     pub fn nydus_tar_order(&self) -> Option<u32> {
         self.is_nydus_tar_order()
             .then(|| {
@@ -799,57 +799,51 @@ impl XattrEntry {
     }
 
     /// Whether the entry is the cross-directory hardlink creation parent
-    /// marker (`trusted.nydus.link.origin`).
+    /// marker (`trusted.nydus.merge.link.origin`).
     pub fn is_nydus_link_origin(&self) -> bool {
-        self.nydus_key() == Some(NYDUS_XATTR_LINK_ORIGIN)
+        self.nydus_key() == Some(NYDUS_XATTR_MERGE_LINK_ORIGIN)
     }
 
     /// If the entry is the cross-directory hardlink creation parent marker
-    /// (`trusted.nydus.link.origin`), returns the encoded parent path bytes.
+    /// (`trusted.nydus.merge.link.origin`), returns the encoded parent path bytes.
     pub fn nydus_link_origin(&self) -> Option<&[u8]> {
         self.is_nydus_link_origin().then_some(self.value.as_slice())
     }
 
     /// If the entry is the explicit POSIX ACL clear marker
-    /// (`trusted.nydus.acl.clear`), returns its 1-byte bitmask.
+    /// (`trusted.nydus.merge.acl.clear`), returns its 1-byte bitmask.
     pub fn nydus_acl_clear_mask(&self) -> Option<u8> {
-        (self.nydus_key() == Some(NYDUS_XATTR_ACL_CLEAR) && self.value.len() == 1)
+        (self.nydus_key() == Some(NYDUS_XATTR_MERGE_ACL_CLEAR) && self.value.len() == 1)
             .then(|| self.value[0])
     }
 
     /// If the entry marks POSIX ACLs synthesized via same-layer default ACL
-    /// inheritance (`trusted.nydus.acl.inherited`), returns its 1-byte bitmask.
+    /// inheritance (`trusted.nydus.merge.acl.inherited`), returns its 1-byte bitmask.
     pub fn nydus_acl_inherited_mask(&self) -> Option<u8> {
-        (self.nydus_key() == Some(NYDUS_XATTR_ACL_INHERITED) && self.value.len() == 1)
+        (self.nydus_key() == Some(NYDUS_XATTR_MERGE_ACL_INHERITED) && self.value.len() == 1)
             .then(|| self.value[0])
     }
 
     /// Whether the entry marks a promoted directory whose tar UID was `-1`
     /// (`lchown` keeps the owner copied up by `mkparent` in `nydus merge`)
-    /// (`trusted.nydus.uid.inherit`).
+    /// (`trusted.nydus.merge.uid.inherit`).
     pub fn is_nydus_uid_inherit(&self) -> bool {
-        self.nydus_key() == Some(NYDUS_XATTR_UID_INHERIT)
+        self.nydus_key() == Some(NYDUS_XATTR_MERGE_UID_INHERIT)
     }
 
     /// Whether the entry marks an inode whose tar GID was `-1` (keep creation
     /// group, inheriting from a cross-layer `setgid` parent directory or
-    /// copied-up directory in `nydus merge`) (`trusted.nydus.gid.inherit`).
+    /// copied-up directory in `nydus merge`) (`trusted.nydus.merge.gid.inherit`).
     pub fn is_nydus_gid_inherit(&self) -> bool {
-        self.nydus_key() == Some(NYDUS_XATTR_GID_INHERIT)
+        self.nydus_key() == Some(NYDUS_XATTR_MERGE_GID_INHERIT)
     }
 
-    /// Whether the entry is an internal per-layer merge hint written by
-    /// `nydus build --source-type tar` and stripped by `nydus merge`.
+    /// Whether the entry is an internal per-layer merge hint
+    /// (`trusted.nydus.merge.*`) written by `nydus build --source-type tar`
+    /// and stripped by `nydus merge`.
     pub fn is_nydus_merge_internal(&self) -> bool {
-        self.nydus_key() == Some(NYDUS_XATTR_DIR_IMPLICIT)
-            || self.nydus_key() == Some(NYDUS_XATTR_DIR_PROMOTED)
-            || self.is_nydus_dir_whiteout()
-            || self.is_nydus_tar_order()
-            || self.is_nydus_link_origin()
-            || self.nydus_key() == Some(NYDUS_XATTR_ACL_CLEAR)
-            || self.nydus_key() == Some(NYDUS_XATTR_ACL_INHERITED)
-            || self.is_nydus_uid_inherit()
-            || self.is_nydus_gid_inherit()
+        self.nydus_key()
+            .is_some_and(|key| key.starts_with(NYDUS_XATTR_MERGE_PREFIX))
     }
 }
 
@@ -1159,7 +1153,14 @@ mod tests {
                 false,
             ),
             (b"trusted.nydus.no_xattr", true, false, true, false),
-            (b"trusted.nydus.dir.implicit", true, false, false, true),
+            (
+                b"trusted.nydus.merge.dir.implicit",
+                true,
+                false,
+                false,
+                true,
+            ),
+            (b"trusted.nydus.dir.implicit", true, false, false, false),
             (b"trusted.nydus.other", true, false, false, false),
             (b"trusted.nydus.", true, false, false, false),
             (
@@ -1182,66 +1183,81 @@ mod tests {
             assert_eq!(entry.is_nydus_dir_implicit(), dir_implicit, "{name:?}");
         }
 
-        let marker = XattrEntry::new_nydus(NYDUS_XATTR_DIR_IMPLICIT, b"1");
+        let marker = XattrEntry::new_nydus(NYDUS_XATTR_MERGE_DIR_IMPLICIT, b"1");
         assert!(marker.is_nydus());
         assert!(marker.is_nydus_dir_implicit());
         assert!(marker.is_nydus_merge_internal());
-        assert_eq!(marker.name(), b"trusted.nydus.dir.implicit");
+        assert_eq!(marker.name(), b"trusted.nydus.merge.dir.implicit");
         assert_eq!(marker.value, b"1");
 
-        let promoted = XattrEntry::new_nydus(NYDUS_XATTR_DIR_PROMOTED, 9u32.to_le_bytes());
+        let promoted = XattrEntry::new_nydus(NYDUS_XATTR_MERGE_DIR_PROMOTED, 9u32.to_le_bytes());
         assert!(promoted.is_nydus());
         assert!(!promoted.is_nydus_dir_implicit());
         assert_eq!(promoted.nydus_dir_promoted_order(), Some(9));
         assert!(promoted.is_nydus_merge_internal());
-        assert_eq!(promoted.name(), b"trusted.nydus.dir.promoted");
+        assert_eq!(promoted.name(), b"trusted.nydus.merge.dir.promoted");
 
-        let dir_wh = XattrEntry::new_nydus(NYDUS_XATTR_DIR_WHITEOUT, b"1");
+        let dir_wh = XattrEntry::new_nydus(NYDUS_XATTR_MERGE_DIR_WHITEOUT, b"1");
         assert!(dir_wh.is_nydus());
         assert!(dir_wh.is_nydus_dir_whiteout());
         assert!(dir_wh.is_nydus_merge_internal());
-        assert_eq!(dir_wh.name(), b"trusted.nydus.dir.whiteout");
+        assert_eq!(dir_wh.name(), b"trusted.nydus.merge.dir.whiteout");
 
-        let order = XattrEntry::new_nydus(NYDUS_XATTR_TAR_ORDER, 7u32.to_le_bytes());
+        let order = XattrEntry::new_nydus(NYDUS_XATTR_MERGE_TAR_ORDER, 7u32.to_le_bytes());
         assert!(order.is_nydus());
         assert!(order.is_nydus_tar_order());
         assert!(order.is_nydus_merge_internal());
-        assert_eq!(order.name(), b"trusted.nydus.tar.order");
+        assert_eq!(order.name(), b"trusted.nydus.merge.tar.order");
         assert_eq!(order.value, 7u32.to_le_bytes());
 
-        let acl_clear = XattrEntry::new_nydus(NYDUS_XATTR_ACL_CLEAR, [0x03]);
+        let link_origin = XattrEntry::new_nydus(NYDUS_XATTR_MERGE_LINK_ORIGIN, b"a/b");
+        assert!(link_origin.is_nydus());
+        assert!(link_origin.is_nydus_link_origin());
+        assert!(link_origin.is_nydus_merge_internal());
+        assert_eq!(link_origin.nydus_link_origin(), Some(&b"a/b"[..]));
+        assert_eq!(link_origin.name(), b"trusted.nydus.merge.link.origin");
+
+        let acl_clear = XattrEntry::new_nydus(NYDUS_XATTR_MERGE_ACL_CLEAR, [0x03]);
         assert!(acl_clear.is_nydus());
         assert!(acl_clear.is_nydus_merge_internal());
         assert_eq!(acl_clear.nydus_acl_clear_mask(), Some(0x03));
-        assert_eq!(acl_clear.name(), b"trusted.nydus.acl.clear");
+        assert_eq!(acl_clear.name(), b"trusted.nydus.merge.acl.clear");
 
-        let acl_inherited = XattrEntry::new_nydus(NYDUS_XATTR_ACL_INHERITED, [0x03]);
+        let acl_inherited = XattrEntry::new_nydus(NYDUS_XATTR_MERGE_ACL_INHERITED, [0x03]);
         assert!(acl_inherited.is_nydus());
         assert!(acl_inherited.is_nydus_merge_internal());
         assert_eq!(acl_inherited.nydus_acl_inherited_mask(), Some(0x03));
-        assert_eq!(acl_inherited.name(), b"trusted.nydus.acl.inherited");
+        assert_eq!(acl_inherited.name(), b"trusted.nydus.merge.acl.inherited");
 
-        let uid_inherit = XattrEntry::new_nydus(NYDUS_XATTR_UID_INHERIT, b"1");
+        let uid_inherit = XattrEntry::new_nydus(NYDUS_XATTR_MERGE_UID_INHERIT, b"1");
         assert!(uid_inherit.is_nydus());
         assert!(uid_inherit.is_nydus_uid_inherit());
         assert!(uid_inherit.is_nydus_merge_internal());
-        assert_eq!(uid_inherit.name(), b"trusted.nydus.uid.inherit");
+        assert_eq!(uid_inherit.name(), b"trusted.nydus.merge.uid.inherit");
 
-        let gid_inherit = XattrEntry::new_nydus(NYDUS_XATTR_GID_INHERIT, b"1");
+        let gid_inherit = XattrEntry::new_nydus(NYDUS_XATTR_MERGE_GID_INHERIT, b"1");
         assert!(gid_inherit.is_nydus());
         assert!(gid_inherit.is_nydus_gid_inherit());
         assert!(gid_inherit.is_nydus_merge_internal());
-        assert_eq!(gid_inherit.name(), b"trusted.nydus.gid.inherit");
+        assert_eq!(gid_inherit.name(), b"trusted.nydus.merge.gid.inherit");
+
+        // Any future key under `trusted.nydus.merge.*` is recognized as a merge
+        // internal hint so older readers/mergers hide and strip it cleanly.
+        let future_merge = XattrEntry::new(b"trusted.nydus.merge.future", b"1".to_vec()).unwrap();
+        assert!(future_merge.is_nydus());
+        assert!(future_merge.is_nydus_merge_internal());
 
         let no_xattr = XattrEntry::new_nydus(NYDUS_XATTR_NO_XATTR, b"1");
         assert!(no_xattr.is_nydus());
         assert!(no_xattr.is_nydus_no_xattr());
+        assert!(!no_xattr.is_nydus_merge_internal());
         assert_eq!(no_xattr.name(), b"trusted.nydus.no_xattr");
         assert_eq!(no_xattr.value, b"1");
 
         let prefetch = XattrEntry::new_nydus(NYDUS_XATTR_PREFETCH_BLOBS, "1,2");
         assert!(prefetch.is_nydus());
         assert!(prefetch.is_nydus_prefetch_blobs());
+        assert!(!prefetch.is_nydus_merge_internal());
         assert_eq!(prefetch.name(), b"trusted.nydus.prefetch.blobs");
         assert_eq!(prefetch.value, b"1,2");
 

@@ -609,7 +609,7 @@ func generateRandomLayerStack(t *testing.T, rng *rand.Rand) [][]byte {
 					hdr: tar.Header{Name: fullPath, Typeflag: tar.TypeSymlink, Linkname: target, Mode: 0o777, Uid: ids[rng.IntN(len(ids))], Gid: ids[rng.IntN(len(ids))], ModTime: mtime},
 				}, mtime))
 				seenPaths[fullPath] = true
-			case 3: // Intra-layer hardlink (may span directories to stress link.origin ACLs)
+			case 3: // Intra-layer hardlink (may span directories to stress merge.link.origin ACLs)
 				if len(layerRegulars) > 0 {
 					linkTarget := layerRegulars[rng.IntN(len(layerRegulars))]
 					parent.children[base] = &simNode{kind: simFile}

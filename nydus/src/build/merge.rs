@@ -214,7 +214,7 @@ impl MergeLayer {
     }
 
     /// If `entry` is an implicit whiteout-named directory carrying
-    /// `trusted.nydus.dir.whiteout` (meaning the layer contained both a
+    /// `trusted.nydus.merge.dir.whiteout` (meaning the layer contained both a
     /// whiteout/opaque event and children under that name), returns the
     /// whiteout/opaque event it represents alongside the visible directory.
     fn dir_whiteout_event<'a>(
@@ -528,7 +528,7 @@ struct DirInheritancePoint {
 struct DirInheritanceTimeline(std::rc::Rc<[DirInheritancePoint]>);
 
 /// Per-layer internal merge hints decoded in a single pass from an inode's
-/// `trusted.nydus.*` xattrs.
+/// `trusted.nydus.merge.*` xattrs.
 #[derive(Default)]
 struct MergeXattrHints {
     tar_order: Option<u32>,
@@ -702,7 +702,7 @@ impl<'a> KWayNode<'a> {
 
     /// Resolves the active inheritance point (`setgid` group and POSIX default
     /// ACL) of `origin_comps` at `(target_layer, target_order)`. Used for
-    /// cross-directory hardlink inodes carrying `trusted.nydus.link.origin` so
+    /// cross-directory hardlink inodes carrying `trusted.nydus.merge.link.origin` so
     /// their inherited group and access ACL come from the directory where the
     /// inode was originally created regardless of DFS order (including root `/`
     /// when `origin_comps` is empty).
