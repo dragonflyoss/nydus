@@ -600,12 +600,7 @@ impl MergedDir {
     }
 
     #[cfg(test)]
-    pub(super) fn apply_raw(
-        &mut self,
-        entries: Vec<RawDirEntry>,
-        layer_index: usize,
-        spec: WhiteoutSpec,
-    ) {
+    fn apply_raw(&mut self, entries: Vec<RawDirEntry>, layer_index: usize, spec: WhiteoutSpec) {
         let mut opaque = false;
         let mut whited_out: HashSet<Vec<u8>> = HashSet::new();
         let mut regular = Vec::with_capacity(entries.len());
@@ -631,5 +626,170 @@ impl MergedDir {
 
         self.apply_partitioned(layer_index, opaque, &whited_out, regular, None)
             .expect("infallible without layer lookup");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nydus_format::erofs::EROFS_FT_REG_FILE;
+
+    use super::super::tree::LayerInode;
+    use super::*;
+
+    const OPAQUE: &str = ".wh..wh..opq";
+
+    fn entries(items: &[(&str, u8)]) -> Vec<RawDirEntry> {
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, (name, file_type))| RawDirEntry {
+                nid: i as u64 + 1,
+                file_type: *file_type,
+                name: name.as_bytes().to_vec(),
+            })
+            .collect()
+    }
+
+    fn merged_names(merged: &BTreeMap<Vec<u8>, LayerStack>) -> Vec<String> {
+        merged
+            .keys()
+            .map(|k| String::from_utf8_lossy(k).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn whiteout_semantics_follow_the_oci_rules() {
+        type Layers = &'static [&'static [(&'static str, u8)]];
+        let cases: [(&str, Layers, &[&str]); 4] = [
+            (
+                "opaque marker clears lower entries and is dropped",
+                &[
+                    &[("old.txt", EROFS_FT_REG_FILE), ("subdir", EROFS_FT_DIR)],
+                    &[(OPAQUE, EROFS_FT_REG_FILE), ("new.txt", EROFS_FT_REG_FILE)],
+                ],
+                &["new.txt"],
+            ),
+            (
+                "plain whiteout removes the lower entry and the marker",
+                &[
+                    &[("kept", EROFS_FT_REG_FILE), ("removed", EROFS_FT_REG_FILE)],
+                    &[(".wh.removed", EROFS_FT_REG_FILE)],
+                ],
+                &["kept"],
+            ),
+            (
+                "bottom layer whiteout markers are never emitted",
+                &[&[
+                    (".wh.lower-only", EROFS_FT_REG_FILE),
+                    (OPAQUE, EROFS_FT_REG_FILE),
+                    ("fresh", EROFS_FT_REG_FILE),
+                ]],
+                &["fresh"],
+            ),
+            (
+                "lower whiteout marker does not delete a later upper entry",
+                &[
+                    &[(".wh.recreated", EROFS_FT_REG_FILE)],
+                    &[("recreated", EROFS_FT_REG_FILE)],
+                ],
+                &["recreated"],
+            ),
+        ];
+
+        for (case, layers, expected) in cases {
+            let mut dir = MergedDir::default();
+            for (layer_index, layer) in layers.iter().enumerate() {
+                dir.apply_raw(entries(layer), layer_index, WhiteoutSpec::Oci);
+            }
+            let merged = dir.into_entries();
+            assert_eq!(merged_names(&merged), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn upper_whiteout_does_not_delete_same_layer_dotfile() {
+        let mut dir = MergedDir::default();
+        dir.apply_raw(
+            entries(&[(".dotfile", EROFS_FT_REG_FILE)]),
+            0,
+            WhiteoutSpec::Oci,
+        );
+        dir.apply_raw(
+            entries(&[
+                (".dotfile", EROFS_FT_REG_FILE),
+                (".wh..dotfile", EROFS_FT_REG_FILE),
+            ]),
+            1,
+            WhiteoutSpec::Oci,
+        );
+        let merged = dir.into_entries();
+        assert_eq!(merged_names(&merged), vec![".dotfile"]);
+        assert_eq!(
+            merged[b".dotfile".as_slice()].entries,
+            vec![LayerInode {
+                layer_index: 1,
+                nid: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn directories_stack_variants_and_files_shadow() {
+        let mut dir = MergedDir::default();
+        dir.apply_raw(
+            entries(&[("dir", EROFS_FT_DIR), ("file", EROFS_FT_REG_FILE)]),
+            0,
+            WhiteoutSpec::Oci,
+        );
+        dir.apply_raw(
+            entries(&[("dir", EROFS_FT_DIR), ("file", EROFS_FT_REG_FILE)]),
+            1,
+            WhiteoutSpec::Oci,
+        );
+        let merged = dir.into_entries();
+        let d = &merged[b"dir".as_slice()];
+        assert!(d.is_dir);
+        assert_eq!(
+            d.entries,
+            vec![
+                LayerInode {
+                    layer_index: 0,
+                    nid: 1
+                },
+                LayerInode {
+                    layer_index: 1,
+                    nid: 1
+                },
+            ]
+        );
+        let file = &merged[b"file".as_slice()];
+        assert_eq!(
+            file.entries,
+            vec![LayerInode {
+                layer_index: 1,
+                nid: 2
+            }]
+        );
+    }
+
+    #[test]
+    fn upper_file_replaces_lower_directory() {
+        let mut dir = MergedDir::default();
+        dir.apply_raw(entries(&[("path", EROFS_FT_DIR)]), 0, WhiteoutSpec::Oci);
+        dir.apply_raw(
+            entries(&[("path", EROFS_FT_REG_FILE)]),
+            1,
+            WhiteoutSpec::Oci,
+        );
+        let merged = dir.into_entries();
+        let node = &merged[b"path".as_slice()];
+        assert!(!node.is_dir);
+        assert_eq!(
+            node.entries,
+            vec![LayerInode {
+                layer_index: 1,
+                nid: 1
+            }]
+        );
     }
 }
