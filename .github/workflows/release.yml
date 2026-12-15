@@ -23,22 +23,34 @@ env:
 
 jobs:
   build-binaries:
-    name: Build binaries (${{ matrix.arch }})
+    name: Build binaries (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: amd64
-            runner: ubuntu-24.04
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            arch: amd64
+          - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: arm64
+          - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
+            arch: arm64
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+          cache-on-failure: true
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -46,10 +58,20 @@ jobs:
           toolchain: 1.88.0
           targets: ${{ matrix.target }}
 
-      - name: Setup Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install cross-compilation tools
+        uses: taiki-e/setup-cross-toolchain-action@0375eb1d01bea430aa3202965839a7092960a23b # v1.43.1
         with:
-          cache-on-failure: true
+          target: ${{ matrix.target }}
+
+      - name: Install cargo-deb
+        uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3.0.8
+        with:
+          tool: cargo-deb@2.10.0
+
+      - name: Install cargo-generate-rpm
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-generate-rpm@0.16.0
 
       - name: Install protoc
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
@@ -64,16 +86,7 @@ jobs:
             nydusify/go.sum
             nydus-snapshotter/go.sum
 
-      - name: Install musl toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools musl-dev pkg-config perl make file
-
       - name: Build nydus
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           cargo build --locked -p nydus --release \
             --target ${{ matrix.target }} \
@@ -95,26 +108,41 @@ jobs:
           GOARCH: ${{ matrix.arch }}
         run: make build-snapshotter VERSION="${RELEASE_TAG}"
 
-      - name: Package release tarball
-        run: |
-          mkdir nydus-static
-          cp target/${{ matrix.target }}/release/nydus nydusify/nydusify nydus-snapshotter/bin/nydus-snapshotter config/registry.example.yaml nydus-static/
-          for bin in nydus-static/nydus nydus-static/nydusify nydus-static/nydus-snapshotter; do
-            file "${bin}" | grep -Eq 'statically linked|static-pie linked'
-            "./${bin}" --help > /dev/null
-          done
-          tarball="nydus-static-${RELEASE_TAG}-linux-${{ matrix.arch }}.tgz"
-          tar cf - nydus-static | gzip > "${tarball}"
-          sha256sum "${tarball}" > "${tarball}.sha256sum"
-          echo "tarball=${tarball}" >> "${GITHUB_ENV}"
+      - name: Build DEB package
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo deb -p nydus --no-build --target "${TARGET}" --compress-type gzip --output "nydus-${RELEASE_TAG}-${TARGET}.deb"
 
-      - name: Upload release tarball
+      - name: Build RPM package
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo generate-rpm -p nydus --target "${TARGET}" --payload-compress none --output "nydus-${RELEASE_TAG}-${TARGET}.rpm"
+
+      - name: Build TAR package
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          dirname="nydus-${RELEASE_TAG}-${TARGET}"
+          mkdir "${dirname}"
+          cp "target/${TARGET}/release/nydus" nydusify/nydusify nydus-snapshotter/bin/nydus-snapshotter config/registry.example.yaml CONTRIBUTING.md LICENSE README.md "${dirname}/"
+          for bin in nydus nydusify nydus-snapshotter; do
+            if [[ "${TARGET}" == *-musl ]]; then
+              file "${dirname}/${bin}" | grep -Eq 'statically linked|static-pie linked'
+            fi
+            "./${dirname}/${bin}" --help > /dev/null
+          done
+          tar -czf "${dirname}.tar.gz" "${dirname}"
+          sha256sum "${dirname}.tar.gz" > "${dirname}.tar.gz.sha256sum"
+
+      - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: nydus-release-tarball-linux-${{ matrix.arch }}
+          name: release-${{ matrix.target }}
           path: |
-            ${{ env.tarball }}
-            ${{ env.tarball }}.sha256sum
+            nydus-*.deb
+            nydus-*.rpm
+            nydus-*.tar.gz
+            nydus-*.tar.gz.sha256sum
           if-no-files-found: error
 
   release:
@@ -125,12 +153,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download release tarballs
+      - name: Download release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: nydus-release-tarball-*
+          pattern: release-*
           merge-multiple: true
-          path: nydus-tarball
+          path: releases
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/')
@@ -140,11 +168,11 @@ jobs:
           body: |
             ## Downloads
 
-            - **GitHub**: see **Assets** below (`nydus`, `nydusify`, `nydus-snapshotter` static binaries)
+            - **GitHub**: see **Assets** below, `*-unknown-linux-musl` (static) and `*-unknown-linux-gnu` (glibc, built on Ubuntu 24.04)
             - **Mirror**: [npmmirror](https://registry.npmmirror.com/binary.html?path=nydus/${{ github.ref_name }}/) (synced within a few hours)
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') }}
-          files: nydus-tarball/*
+          files: releases/*
           fail_on_unmatched_files: true
 
       - name: Publish nightly release
@@ -154,7 +182,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release delete nightly --cleanup-tag --yes || true
-          gh release create nightly nydus-tarball/* --prerelease --target "$GITHUB_SHA" \
+          gh release create nightly releases/* --prerelease --target "$GITHUB_SHA" \
             --title "Nydus nightly" \
             --notes "Nightly build of ${GITHUB_REF_NAME} at ${GITHUB_SHA}. Not a stable release."
 

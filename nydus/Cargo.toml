@@ -121,3 +121,28 @@ base64 = { workspace = true }
 nydus-test-utils = { path = "../nydus-test-utils", features = ["fault-backend"] }
 serde_yaml = "0.9"
 tempfile = { workspace = true }
+
+[package.metadata.deb]
+maintainer = "Dragonfly <dragonfly-maintainers@googlegroups.com>"
+priority = "optional"
+section = "rust"
+assets = [
+  ["target/release/nydus", "usr/bin/nydus", "755"],
+  ["../nydusify/nydusify", "usr/bin/nydusify", "755"],
+  ["../nydus-snapshotter/bin/nydus-snapshotter", "usr/bin/nydus-snapshotter", "755"],
+  ["../config/registry.example.yaml", "usr/share/doc/nydus/registry.example.yaml", "644"],
+  ["../CONTRIBUTING.md", "usr/share/doc/nydus/CONTRIBUTING.md", "644"],
+  ["../LICENSE", "usr/share/doc/nydus/LICENSE", "644"],
+  ["../README.md", "usr/share/doc/nydus/README.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+  { source = "target/release/nydus", dest = "/usr/bin/nydus", mode = "755" },
+  { source = "../nydusify/nydusify", dest = "/usr/bin/nydusify", mode = "755" },
+  { source = "../nydus-snapshotter/bin/nydus-snapshotter", dest = "/usr/bin/nydus-snapshotter", mode = "755" },
+  { source = "../config/registry.example.yaml", dest = "/usr/share/doc/nydus/registry.example.yaml", mode = "644", doc = true },
+  { source = "../CONTRIBUTING.md", dest = "/usr/share/doc/nydus/CONTRIBUTING.md", mode = "644", doc = true },
+  { source = "../LICENSE", dest = "/usr/share/doc/nydus/LICENSE", mode = "644", doc = true },
+  { source = "../README.md", dest = "/usr/share/doc/nydus/README.md", mode = "644", doc = true },
+]
