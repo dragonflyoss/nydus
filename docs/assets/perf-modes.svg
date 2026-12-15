@@ -23,7 +23,7 @@
   <rect x="862" y="31" width="10" height="10" rx="2" fill="#1E3A8A"/>
   <text x="876" y="40" class="axis">+50ms RTT</text>
   <line x1="490" y1="70" x2="490" y2="348" stroke="#E2E8F0" stroke-width="1"/>
-  <text x="26" y="86" class="label-bold">Default (no optimize)</text>
+  <text x="26" y="86" class="label-bold">Default (no ondemand layer)</text>
   <line x1="130.0" y1="98" x2="130.0" y2="346" stroke="#F1F5F9" stroke-width="1"/>
   <text x="130.0" y="358" text-anchor="middle" class="axis">0s</text>
   <line x1="226.7" y1="98" x2="226.7" y2="346" stroke="#F1F5F9" stroke-width="1"/>
@@ -68,9 +68,9 @@
   <rect x="130" y="333" width="148.2" height="7.5" rx="2" fill="#1E3A8A"/>
   <text x="284.2" y="340" class="val-muted">4.60s</text>
   <text x="171.4" y="322.5" class="axis">1.10s</text>
-  <text x="516" y="86" class="label-bold">After nydus optimize (ondemand prefetch)</text>
-  <rect x="805.0" y="73.0" width="116.4" height="17" rx="8.5" fill="#D1FAE5"/>
-  <text x="863.2" y="85.0" text-anchor="middle" class="pill-text-green">up to 6.3x vs v2</text>
+  <text x="516" y="86" class="label-bold">With ondemand layer</text>
+  <rect x="665.0" y="73.0" width="116.4" height="17" rx="8.5" fill="#D1FAE5"/>
+  <text x="723.2" y="85.0" text-anchor="middle" class="pill-text-green">up to 6.3x vs v2</text>
   <line x1="608.0" y1="98" x2="608.0" y2="346" stroke="#F1F5F9" stroke-width="1"/>
   <text x="608.0" y="358" text-anchor="middle" class="axis">0.0s</text>
   <line x1="680.5" y1="98" x2="680.5" y2="346" stroke="#F1F5F9" stroke-width="1"/>

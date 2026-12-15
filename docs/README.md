@@ -1,7 +1,7 @@
 # Nydus documentation
 
 > [!NOTE]
-> These docs cover Nydus v3 (`main` branch). For Nydus v2 (RAFS v5/v6), see the [`master`](https://github.com/dragonflyoss/nydus/tree/master) branch.
+> Looking for Nydus v2 (RAFS)? See the [`master`](https://github.com/dragonflyoss/nydus/tree/master) branch.
 
 ## User guides
 
@@ -12,7 +12,7 @@ Task-oriented guides for installing, converting, mounting, and operating Nydus v
 | [Installation](guides/installation.md) | Release binaries, container image, and building from source |
 | [Image conversion](guides/image-conversion.md) | Convert OCI and Nydus images, verify rootfs equality, build local layers |
 | [Mounting and storage](guides/mounting.md) | FUSE mounts, storage config, Dragonfly P2P, and kernel EROFS modes |
-| [Optimization and preheat](guides/optimization.md) | Record access traces, build ondemand blobs, configure prefetch and preheat |
+| [Ondemand layer and preheat](guides/ondemand-layer.md) | Record access traces, build ondemand layers, configure prefetch and preheat |
 | [containerd snapshotter](guides/snapshotter.md) | Deploy with Helm on Kubernetes or systemd on standalone hosts |
 | [Hot upgrade and observability](guides/hot-upgrade.md) | Zero-downtime FUSE upgrades, health checks, and Prometheus metrics |
 | [Performance](guides/performance.md) | Full benchmark tables for cold start, deduplication, builds, read paths, and EBS cache disks |

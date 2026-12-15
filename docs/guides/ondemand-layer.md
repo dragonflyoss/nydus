@@ -1,12 +1,12 @@
-# Optimization and preheat
+# Ondemand layer and preheat
 
-During a cold start, scattered reads across layers cause many small network range requests. `nydus optimize` packs the hot chunk groups read during startup into one sequential "ondemand" blob so the runtime streams them in a single pass.
+During a cold start, scattered reads across layers cause many small network range requests. `nydus optimize` packs the hot chunk groups read during startup into one sequential ondemand layer so the runtime streams them in a single pass.
 
-## Optimize a registry image with `nydusify`
+## Build an ondemand layer for a registry image
 
-Record the access trace from a mount without prefetch, then build and push the optimized image.
+Record the access trace from a mount without prefetch, then build and push an image with the ondemand layer appended.
 
-1. Mount the unoptimized Nydus image (prefetch is off by default):
+1. Mount the Nydus image (prefetch is off by default):
 
    ```bash
    sudo nydusify mount \
@@ -24,29 +24,29 @@ Record the access trace from a mount without prefetch, then build and push the o
    curl --unix-socket /tmp/nydus-mnt/apiserver.sock http://localhost/trace > /tmp/trace.json
    ```
 
-4. Build and push the optimized image (no root required):
+4. Build and push the image with the ondemand layer (no root required):
 
    ```bash
    nydusify optimize \
      --trace-file /tmp/trace.json \
      --source localhost:5000/app:nydus \
-     --target localhost:5000/app:nydus-optimized \
+     --target localhost:5000/app:nydus-ondemand \
      --source-plain-http --target-plain-http
    ```
 
-   This reuses the original data layers, appends the compact ondemand blob, and rewrites the bootstrap so prefetch pulls the ondemand blob first.
+   This reuses the original data layers, appends the compact ondemand layer, and rewrites the bootstrap so prefetch pulls the ondemand layer first.
 
-5. Mount the optimized image with prefetch enabled:
+5. Mount the image with prefetch enabled:
 
    ```bash
    sudo nydusify mount \
-     --target localhost:5000/app:nydus-optimized \
+     --target localhost:5000/app:nydus-ondemand \
      --mountpoint /mnt/app \
      --prefetch \
      --target-plain-http
    ```
 
-## Optimize locally with `nydus optimize`
+## Build an ondemand layer locally
 
 If you manage bootstraps and blobs directly, you can read the trace either live from a running FUSE mount or from a saved JSON file.
 
@@ -56,7 +56,7 @@ From a running mount's apiserver:
 nydus optimize \
   --apiserver unix:///run/nydus/image.sock \
   --parent-bootstrap ./image.boot \
-  --bootstrap ./image-optimized.boot \
+  --bootstrap ./image-ondemand.boot \
   --blob-dir ./blobs \
   --config ./storage.yaml
 ```
@@ -67,7 +67,7 @@ From a saved trace file (for example, exported from a pmem/core mount):
 nydus optimize \
   --trace-file /tmp/trace.json \
   --parent-bootstrap ./image.boot \
-  --bootstrap ./image-optimized.boot \
+  --bootstrap ./image-ondemand.boot \
   --blob-dir ./blobs \
   --config ./storage.yaml
 ```
@@ -80,9 +80,9 @@ Control background prefetch behavior with `prefetch.scope` in your storage YAML 
 
 | `prefetch.scope` | Behavior |
 | --- | --- |
-| `auto` (default) | Prefetches only the ondemand blob when present; otherwise prefetches all blobs |
-| `ondemand` | Prefetches only the ondemand blob and leaves backend bandwidth for on-demand reads |
-| `all` | Prefetches the ondemand blob first, then priority blobs, then all remaining blobs |
+| `auto` (default) | Prefetches only the ondemand layer when present; otherwise prefetches all blobs |
+| `ondemand` | Prefetches only the ondemand layer and leaves backend bandwidth for on-demand reads |
+| `all` | Prefetches the ondemand layer first, then priority blobs, then all remaining blobs |
 | `none` | Disables background prefetch |
 
 Tune concurrency with `prefetch.concurrent_blob_count` (default `4`) and `prefetch.concurrent_request_count` (default `4`).
