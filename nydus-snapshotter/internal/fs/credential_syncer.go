@@ -256,6 +256,7 @@ func (c *credentialSyncer) syncDaemon(ctx context.Context, id daemonID) error {
 	case err == nil:
 		metrics.DaemonCredentialSyncCount.Inc()
 		c.storeDaemonDigest(id, digest)
+		logger.WithField("registry", state.reference.Registry).Info("daemon credential updated")
 		return nil
 	case errdefs.IsNotImplemented(err):
 		logger.WithError(err).Error("daemon does not support credential updates")
