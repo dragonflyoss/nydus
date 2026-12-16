@@ -101,7 +101,7 @@ See the [containerd snapshotter guide](snapshotter.md) for Helm deployment steps
 
 | Feature | Purpose | Requirement |
 | --- | --- | --- |
-| `cli` | `nydus` binary, FUSE mount, apiserver, hot upgrade | Linux FUSE |
+| `cli` | `nydus` binary, FUSE mount, apiserver | Linux FUSE |
 | `dragonfly` | Native Dragonfly P2P client SDK for registry backend | `protoc` at build time |
 | `uffd` | `nydus uffd` service for microVM virtio-pmem | Linux userfaultfd |
 | `ublk` | `nydus ublk` block device target | Linux 6.0+, `ublk_drv` |

@@ -946,23 +946,18 @@ Current implementation notes:
 	mount while serving. A second signal forces exit without waiting for cleanup.
 - After mounting, runtime starts background blob prefetch unless it is disabled
 	through the storage config. See [Blob prefetch](#blob-prefetch).
-- Optionally pass `--apiserver unix:///path/to/api.sock` for `/metrics`, `/trace`,
-	and direct hot upgrade over one Unix HTTP listener. Without it no HTTP socket
-	is created. See [Metrics](#metrics) and [FUSE continuity](upgrade.md).
-- The control plane constructs the launch command and supplies the session's
-	resources, without selecting a startup mode. Nydus first attempts direct hot
-	upgrade when an API address is configured, then validates lifetime ownership
-	before considering a fresh mount. An existing mount requires handoff from
-	its serving daemon.
+- Optionally pass `--apiserver unix:///path/to/api.sock` for `/healthy`, `/metrics`,
+	`/trace`, and `/api/v1/*` over one Unix HTTP listener. Without it no HTTP socket
+	is created. See [Metrics](#metrics).
 - When the service manager or supervisor sets `NOTIFY_SOCKET` (for example
 	`nydus-snapshotter` or a systemd `Type=notify` unit), the daemon reports
-	`READY=1` once it serves the mount and API publication was attempted, and
+	`READY=1` once it serves the mount and any configured API endpoint, and
 	`STOPPING=1` when teardown begins. With `WATCHDOG_USEC` (such as systemd
 	`WatchdogSec=` or `nydus-snapshotter`) it also sends `WATCHDOG=1` at half
 	that interval from a dedicated thread. The keep-alive proves that the
 	process exists and is scheduled, not that reads make progress: a blocked
 	worker or an unreachable backend does not stop it. Without `NOTIFY_SOCKET`
-	nothing is sent. See [service notification](upgrade.md#service-notification).
+	nothing is sent.
 
 Current CLI help:
 
@@ -988,7 +983,7 @@ Options:
 	--mountpoint <MOUNTPOINT>
 		Specify the directory path to mount nydus filesystem [env: NYDUS_FUSE_MOUNTPOINT=]
 	--apiserver <APISERVER>
-		Optionally serve metrics and live FUSE upgrade control on this Unix socket, e.g. `unix:///run/nydus/api.sock`. Without it no API listener or direct hot upgrade is enabled [env: NYDUS_FUSE_APISERVER=]
+		Optionally serve metrics and daemon API on this Unix socket, e.g. `unix:///run/nydus/api.sock` [env: NYDUS_FUSE_APISERVER=]
 	-l, --log-level <LOG_LEVEL>
 		Specify the logging level [trace, debug, info, warn, error] [env: NYDUS_FUSE_LOG_LEVEL=] [default: info]
 	--log-dir <LOG_DIR>
@@ -1008,14 +1003,7 @@ Supported forms:
 - `nydus fuse --bootstrap <bootstrap> --config <config.yaml> --mountpoint <mountpoint>`
 
 The fuse command rejects mixed or partial image input combinations outside
-these forms. No startup-mode argument is needed. The API socket path must be
-absolute, outside the mountpoint, and contain neither `..` nor symlink
-components. All launches share
-[mount-scoped ownership state](upgrade.md#mount-scoped-ownership-state);
-never delete or replace those lock files to force startup.
-
-See [FUSE hot upgrade](upgrade.md) for readiness, handoff, and
-[cleanup](upgrade.md#cleanup).
+these forms.
 
 `--cache-dir` is optional; without it (and without a cache directory from
 `--config`), runtime fetches and validates requested blob_meta chunk groups using a
@@ -1263,11 +1251,8 @@ Fields:
 
 - `runtime_dir` (default `/run/nydus`) is the absolute runtime directory
 	holding the state shared between the nydus processes on the host, each
-	component in
-	a subdirectory of its own: `dragonfly` holds the Dragonfly seed peer
-	cache files (see [Registry backend](#registry-backend)) and `fuse` the
-	FUSE hot upgrade ownership state (see [upgrade](upgrade.md)), so an old
-	and a new daemon hand a mount over only under the same `runtime_dir`.
+	component in a subdirectory of its own: `dragonfly` holds the Dragonfly
+	seed peer cache files (see [Registry backend](#registry-backend)).
 - `backend.type` selects the blob backend, either `local` or `registry`.
 	- `local`: `config.dir` is the directory holding nydus blob files
 		(equivalent to `--blob-dir`).
@@ -1550,10 +1535,8 @@ Unix socket and serves the Prometheus text exposition at `GET /metrics`, the
 liveness probe at `GET /healthy`, the recorded chunk access order at
 `GET /trace`, the daemon's description at `GET /api/v1/daemon` and the
 credential routes under `/api/v1/backend/auth`,
-all described below. For `nydus fuse` the same
-listener also serves the [control upgrade](upgrade.md#optional-unified-api-endpoint)
-at `GET /fuse/handoff` and the socket is `0600`, so monitoring may need the
-daemon's user; metrics may briefly reconnect during hot upgrade. Any other path
+all described below. The socket is `0600`, so monitoring may need the
+daemon's user. Any other path
 returns `404`. Each service owns one image and serves that image's `Metrics`, so the
 endpoint reports only that image. The server is torn down and the socket
 unlinked when the service exits. Scrape it with, e.g.:

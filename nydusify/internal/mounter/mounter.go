@@ -169,7 +169,7 @@ func (m *Mounter) mountNydus(ctx context.Context, provider *remote.Provider, cs 
 	}
 	log.G(ctx).Debugf("generated nydus storage config %s:\n%s", configPath, configYAML)
 
-	// Expose metrics, tracing, and hot-upgrade control on one Unix HTTP socket.
+	// Expose metrics, tracing, and daemon API on one Unix HTTP socket.
 	apiDir, err := filepath.Abs(m.opt.WorkDir)
 	if err != nil {
 		return errors.Wrap(err, "resolve nydus API socket directory")

@@ -113,7 +113,7 @@ With FUSE, every metadata and data request goes through userspace. In the kernel
 
 | Mode | Channel | Minimum kernel | Notes |
 | --- | --- | --- | --- |
-| `fuse` | FUSE | Any with FUSE | Default; supports hot upgrade and diskless mode |
+| `fuse` | FUSE | Any with FUSE | Default; supports diskless mode |
 | `nbd` | Kernel NBD socket | Any with `nbd` + EROFS | Block-device fallback for older kernels |
 | `ublk` | `io_uring` shared memory | Linux 6.0+ (`ublk_drv`) | High-throughput kernel EROFS block device |
 | `fileio` | EROFS file-backed over FUSE export | Linux 6.12+ | No block device needed (`CONFIG_EROFS_FS_BACKED_BY_FILE`) |

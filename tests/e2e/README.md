@@ -150,7 +150,7 @@ requests by itself; nothing is called from `ci.yml`.
 | `Lint / Lint` | Formatting/Clippy; golangci-lint over all three Go modules, `manual`-tagged files included |
 | `CI / Test`, `CI / Test Nydusify`, `CI / Test Snapshotter` | Workspace unit/integration tests; nydusify unit/integration tests against the real builder; nydus-snapshotter unit tests as root, generated files checked |
 | `E2E Test / Build` | Shared GA binaries and coverage tools |
-| `E2E Test / e2e (image-tools)` | Build, tar, export, kernel, nydusify, API, registry and FUSE hot upgrade |
+| `E2E Test / e2e (image-tools)` | Build, tar, export, kernel, nydusify, API and registry |
 | `E2E Test / e2e (fuse)`, `e2e (fileio-*)` | One complete FUSE conformance run; Fileio semantics and two data-layout groups |
 | `E2E Test / e2e (kernel)` | The conformance cases on native layouts mounted by the kernel EROFS driver alone |
 | `E2E Test / e2e (storage-*)`, `e2e (soak)` | Isolated fault recovery, cache smoke and the two-minute stability soak |

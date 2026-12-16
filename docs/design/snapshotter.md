@@ -256,8 +256,7 @@ through kernel `flock` on `<blob>.gc.lock` and `.blob.meta` modification times.
    ready mount and healthy API: return the mountpoint. `StateActivating` or
    `StateDeactivating`: poll until settled, then re-check.
 2. Clean up: detach (`MNT_DETACH`) a stale FUSE mount on `mnt/` and remove any
-   stale API socket. Never remove the continuity lock files under
-   `/run/nydus/fuse/`; ownership is an `flock`, so leftovers do not block.
+   stale API socket.
 3. Create `<root_dir>/nydusd/<chainID>/{mnt,log}` and
    `<runtime_dir>/nydusd/<chainID>/`. Link `image/image.boot` into the
    daemon's directory, so a bootstrap removed from one containerd namespace

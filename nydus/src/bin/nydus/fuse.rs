@@ -305,21 +305,26 @@ impl FuseCommand {
             client.start()?;
         }
 
-        let service = FuseService::mount(fs, &self.mountpoint, &config)?;
-        let api_server = match self.apiserver.as_deref() {
-            Some(address) => {
-                let mut server = ApiServer::new(
+        // Bind the API socket before mounting so an invalid or unwritable path
+        // fails without mounting and tearing down FUSE, then start serving once
+        // the mount is live so `/healthy` never answers early.
+        let mut api_server = match self.apiserver.as_deref() {
+            Some(address) => Some(
+                ApiServer::new(
                     address,
                     reader.metrics().clone(),
                     ondemand_recorder,
                     backend,
                 )
-                .context("failed to bind apiserver")?;
-                server.serve().context("failed to start apiserver")?;
-                Some(server)
-            }
+                .context("failed to bind apiserver")?,
+            ),
             None => None,
         };
+
+        let service = FuseService::mount(fs, &self.mountpoint, &config)?;
+        if let Some(server) = &mut api_server {
+            server.serve().context("failed to start apiserver")?;
+        }
 
         if let Some(client) = &sdnotify {
             client.notify_ready();

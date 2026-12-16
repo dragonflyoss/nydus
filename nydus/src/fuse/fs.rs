@@ -192,9 +192,9 @@ impl ErofsFs {
     }
 
     /// Iterate a readdir(plus) page straight from the mapped directory blocks.
-    /// Cookies are directory byte offsets, valid for every handle and across
-    /// process replacement. The callback receives the next cookie; returning
-    /// `false` stops iteration, so callers only save cookies for accepted entries.
+    /// Cookies are stateless directory byte offsets valid for every handle.
+    /// The callback receives the next cookie; returning `false` stops
+    /// iteration, so callers only save cookies for accepted entries.
     fn for_each_dir_entry<F>(&self, ino: INodeNo, offset: u64, cb: F) -> io::Result<()>
     where
         F: FnMut(u64, u8, &[u8], u64) -> io::Result<bool>,
@@ -627,8 +627,8 @@ impl Filesystem for ErofsFs {
         );
     }
 
-    /// Byte-offset cookies are process-independent, so a successor can resume a
-    /// handle without observing its opendir.
+    /// Byte-offset cookies carry no per-handle state, so any open handle can
+    /// resume iteration from a previous offset.
     fn readdir(
         &self,
         _req: &Request,
