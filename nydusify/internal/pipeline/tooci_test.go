@@ -454,7 +454,7 @@ func TestConvertToOCI(t *testing.T) {
 			},
 			expect: func(t *testing.T, cs content.Store, opt ToOCIOption, source ocispec.Descriptor, desc *ocispec.Descriptor, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "stat content")
+				assert.ErrorContains(err, "drop ignored manifests")
 				assert.Nil(desc)
 
 				entries, err := os.ReadDir(opt.WorkDir)
@@ -470,7 +470,7 @@ func TestConvertToOCI(t *testing.T) {
 			},
 			expect: func(t *testing.T, cs content.Store, opt ToOCIOption, source ocispec.Descriptor, desc *ocispec.Descriptor, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "read index json")
+				assert.ErrorContains(err, "drop ignored manifests")
 				assert.Nil(desc)
 
 				entries, err := os.ReadDir(opt.WorkDir)
@@ -531,6 +531,35 @@ func TestConvertToOCI(t *testing.T) {
 				entries, err := os.ReadDir(opt.WorkDir)
 				assert.NoError(err)
 				assert.Empty(entries)
+			},
+		},
+		{
+			name: "drop unpulled attestation manifests",
+			source: func(t *testing.T, cs content.Store) ocispec.Descriptor {
+				manifest, err := oci.WriteJSON(context.Background(), cs, ocispec.Manifest{Layers: []ocispec.Descriptor{mockGzipLayer}},
+					ocispec.Descriptor{MediaType: ocispec.MediaTypeImageManifest}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				index, err := oci.WriteJSON(context.Background(), cs, ocispec.Index{
+					Versioned: specs.Versioned{SchemaVersion: 2},
+					MediaType: ocispec.MediaTypeImageIndex,
+					Manifests: []ocispec.Descriptor{*manifest, mockAttestationManifest},
+				}, ocispec.Descriptor{MediaType: ocispec.MediaTypeImageIndex}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				return *index
+			},
+			expect: func(t *testing.T, cs content.Store, opt ToOCIOption, source ocispec.Descriptor, desc *ocispec.Descriptor, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+
+				var index ocispec.Index
+				assert.NoError(oci.ReadJSON(context.Background(), cs, *desc, &index))
+				assert.Len(index.Manifests, 1)
+				assert.NotContains(index.Manifests, mockAttestationManifest)
 			},
 		},
 	}

@@ -55,6 +55,11 @@ var (
 
 	mockIndexDesc = mockDescriptor(ocispec.MediaTypeImageIndex, mockIndex)
 
+	mockAttestationIndex = fmt.Appendf(nil, `{"schemaVersion":2,"manifests":[{"mediaType":%q,"digest":%q,"size":20,"annotations":{"vnd.docker.reference.type":"attestation-manifest"},"platform":{"architecture":"unknown","os":"unknown"}}]}`,
+		ocispec.MediaTypeImageManifest, digest.FromString("attestation manifest"))
+
+	mockAttestationIndexDesc = mockDescriptor(ocispec.MediaTypeImageIndex, mockAttestationIndex)
+
 	mockParentBlob = []byte("parent blob")
 
 	mockParentBlobDesc = mockDescriptor(ocispec.MediaTypeImageLayer, mockParentBlob)
@@ -154,6 +159,21 @@ func TestFetch(t *testing.T) {
 				default:
 					return bytes.NewReader(mockLargeLayer), nil
 				}
+			}}},
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+			},
+		},
+		{
+			name: "skip attestation manifests",
+			ref:  mockRef,
+			resolver: mockResolver{desc: mockAttestationIndexDesc, fetcher: &mockFetcher{onFetch: func(call int) (io.Reader, error) {
+				if call > 1 {
+					return nil, errdefs.ErrNotFound
+				}
+
+				return bytes.NewReader(mockAttestationIndex), nil
 			}}},
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)

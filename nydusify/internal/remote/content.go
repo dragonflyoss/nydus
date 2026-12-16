@@ -36,6 +36,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 
+	"github.com/dragonflyoss/nydus/nydusify/internal/oci"
 	"github.com/dragonflyoss/nydus/nydusify/pkg/nydus"
 )
 
@@ -94,7 +95,8 @@ func fetch(ctx context.Context, store content.Store, resolver remotes.Resolver, 
 // selectLayersHandler wraps h to drop layer descriptors that should not be
 // downloaded, so that images.Dispatch never recurses into (and thus never
 // fetches) them. Index, manifest and config descriptors are always kept, as is
-// the nydus bootstrap layer.
+// the nydus bootstrap layer. Ignored manifests (see oci.IsIgnoredManifest) are
+// always dropped, the conversions drop them from the index too.
 //
 // Filtering rules per layer:
 //   - nydus bootstrap layer: always kept (needed for the static check and the
@@ -110,6 +112,8 @@ func selectLayersHandler(h images.HandlerFunc, opt PullOption) images.HandlerFun
 		filtered := children[:0]
 		for _, child := range children {
 			switch {
+			case oci.IsIgnoredManifest(child):
+				continue
 			case nydus.IsBootstrap(child):
 				filtered = append(filtered, child)
 			case nydus.IsBlob(child):
