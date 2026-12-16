@@ -11,8 +11,11 @@ use crate::sdnotify;
 
 /// Background FUSE workers and their mount lifecycle.
 pub struct FuseService {
-    session: fuser::BackgroundSession,
+    // Declared before `session` so an early drop releases our duplicated
+    // `/dev/fuse` descriptor before `BackgroundSession::drop` unmounts and
+    // waits for the kernel connection to close.
     fuse_fd: OwnedFd,
+    session: fuser::BackgroundSession,
     mountpoint: PathBuf,
 }
 
@@ -35,8 +38,8 @@ impl FuseService {
         let session = session.spawn().context("spawn failed")?;
 
         Ok(Self {
-            session,
             fuse_fd,
+            session,
             mountpoint: mountpoint.to_path_buf(),
         })
     }
@@ -49,8 +52,8 @@ impl FuseService {
         sdnotify: Option<&sdnotify::Client>,
     ) -> std::io::Result<()> {
         let FuseService {
-            session,
             fuse_fd,
+            session,
             mountpoint,
         } = self;
 
@@ -143,8 +146,8 @@ mod tests {
         let (session, kernel) = Kernel::handshake(EmptyFilesystem);
         let fuse_fd = session.as_fd().try_clone_to_owned().unwrap();
         let service = FuseService {
-            session: session.spawn().unwrap(),
             fuse_fd,
+            session: session.spawn().unwrap(),
             mountpoint: PathBuf::from("/nonexistent-fuse-service-stub"),
         };
         (service, kernel)

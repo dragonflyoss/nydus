@@ -49,8 +49,8 @@ sudo nydusify check --source docker.io/library/mariadb:latest --target localhost
 
 Full documentation index: [docs/README.md](docs/README.md) and [nydus.dev](https://nydus.dev/).
 
-- User guides: [Installation](docs/guides/installation.md), [Image conversion](docs/guides/image-conversion.md), [Mounting and storage](docs/guides/mounting.md), [Ondemand layer and preheat](docs/guides/ondemand-layer.md), [containerd snapshotter](docs/guides/snapshotter.md), [Hot upgrade and observability](docs/guides/hot-upgrade.md), [Performance](docs/guides/performance.md)
-- Design and internals: [Nydus design](docs/design/nydus.md), [Snapshotter](docs/design/snapshotter.md), [EROFS](docs/design/erofs.md), [Hot upgrade](docs/design/upgrade.md), [UFFD](docs/design/uffd.md), [ublk](docs/design/ublk.md), [Fanotify](docs/design/fanotify.md), [NBD](docs/design/nbd.md)
+- User guides: [Installation](docs/guides/installation.md), [Image conversion](docs/guides/image-conversion.md), [Mounting and storage](docs/guides/mounting.md), [Ondemand layer and preheat](docs/guides/ondemand-layer.md), [containerd snapshotter](docs/guides/snapshotter.md), [Observability](docs/guides/observability.md), [Performance](docs/guides/performance.md)
+- Design and internals: [Nydus design](docs/design/nydus.md), [Snapshotter](docs/design/snapshotter.md), [EROFS](docs/design/erofs.md), [UFFD](docs/design/uffd.md), [ublk](docs/design/ublk.md), [Fanotify](docs/design/fanotify.md), [NBD](docs/design/nbd.md)
 
 ## License
 
