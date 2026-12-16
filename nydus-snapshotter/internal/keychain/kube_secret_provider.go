@@ -225,6 +225,7 @@ func (k *kubeSecretProvider) updatedAt(secret *corev1.Secret) time.Time {
 // together once it is complete, by whoever waits for hasSynced.
 func (k *kubeSecretProvider) setSecret(key string, entry *secret) {
 	k.mu.Lock()
+	previous := k.secrets[key]
 	if entry == nil {
 		delete(k.secrets, key)
 	} else {
@@ -235,6 +236,13 @@ func (k *kubeSecretProvider) setSecret(key string, entry *secret) {
 	k.mu.Unlock()
 
 	if k.hasSynced() {
+		switch {
+		case entry != nil:
+			log.L.WithFields(log.Fields{"secret": key, "registries": slices.Sorted(maps.Keys(entry.auths))}).Info("registry credential updated")
+		case previous != nil:
+			log.L.WithFields(log.Fields{"secret": key, "registries": slices.Sorted(maps.Keys(previous.auths))}).Info("registry credential deleted")
+		}
+
 		k.onCredentialChange()
 	}
 }
