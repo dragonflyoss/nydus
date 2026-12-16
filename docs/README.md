@@ -17,6 +17,14 @@ Task-oriented guides for installing, converting, mounting, and operating Nydus v
 | [Hot upgrade and observability](guides/hot-upgrade.md) | Zero-downtime FUSE upgrades, health checks, and Prometheus metrics |
 | [Performance](guides/performance.md) | Full benchmark tables for cold start, deduplication, builds, read paths, and EBS cache disks |
 
+## Examples
+
+End-to-end walkthroughs that end with a Nydus image in a registry.
+
+| Example | Topic |
+| --- | --- |
+| [Convert an image to Nydus](examples/convert.md) | Convert the nginx image from Docker Hub to Nydus v3 with `nydusify` and push it to a registry |
+
 ## Design and internals
 
 On-disk formats, wire protocols, and runtime architecture.
