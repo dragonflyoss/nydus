@@ -9,6 +9,7 @@ package pipeline
 import (
 	"context"
 
+	"github.com/dragonflyoss/nydus/nydusify/internal/oci"
 	"github.com/dragonflyoss/nydus/nydusify/pkg/nydus"
 
 	"github.com/containerd/containerd/v2/core/content"
@@ -85,6 +86,13 @@ func Convert(ctx context.Context, cs content.Store, srcDesc ocispec.Descriptor, 
 		platformMC,
 		converter.ConvertHooks{PostConvertHook: hookFn},
 	)
+
+	// Ignored manifests are not pulled and would reference the replaced source
+	// manifests, so leave them out of the converted image.
+	srcDesc, err := oci.DropIgnoredManifests(ctx, cs, srcDesc)
+	if err != nil {
+		return nil, errors.Wrap(err, "drop ignored manifests")
+	}
 
 	// A source that is already (partly) a nydus image carries blob layers
 	// whose diff ids cannot be computed by decompression; label them upfront

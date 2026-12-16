@@ -55,6 +55,14 @@ var (
 		Annotations: map[string]string{nydus.LayerAnnotationNydusBootstrap: "true"},
 	}
 
+	mockAttestationManifest = ocispec.Descriptor{
+		MediaType:   ocispec.MediaTypeImageManifest,
+		Digest:      digest.FromString("attestation manifest"),
+		Size:        20,
+		Platform:    &ocispec.Platform{OS: "unknown", Architecture: "unknown"},
+		Annotations: map[string]string{"vnd.docker.reference.type": "attestation-manifest"},
+	}
+
 	errMockStore = errors.New("injected content store failure")
 )
 
@@ -446,6 +454,34 @@ func TestConvert(t *testing.T) {
 			},
 		},
 		{
+			name:    "drop unpulled attestation manifests",
+			builder: true,
+			source: func(t *testing.T, cs content.Store) ocispec.Descriptor {
+				source := mockImage(t, cs, mockPlatform, mockARM64Platform)
+				var index ocispec.Index
+				if err := oci.ReadJSON(context.Background(), cs, source, &index); err != nil {
+					t.Fatal(err)
+				}
+				index.Manifests = append(index.Manifests, mockAttestationManifest)
+				desc, err := oci.WriteJSON(context.Background(), cs, index, source, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				return *desc
+			},
+			expect: func(t *testing.T, cs content.Store, source ocispec.Descriptor, desc *ocispec.Descriptor, converted []ocispec.Descriptor, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.Equal(ocispec.MediaTypeImageIndex, desc.MediaType)
+
+				var index ocispec.Index
+				assert.NoError(oci.ReadJSON(context.Background(), cs, *desc, &index))
+				assert.Len(index.Manifests, 2)
+				assert.NotContains(index.Manifests, mockAttestationManifest)
+			},
+		},
+		{
 			name:    "return already converted source",
 			builder: true,
 			source: func(t *testing.T, cs content.Store) ocispec.Descriptor {
@@ -470,7 +506,7 @@ func TestConvert(t *testing.T) {
 			},
 			expect: func(t *testing.T, cs content.Store, source ocispec.Descriptor, desc *ocispec.Descriptor, converted []ocispec.Descriptor, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "label nydus blob diff ids")
+				assert.ErrorContains(err, "drop ignored manifests")
 				assert.Nil(desc)
 			},
 		},

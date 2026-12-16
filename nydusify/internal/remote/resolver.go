@@ -27,6 +27,9 @@ import (
 // to authenticate with it.
 type CredentialFunc = func(host string) (string, string, error)
 
+// newHTTPClient follows the go-containerregistry DefaultTransport, reusing
+// connections to the source and target registries, with a longer TLS handshake
+// timeout for slow cross-border links, refer to https://github.com/google/go-containerregistry/blob/main/pkg/v1/remote/options.go.
 func newHTTPClient(skipTLSVerify bool) *http.Client {
 	return &http.Client{
 		Transport: &http.Transport{
@@ -35,11 +38,11 @@ func newHTTPClient(skipTLSVerify bool) *http.Client {
 				Timeout:   30 * time.Second,
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
-			MaxIdleConns:          10,
-			IdleConnTimeout:       30 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
+			MaxIdleConns:          100,
+			MaxIdleConnsPerHost:   50,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   30 * time.Second,
 			ExpectContinueTimeout: 5 * time.Second,
-			DisableKeepAlives:     true,
 			TLSClientConfig: &tls.Config{
 				InsecureSkipVerify: skipTLSVerify,
 			},

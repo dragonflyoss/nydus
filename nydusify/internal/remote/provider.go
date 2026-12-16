@@ -9,7 +9,6 @@ package remote
 import (
 	"context"
 	"io"
-	"net/http"
 	"sync"
 
 	"github.com/containerd/containerd/v2/core/content"
@@ -336,9 +335,7 @@ func (p *Provider) OpenBlob(ctx context.Context, desc ocispec.Descriptor, ref st
 	cached, ok := p.blobFetchers.Load(key)
 	if !ok {
 		client := newHTTPClient(p.Insecure(reg))
-		transport := client.Transport.(*http.Transport)
-		transport.DisableKeepAlives = false
-		client.Transport = boundedRangeTransport{transport}
+		client.Transport = boundedRangeTransport{client.Transport}
 		fetcher, err := newResolver(p.Insecure(reg), p.PlainHTTP(reg), p.credFunc, client).Fetcher(ctx, normalized)
 		if err != nil {
 			return nil, err

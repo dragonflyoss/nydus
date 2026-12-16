@@ -58,6 +58,11 @@ func ConvertToOCI(ctx context.Context, cs content.Store, srcDesc ocispec.Descrip
 		return nil, err
 	}
 
+	srcDesc, err := oci.DropIgnoredManifests(ctx, cs, srcDesc)
+	if err != nil {
+		return nil, errors.Wrap(err, "drop ignored manifests")
+	}
+
 	switch {
 	case images.IsIndexType(srcDesc.MediaType):
 		return convertIndexToOCI(ctx, cs, srcDesc, opt)
@@ -93,9 +98,8 @@ func convertIndexToOCI(ctx context.Context, cs content.Store, desc ocispec.Descr
 	}
 
 	for i, manifest := range index.Manifests {
-		// Non-nydus manifests carried by the index (e.g. buildkit
-		// attestation manifests with in-toto JSON layers) are passed
-		// through unchanged, mirroring the forward conversion.
+		// Non-nydus manifests carried by the index are passed through
+		// unchanged, mirroring the forward conversion.
 		nydusManifest, err := isNydusManifest(ctx, cs, manifest)
 		if err != nil {
 			return nil, errors.Wrapf(err, "inspect manifest %s", manifest.Digest)

@@ -54,6 +54,29 @@ var (
 		Size:      12,
 		Platform:  &mockAMD64Platform,
 	}
+
+	mockAttestationManifest = ocispec.Descriptor{
+		MediaType:   ocispec.MediaTypeImageManifest,
+		Digest:      digest.FromString("attestation manifest"),
+		Size:        20,
+		Platform:    &ocispec.Platform{OS: "unknown", Architecture: "unknown"},
+		Annotations: map[string]string{"vnd.docker.reference.type": "attestation-manifest"},
+	}
+
+	mockSOCIIndexManifest = ocispec.Descriptor{
+		MediaType:    ocispec.MediaTypeImageManifest,
+		Digest:       digest.FromString("soci index manifest"),
+		Size:         19,
+		Platform:     &mockAMD64Platform,
+		ArtifactType: "application/vnd.amazon.soci.index.v2+json",
+	}
+
+	mockWindowsManifest = ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageManifest,
+		Digest:    digest.FromString("windows manifest"),
+		Size:      16,
+		Platform:  &ocispec.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.6019"},
+	}
 )
 
 func mockLabeledStore(t *testing.T) content.Store {
@@ -153,6 +176,18 @@ func TestResolveManifest(t *testing.T) {
 			},
 		},
 		{
+			name: "ignored manifests are skipped",
+			root: func(t *testing.T, cs content.Store) ocispec.Descriptor {
+				return mockIndex(t, cs, mockAttestationManifest, mockSOCIIndexManifest, mockWindowsManifest, mockAMD64Manifest)
+			},
+			platform: platforms.All,
+			expect: func(t *testing.T, desc ocispec.Descriptor, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.Equal(mockAMD64Manifest.Digest, desc.Digest)
+			},
+		},
+		{
 			name: "index without manifests",
 			root: func(t *testing.T, cs content.Store) ocispec.Descriptor {
 				return mockIndex(t, cs)
@@ -193,6 +228,95 @@ func TestResolveManifest(t *testing.T) {
 			desc, err := oci.ResolveManifest(context.Background(), cs, tc.root(t, cs), tc.platform)
 
 			tc.expect(t, desc, err)
+		})
+	}
+}
+
+func TestDropIgnoredManifests(t *testing.T) {
+	tests := []struct {
+		name   string
+		root   func(t *testing.T, cs content.Store) ocispec.Descriptor
+		expect func(t *testing.T, cs content.Store, root, desc ocispec.Descriptor, err error)
+	}{
+		{
+			name: "drop ignored manifests from index",
+			root: func(t *testing.T, cs content.Store) ocispec.Descriptor {
+				desc, err := oci.WriteJSON(context.Background(), cs, ocispec.Index{
+					MediaType: ocispec.MediaTypeImageIndex,
+					Manifests: []ocispec.Descriptor{mockAMD64Manifest, mockAttestationManifest, mockSOCIIndexManifest, mockWindowsManifest, mockARM64Manifest},
+				}, ocispec.Descriptor{MediaType: ocispec.MediaTypeImageIndex}, map[string]string{
+					"custom":                           "keep",
+					"containerd.io/gc.ref.content.m.0": mockAMD64Manifest.Digest.String(),
+					"containerd.io/gc.ref.content.m.1": mockAttestationManifest.Digest.String(),
+					"containerd.io/gc.ref.content.m.2": mockSOCIIndexManifest.Digest.String(),
+					"containerd.io/gc.ref.content.m.3": mockWindowsManifest.Digest.String(),
+					"containerd.io/gc.ref.content.m.4": mockARM64Manifest.Digest.String(),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				return *desc
+			},
+			expect: func(t *testing.T, cs content.Store, root, desc ocispec.Descriptor, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.NotEqual(root.Digest, desc.Digest)
+
+				var index ocispec.Index
+				assert.NoError(oci.ReadJSON(context.Background(), cs, desc, &index))
+				assert.Equal([]ocispec.Descriptor{mockAMD64Manifest, mockARM64Manifest}, index.Manifests)
+
+				labels, err := oci.Labels(context.Background(), cs, desc.Digest)
+				assert.NoError(err)
+				assert.Equal(map[string]string{
+					"custom":                           "keep",
+					"containerd.io/gc.ref.content.m.0": mockAMD64Manifest.Digest.String(),
+					"containerd.io/gc.ref.content.m.1": mockARM64Manifest.Digest.String(),
+				}, labels)
+			},
+		},
+		{
+			name: "index without ignored manifests is returned as is",
+			root: func(t *testing.T, cs content.Store) ocispec.Descriptor {
+				return mockIndex(t, cs, mockAMD64Manifest, mockARM64Manifest)
+			},
+			expect: func(t *testing.T, cs content.Store, root, desc ocispec.Descriptor, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.Equal(root, desc)
+			},
+		},
+		{
+			name: "manifest root is returned as is",
+			root: func(t *testing.T, cs content.Store) ocispec.Descriptor {
+				return mockAMD64Manifest
+			},
+			expect: func(t *testing.T, cs content.Store, root, desc ocispec.Descriptor, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.Equal(root, desc)
+			},
+		},
+		{
+			name: "index missing from content store",
+			root: func(t *testing.T, cs content.Store) ocispec.Descriptor {
+				return ocispec.Descriptor{MediaType: ocispec.MediaTypeImageIndex, Digest: digest.FromString("missing"), Size: 7}
+			},
+			expect: func(t *testing.T, cs content.Store, root, desc ocispec.Descriptor, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "read index")
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := mockLabeledStore(t)
+			root := tc.root(t, cs)
+			desc, err := oci.DropIgnoredManifests(context.Background(), cs, root)
+
+			tc.expect(t, cs, root, desc, err)
 		})
 	}
 }
