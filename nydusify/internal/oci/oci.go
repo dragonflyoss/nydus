@@ -84,7 +84,8 @@ func IsIgnoredManifest(desc ocispec.Descriptor) bool {
 // DropIgnoredManifests returns the index desc without its ignored manifests,
 // whose references go stale once the image manifests are converted, refer to
 // https://github.com/containerd/accelerated-container-image/blob/main/cmd/convertor/builder/builder.go.
-// Other descriptors and indexes without ignored manifests are returned as is.
+// Other descriptors and indexes without ignored manifests are returned as is,
+// and an index whose manifests are all ignored is rejected.
 func DropIgnoredManifests(ctx context.Context, cs content.Store, desc ocispec.Descriptor) (ocispec.Descriptor, error) {
 	if !images.IsIndexType(desc.MediaType) {
 		return desc, nil
@@ -98,6 +99,10 @@ func DropIgnoredManifests(ctx context.Context, cs content.Store, desc ocispec.De
 	manifests := slices.DeleteFunc(slices.Clone(index.Manifests), IsIgnoredManifest)
 	if len(manifests) == len(index.Manifests) {
 		return desc, nil
+	}
+
+	if len(manifests) == 0 {
+		return ocispec.Descriptor{}, errors.New("image index has no manifests to convert, only artifacts, attestations or windows images")
 	}
 
 	labels, err := Labels(ctx, cs, desc.Digest)
