@@ -6,14 +6,13 @@
 //!   ├─ GET /metrics                 ──▶ 200 Prometheus text
 //!   ├─ GET /trace                   ──▶ 200 ondemand access JSON
 //!   ├─ GET /api/v1/daemon           ──▶ 200 {"version","git_commit","pid"}
-//!   ├─ PUT /api/v1/backend/auth/basic ──▶ 204 (hot-rotate registry credentials)
-//!   └─ GET <upgrade.path> (Upgrade) ──▶ 101 raw Unix stream handoff (same UID)
+//!   └─ PUT /api/v1/backend/auth/basic ──▶ 204 (hot-rotate registry credentials)
 //! ```
 
 use std::convert::Infallible;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
+use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -21,116 +20,23 @@ use std::time::Duration;
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Bytes, Incoming};
-use hyper::header::{
-    HeaderMap, ALLOW, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING, UPGRADE,
-};
+use hyper::header::{ALLOW, CONTENT_TYPE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode, Version};
+use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use nydus_backend::Backend;
 use nydus_config::GIT_COMMIT_SHORT_HASH;
 use nydus_core::{Metrics, OndemandRecorder};
 use prometheus::{Encoder, TextEncoder};
 use serde::{Deserialize, Serialize};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixListener;
 use tokio::runtime::Builder;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use crate::error::{Context, Error, Result};
 use crate::parse_unix_address;
-
-/// The HTTP/1.1 `Upgrade` route and protocol name (e.g. path
-/// `"/fuse/control"`, name `"nydus-fuse-control/1"`).
-#[derive(Clone, Copy, Debug)]
-pub struct UpgradeProtocol {
-    /// The HTTP path that accepts upgrades.
-    pub path: &'static str,
-
-    /// The `Upgrade` header protocol name.
-    pub name: &'static str,
-}
-
-/// Implements the upgrade protocol.
-impl UpgradeProtocol {
-    /// Reports whether `headers` carry `Connection: Upgrade` and an `Upgrade`
-    /// protocol matching `name`.
-    fn matches_headers(&self, headers: &HeaderMap) -> bool {
-        let has_connection = headers.get_all(CONNECTION).iter().any(|value| {
-            value.to_str().is_ok_and(|value| {
-                value
-                    .split(',')
-                    .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
-            })
-        });
-        let has_protocol = headers
-            .get_all(UPGRADE)
-            .iter()
-            .any(|value| value.as_bytes().eq_ignore_ascii_case(self.name.as_bytes()));
-
-        has_connection && has_protocol
-    }
-}
-
-/// The action taken by [`ApiServer`] after an upgraded connection finishes.
-#[cfg_attr(not(feature = "continuity"), allow(dead_code))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum UpgradeAction {
-    /// Keep accepting new API connections.
-    Continue,
-
-    /// Stop accepting new API connections.
-    Shutdown,
-}
-
-/// A registered HTTP/1.1 `Upgrade` protocol and its raw-stream handler.
-#[derive(Clone)]
-pub(crate) struct UpgradeHandler {
-    /// The HTTP path and protocol name selecting this handler.
-    protocol: UpgradeProtocol,
-
-    /// The blocking handler invoked with the upgraded Unix stream and any
-    /// read-ahead bytes.
-    handler: Arc<dyn Fn(StdUnixStream, Vec<u8>) -> Result<UpgradeAction> + Send + Sync>,
-}
-
-/// Implements the upgrade handler.
-impl UpgradeHandler {
-    /// Creates a new upgrade handler for `protocol`.
-    #[cfg_attr(not(feature = "continuity"), allow(dead_code))]
-    pub(crate) fn new<F>(protocol: UpgradeProtocol, handler: F) -> Self
-    where
-        F: Fn(StdUnixStream, Vec<u8>) -> Result<UpgradeAction> + Send + Sync + 'static,
-    {
-        Self {
-            protocol,
-            handler: Arc::new(handler),
-        }
-    }
-
-    /// Completes the HTTP upgrade and runs the handler on a blocking thread.
-    ///
-    /// ```text
-    /// OnUpgrade (5s timeout) ──▶ TokioIo<UnixStream> ──▶ blocking StdUnixStream ──▶ handler
-    /// ```
-    async fn serve(self, on_upgrade: hyper::upgrade::OnUpgrade) -> Result<UpgradeAction> {
-        let upgraded = tokio::time::timeout(Duration::from_secs(5), on_upgrade)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP upgrade timed out"))?
-            .map_err(|err| Error::Protocol(format!("HTTP upgrade failed: {err}")))?;
-        let parts = upgraded
-            .downcast::<TokioIo<UnixStream>>()
-            .map_err(|_| Error::Protocol("HTTP upgrade did not return a Unix stream".into()))?;
-        let stream = parts.io.into_inner().into_std()?;
-        stream.set_nonblocking(false)?;
-        let handler = self.handler;
-
-        tokio::task::spawn_blocking(move || handler(stream, parts.read_buf.to_vec()))
-            .await
-            .map_err(|err| Error::Runtime(format!("upgrade task failed: {err}")))?
-    }
-}
 
 /// The request body for `PUT /api/v1/backend/auth/basic`.
 #[derive(Deserialize)]
@@ -169,16 +75,13 @@ struct ErrorResponse {
 /// The HTTP API server over a Unix domain socket.
 ///
 /// ```text
-/// new / from_listener ──▶ serve (background thread + single-thread tokio runtime)
-///                            ├─ accept loop ──▶ HTTP/1.1 connections
-///                            └─ shutdown / drop ──▶ stop loop ──▶ join thread ──▶ unlink socket
+/// new ──▶ serve (background thread + single-thread tokio runtime)
+///            ├─ accept loop ──▶ HTTP/1.1 connections
+///            └─ shutdown / drop ──▶ stop loop ──▶ join thread ──▶ unlink socket
 /// ```
 pub struct ApiServer {
     /// The bound Unix socket waiting to be served by [`Self::serve`].
     listener: Option<StdUnixListener>,
-
-    /// The optional HTTP/1.1 upgrade handler.
-    upgrade: Option<UpgradeHandler>,
 
     /// The metrics registry encoded by `GET /metrics`.
     metrics: Arc<Metrics>,
@@ -196,15 +99,14 @@ pub struct ApiServer {
     /// The background thread running the API server runtime.
     handle: Option<JoinHandle<()>>,
 
-    /// The Unix socket path owned and unlinked on shutdown when created by
-    /// [`Self::new`].
+    /// The Unix socket path owned and unlinked on shutdown.
     socket_path: Option<PathBuf>,
 }
 
 /// Implements the API server.
 impl ApiServer {
-    /// Creates a new API server bound to `address` (`0600` permissions) without
-    /// control upgrades. Call [`Self::serve`] to start accepting connections.
+    /// Creates a new API server bound to `address` (`0600` permissions).
+    /// Call [`Self::serve`] to start accepting connections.
     pub fn new(
         address: &str,
         metrics: Arc<Metrics>,
@@ -246,32 +148,15 @@ impl ApiServer {
             });
         }
 
-        let mut server = Self::from_listener(listener, None, metrics, ondemand, backend);
-        server.socket_path = Some(path);
-
-        Ok(server)
-    }
-
-    /// Creates a new API server from an already-bound `listener` with an
-    /// optional `upgrade` handler. The caller retains ownership of the socket
-    /// path. Call [`Self::serve`] to start accepting connections.
-    pub(crate) fn from_listener(
-        listener: StdUnixListener,
-        upgrade: Option<UpgradeHandler>,
-        metrics: Arc<Metrics>,
-        ondemand: Arc<OndemandRecorder>,
-        backend: Option<Arc<dyn Backend>>,
-    ) -> Self {
-        Self {
+        Ok(Self {
             listener: Some(listener),
-            upgrade,
             metrics,
             ondemand,
             backend,
             shutdown_tx: None,
             handle: None,
-            socket_path: None,
-        }
+            socket_path: Some(path),
+        })
     }
 
     /// Starts accepting HTTP/1.1 connections on a dedicated background thread
@@ -293,8 +178,6 @@ impl ApiServer {
         };
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let server_shutdown_tx = shutdown_tx.clone();
-        let upgrade = self.upgrade.clone();
         let metrics = Arc::clone(&self.metrics);
         let ondemand = Arc::clone(&self.ondemand);
         let backend = self.backend.clone();
@@ -302,37 +185,29 @@ impl ApiServer {
         let handle = std::thread::Builder::new()
             .name("nydus_apiserver".to_string())
             .spawn(move || {
-                let admission = Arc::new(Semaphore::new(1));
                 let server_backend = backend.clone();
                 runtime.block_on(async move {
                     let accept = async {
                         loop {
                             match listener.accept().await {
                                 Ok((stream, _)) => {
-                                    let upgrade = upgrade.clone();
                                     let metrics = Arc::clone(&metrics);
                                     let ondemand = Arc::clone(&ondemand);
                                     let backend = server_backend.clone();
-                                    let admission = Arc::clone(&admission);
-                                    let shutdown_tx = server_shutdown_tx.clone();
 
                                     tokio::spawn(async move {
                                         let service = service_fn(move |request| {
                                             Self::handle_request(
                                                 request,
-                                                upgrade.clone(),
                                                 Arc::clone(&metrics),
                                                 Arc::clone(&ondemand),
                                                 backend.clone(),
-                                                Arc::clone(&admission),
-                                                shutdown_tx.clone(),
                                             )
                                         });
                                         if let Err(err) = http1::Builder::new()
                                             .timer(TokioTimer::new())
                                             .header_read_timeout(Duration::from_secs(5))
                                             .serve_connection(TokioIo::new(stream), service)
-                                            .with_upgrades()
                                             .await
                                         {
                                             warn!("apiserver connection error: {err}");
@@ -376,21 +251,12 @@ impl ApiServer {
     /// Routes an incoming HTTP request to its handler.
     async fn handle_request(
         request: Request<Incoming>,
-        upgrade: Option<UpgradeHandler>,
         metrics: Arc<Metrics>,
         ondemand: Arc<OndemandRecorder>,
         backend: Option<Arc<dyn Backend>>,
-        admission: Arc<Semaphore>,
-        shutdown_tx: watch::Sender<bool>,
     ) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
         let method = request.method();
         let path = request.uri().path();
-
-        if let Some(upgrade) =
-            upgrade.filter(|upgrade| method == Method::GET && path == upgrade.protocol.path)
-        {
-            return Ok(Self::upgrade(request, upgrade, admission, shutdown_tx).await);
-        }
 
         let response = match (method, path) {
             (&Method::GET, "/healthy") => Response::new(Full::new(Bytes::new())),
@@ -563,79 +429,6 @@ impl ApiServer {
                 .unwrap(),
         }
     }
-
-    /// Validates and upgrades an HTTP/1.1 `Upgrade` connection to a raw Unix
-    /// stream, allowing at most one active upgraded connection at a time.
-    ///
-    /// ```text
-    /// GET <upgrade.path>
-    ///   ├─ check HTTP/1.1 + Upgrade headers ──▶ mismatch ──▶ 426 Upgrade Required
-    ///   ├─ check empty body                 ──▶ has body ──▶ 400 Bad Request
-    ///   ├─ acquire permit (5s timeout)      ──▶ busy     ──▶ 503 Service Unavailable
-    ///   └─ 101 Switching Protocols ──▶ UpgradeHandler::serve
-    ///                                    ├─ Continue ──▶ keep accepting
-    ///                                    └─ Shutdown ──▶ stop server
-    /// ```
-    async fn upgrade(
-        mut request: Request<Incoming>,
-        upgrade: UpgradeHandler,
-        admission: Arc<Semaphore>,
-        shutdown_tx: watch::Sender<bool>,
-    ) -> Response<Full<Bytes>> {
-        if request.version() != Version::HTTP_11
-            || !upgrade.protocol.matches_headers(request.headers())
-        {
-            return Response::builder()
-                .status(StatusCode::UPGRADE_REQUIRED)
-                .header(UPGRADE, upgrade.protocol.name)
-                .body(Full::new(Bytes::from_static(b"control upgrade required\n")))
-                .unwrap();
-        }
-        if request.headers().contains_key(TRANSFER_ENCODING)
-            || request
-                .headers()
-                .get(CONTENT_LENGTH)
-                .is_some_and(|length| length.as_bytes() != b"0")
-        {
-            return Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(Full::new(Bytes::from_static(
-                    b"control request has a body\n",
-                )))
-                .unwrap();
-        }
-
-        let permit =
-            match tokio::time::timeout(Duration::from_secs(5), admission.acquire_owned()).await {
-                Ok(Ok(permit)) if !*shutdown_tx.borrow() => permit,
-                _ => {
-                    return Response::builder()
-                        .status(StatusCode::SERVICE_UNAVAILABLE)
-                        .body(Full::new(Bytes::from_static(b"control is busy\n")))
-                        .unwrap();
-                }
-            };
-
-        let on_upgrade = hyper::upgrade::on(&mut request);
-        let protocol = upgrade.protocol;
-        tokio::spawn(async move {
-            let _permit = permit;
-            match upgrade.serve(on_upgrade).await {
-                Ok(UpgradeAction::Shutdown) => {
-                    shutdown_tx.send_replace(true);
-                }
-                Ok(UpgradeAction::Continue) => {}
-                Err(err) => warn!("control connection failed: {}", err.report()),
-            }
-        });
-
-        Response::builder()
-            .status(StatusCode::SWITCHING_PROTOCOLS)
-            .header(CONNECTION, "Upgrade")
-            .header(UPGRADE, protocol.name)
-            .body(Full::new(Bytes::new()))
-            .unwrap()
-    }
 }
 
 /// Implements shutting down the API server on drop.
@@ -662,28 +455,9 @@ impl Drop for ApiServer {
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream as StdUnixStream;
 
     use super::*;
-
-    #[test]
-    fn test_upgrade_protocol_matches_headers() {
-        let expected = UpgradeProtocol {
-            path: "/control",
-            name: "nydus-fuse-control/1",
-        };
-        for (protocol, accepted) in [
-            ("nydus-fuse-control/1", true),
-            ("Nydus-Fuse-Control/1", true),
-            ("NYDUS-FUSE-CONTROL/1", true),
-            ("nydus-fuse-control/2", false),
-            ("other-control/1", false),
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert(CONNECTION, "Upgrade".parse().unwrap());
-            headers.insert(UPGRADE, protocol.parse().unwrap());
-            assert_eq!(expected.matches_headers(&headers), accepted, "{protocol}");
-        }
-    }
 
     #[test]
     fn test_serves_metrics_and_trace() {

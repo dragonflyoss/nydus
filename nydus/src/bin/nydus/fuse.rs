@@ -1,12 +1,12 @@
 use clap::Parser;
 use fuser::{Config as FuseConfig, MountOption, SessionACL};
+use nydus::api_server::ApiServer;
 use nydus::error::{Context, Error, Result};
-use nydus::fuse::upgrade::Startup;
-use nydus::fuse::ErofsFs;
+use nydus::fuse::{ErofsFs, FuseService};
 use nydus::sdnotify;
 use nydus::signal;
 use nydus_backend::{Backend, Local};
-use nydus_config::{default_runtime_dir, BackendConfig, Config, PrefetchConfig, PrefetchScope};
+use nydus_config::{BackendConfig, Config, PrefetchConfig, PrefetchScope};
 use nydus_core::{CacheOptions, ErofsReader, OndemandRecorder};
 use nydus_storage::prefetch::BlobPrefetcher;
 use nydus_telemetry::logging::init_tracing;
@@ -93,7 +93,7 @@ pub struct FuseCommand {
     #[arg(
         long,
         env = "NYDUS_FUSE_APISERVER",
-        help = "Optionally serve metrics and live FUSE upgrade control on this Unix socket, e.g. `unix:///run/nydus/api.sock`. Without it no API listener or direct hot upgrade is enabled"
+        help = "Optionally serve metrics and daemon API on this Unix socket, e.g. `unix:///run/nydus/api.sock`"
     )]
     apiserver: Option<String>,
 
@@ -158,11 +158,9 @@ impl FuseCommand {
     }
 
     fn run(&self, shutdown: Arc<AtomicBool>) -> Result<()> {
-        let api_socket = self
-            .apiserver
-            .as_deref()
-            .map(nydus::parse_unix_address)
-            .transpose()?;
+        if let Some(address) = self.apiserver.as_deref() {
+            nydus::parse_unix_address(address)?;
+        }
 
         // Initialize tracing.
         let _guards = init_tracing(
@@ -173,12 +171,12 @@ impl FuseCommand {
             self.console,
         )?;
 
-        self.serve(shutdown, api_socket)
+        self.serve(shutdown)
             .inspect_err(|err| error!("nydus fuse failed: {}", err.report()))
     }
 
     /// Mounts the image and serves it until `shutdown` is set.
-    fn serve(&self, shutdown: Arc<AtomicBool>, api_socket: Option<PathBuf>) -> Result<()> {
+    fn serve(&self, shutdown: Arc<AtomicBool>) -> Result<()> {
         // Load the optional storage config. CLI flags take precedence over config
         // values, so --blob-dir/--cache-dir override the backend/cache directories.
         let storage_config = match &self.config {
@@ -298,32 +296,31 @@ impl FuseCommand {
         ];
         config.n_threads = Some(self.threads);
         config.clone_fd = true;
-        let image_digest = api_socket.as_ref().map(|_| reader.image_digest());
-        let runtime_dir = storage_config
-            .as_ref()
-            .map_or_else(default_runtime_dir, |config| config.runtime_dir.clone());
-        let startup = Startup::new(
-            &self.mountpoint,
-            &runtime_dir,
-            api_socket,
-            image_digest.as_ref().map(|digest| digest.as_slice()),
-            reader.metrics().clone(),
-            ondemand_recorder,
-            backend,
-        )?;
 
-        // Start the watchdog keep-alive before a session exists: a daemon
-        // that cannot keep it up fails here, with no mount for the service
-        // manager's kill to take down.
+        // Start the watchdog keep-alive before mounting: a daemon that cannot
+        // keep it up fails here, with no mount for the service manager's kill
+        // to take down.
         let mut sdnotify = sdnotify::Client::from_env();
         if let Some(client) = &mut sdnotify {
             client.start()?;
         }
-        let session = startup.start(fs, &config, shutdown)?;
 
-        // The mount is served and a configured API endpoint is published, or
-        // its publication failed after a hot upgrade: report readiness to the
-        // service manager.
+        let service = FuseService::mount(fs, &self.mountpoint, &config)?;
+        let api_server = match self.apiserver.as_deref() {
+            Some(address) => {
+                let mut server = ApiServer::new(
+                    address,
+                    reader.metrics().clone(),
+                    ondemand_recorder,
+                    backend,
+                )
+                .context("failed to bind apiserver")?;
+                server.serve().context("failed to start apiserver")?;
+                Some(server)
+            }
+            None => None,
+        };
+
         if let Some(client) = &sdnotify {
             client.notify_ready();
         }
@@ -357,7 +354,12 @@ impl FuseCommand {
             }
         }
 
-        let result = session.serve(sdnotify.as_ref());
+        let result = service
+            .serve(&shutdown, sdnotify.as_ref())
+            .context("fuse session failed");
+        if let Some(server) = api_server {
+            server.shutdown();
+        }
 
         // The filesystem is unmounted: wind down the detached prefetch thread,
         // then refresh blob GC lock timestamps even if it still holds an
