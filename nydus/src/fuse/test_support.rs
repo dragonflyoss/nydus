@@ -18,11 +18,16 @@ pub(crate) enum Opcode {
     Read = 15,
     Statfs = 17,
     Release = 18,
+    Fsync = 20,
     Getxattr = 22,
     Listxattr = 23,
     Opendir = 27,
     Readdir = 28,
+    Fsyncdir = 30,
     Access = 34,
+    Ioctl = 39,
+    Lseek = 46,
+    Statx = 52,
 }
 
 /// Sends raw FUSE requests and returns each reply's errno and payload.

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use nydus_error::{Context, Error, Result};
 use serde::de::IgnoredAny;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::protocol::{Request, Response};
@@ -66,6 +66,17 @@ pub(crate) fn probe<I: Identity>(path: &Path, me: &I) -> Result<Option<Peer<I>>>
     })();
     match result {
         Ok(peer) => Ok(Some(peer)),
+        Err(err)
+            if err
+                .io_error()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            debug!(
+                "no predecessor control socket at {}; checking ownership",
+                path.display()
+            );
+            Ok(None)
+        }
         Err(err) if interrupted_transport(&err) => {
             warn!(
                 "direct handoff unavailable; checking ownership: {}",
@@ -485,6 +496,13 @@ mod tests {
             session_id: protected.then(|| Uuid::from_u128(1)),
         };
         peer.begin(&info).map(|handoff| handoff.is_none())
+    }
+
+    #[test]
+    fn probe_returns_none_when_control_socket_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.sock");
+        assert!(probe(&path, &LiveInfo::new()).unwrap().is_none());
     }
 
     #[test]
