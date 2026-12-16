@@ -97,9 +97,7 @@ jobs:
           CGO_ENABLED: 0
           GOOS: linux
           GOARCH: ${{ matrix.arch }}
-        run: |
-          cd nydusify
-          go build -ldflags "-s -w" -o nydusify .
+        run: make build-nydusify VERSION="${RELEASE_TAG}"
 
       - name: Build nydus-snapshotter
         env:

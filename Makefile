@@ -10,6 +10,9 @@ VERSION ?= $(shell git describe --match 'v[0-9]*' --dirty='.m' --always --tags)
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD)
 BUILD_TIME ?= $(shell date -u '+%Y-%m-%dT%H:%M:%SZ')
 
+NYDUSIFY_VERSION_PKG = github.com/dragonflyoss/nydus/nydusify/internal/version
+NYDUSIFY_LDFLAGS = -s -w -X $(NYDUSIFY_VERSION_PKG).GitVersion=$(VERSION) \
+	-X $(NYDUSIFY_VERSION_PKG).GitCommit=$(GIT_COMMIT) -X $(NYDUSIFY_VERSION_PKG).BuildTime=$(BUILD_TIME)
 SNAPSHOTTER_VERSION_PKG = github.com/dragonflyoss/nydus/nydus-snapshotter/internal/version
 SNAPSHOTTER_LDFLAGS = -s -w -X $(SNAPSHOTTER_VERSION_PKG).GitVersion=$(VERSION) \
 	-X $(SNAPSHOTTER_VERSION_PKG).GitCommit=$(GIT_COMMIT) -X $(SNAPSHOTTER_VERSION_PKG).BuildTime=$(BUILD_TIME)
@@ -75,7 +78,8 @@ build-coverage: build-ci build-nydusify
 .PHONY: build-coverage
 
 build-nydusify:
-	cd nydusify && $(GO) build -buildvcs=false $(COVERAGE_GO_BUILD) -o nydusify .
+	cd nydusify && CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false $(COVERAGE_GO_BUILD) \
+		-ldflags '$(NYDUSIFY_LDFLAGS)' -o nydusify .
 .PHONY: build-nydusify
 
 build-snapshotter:

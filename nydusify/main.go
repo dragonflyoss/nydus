@@ -31,6 +31,7 @@ import (
 	"github.com/dragonflyoss/nydus/nydusify/internal/optimizer"
 	"github.com/dragonflyoss/nydus/nydusify/internal/pipeline"
 	"github.com/dragonflyoss/nydus/nydusify/internal/remote"
+	"github.com/dragonflyoss/nydus/nydusify/internal/version"
 	"github.com/dragonflyoss/nydus/nydusify/pkg/nydus"
 )
 
@@ -39,8 +40,9 @@ var dragonflyStop func()
 
 func main() {
 	app := &cli.App{
-		Name:  "nydusify",
-		Usage: "Convert OCI images to nydus images",
+		Name:    "nydusify",
+		Usage:   "Convert OCI images to nydus images",
+		Version: version.String(),
 		Flags: []cli.Flag{
 			&cli.StringFlag{
 				Name:    "dragonfly-scheduler",
