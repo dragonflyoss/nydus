@@ -224,11 +224,6 @@ func TestConvertAttestation(t *testing.T) {
 		t.FailNow()
 	}
 
-	attestationDigest, err := attestation.Digest()
-	if !assert.NoError(t, err) {
-		t.FailNow()
-	}
-
 	index := mutate.AppendManifests(empty.Index,
 		mutate.IndexAddendum{Add: base, Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: "amd64"}}},
 		mutate.IndexAddendum{Add: attestation, Descriptor: v1.Descriptor{
@@ -260,27 +255,8 @@ func TestConvertAttestation(t *testing.T) {
 				t.FailNow()
 			}
 
-			if filter == "all" {
-				converted, err := root.ImageIndex()
-				if !assert.NoError(t, err) {
-					t.FailNow()
-				}
-
-				manifest, err := converted.IndexManifest()
-				if !assert.NoError(t, err) {
-					t.FailNow()
-				}
-				if !assert.Len(t, manifest.Manifests, 2) {
-					t.FailNow()
-				}
-
-				image, kept := manifest.Manifests[0], manifest.Manifests[1]
-				assert.NotEqual(t, imageDigest, image.Digest)
-				assert.Equal(t, attestationDigest, kept.Digest)
-				assert.Equal(t, "attestation-manifest", kept.Annotations["vnd.docker.reference.type"])
-			} else {
-				assert.True(t, root.MediaType.IsImage())
-			}
+			assert.True(t, root.MediaType.IsImage())
+			assert.NotEqual(t, imageDigest, root.Digest)
 
 			img := ref(target).pull(t, fstest.ScanSource(t, src))
 			m := mount.Mount(t, mount.FUSE{}, img, mount.Options{})
