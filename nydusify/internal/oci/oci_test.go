@@ -299,6 +299,17 @@ func TestDropIgnoredManifests(t *testing.T) {
 			},
 		},
 		{
+			name: "reject index with only ignored manifests",
+			root: func(t *testing.T, cs content.Store) ocispec.Descriptor {
+				return mockIndex(t, cs, mockAttestationManifest, mockSOCIIndexManifest, mockWindowsManifest)
+			},
+			expect: func(t *testing.T, cs content.Store, root, desc ocispec.Descriptor, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, "image index has no manifests to convert, only artifacts, attestations or windows images")
+				assert.Empty(desc)
+			},
+		},
+		{
 			name: "index missing from content store",
 			root: func(t *testing.T, cs content.Store) ocispec.Descriptor {
 				return ocispec.Descriptor{MediaType: ocispec.MediaTypeImageIndex, Digest: digest.FromString("missing"), Size: 7}
