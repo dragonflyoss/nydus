@@ -1,32 +1,19 @@
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::fs::ErofsFs;
-use super::mount::{connection_dead, finish_session, MountTable};
-use super::upgrade::{
-    validate_fuse_connection, FuseInitState, SessionOwner, SessionRuntimeHandle, SessionTransfer,
-};
-use crate::sdnotify;
 use nydus_error::{Context, Error, Result};
+use tracing::info;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum SessionOrigin {
-    Fresh,
-    Adopted,
-}
+use super::fs::ErofsFs;
+use crate::sdnotify;
 
-/// Background FUSE workers with ownership-aware teardown.
+/// Background FUSE workers and their mount lifecycle.
 pub struct FuseService {
     session: fuser::BackgroundSession,
+    fuse_fd: OwnedFd,
     mountpoint: PathBuf,
-    handle: SessionRuntimeHandle,
-    origin: SessionOrigin,
-    mount_dev: Option<String>,
-    /// The ownership guard, shared with the filesystem so workers keep it alive.
-    owner: Arc<Mutex<Option<SessionOwner>>>,
 }
 
 impl FuseService {
@@ -39,227 +26,109 @@ impl FuseService {
                 "FUSE mountpoint must be an absolute path".into(),
             ));
         }
-        let owner = Arc::clone(&fs.owner);
+
         let session = fuser::Session::new(fs, mountpoint, config).context("mount failed")?;
-        Self::start(session, mountpoint, SessionOrigin::Fresh, None, owner)
-    }
-
-    /// Adopts a transferred session with workers parked.
-    pub(super) fn adopt(
-        fs: ErofsFs,
-        mountpoint: &Path,
-        config: &fuser::Config,
-        transfer: SessionTransfer,
-        timeout: Duration,
-    ) -> Result<Self> {
-        let (metadata, fuse_fd) = transfer.into_adoption();
-        if Path::new(&metadata.mountpoint) != mountpoint {
-            return Err(Error::InvalidParameter(format!(
-                "session transfer mountpoint mismatch: transfer uses {}, adoption requested {}",
-                metadata.mountpoint,
-                mountpoint.display()
-            )));
-        }
-        validate_fuse_connection(fuse_fd.as_fd()).context("invalid handed-over FUSE connection")?;
-        let state = metadata.fuse_session_state;
-        let negotiated = fuser::InitFlags::from_bits_retain(state.negotiated_init_flags);
-        fs.restore_init_flags(negotiated);
-        let owner = Arc::clone(&fs.owner);
-        let session = fuser::Session::from_initialized_fd(
-            fs,
-            fuse_fd,
-            config.acl,
-            config.clone(),
-            fuser::InitState {
-                proto_version: fuser::Version(state.proto_major, state.proto_minor),
-                negotiated,
-                kernel_capabilities: fuser::InitFlags::from_bits_retain(state.kernel_init_flags),
-            },
-        )
-        .context("failed to build a session on the handed-over fd")?;
-        Self::start(
-            session,
-            mountpoint,
-            SessionOrigin::Adopted,
-            Some(timeout),
-            owner,
-        )
-        .context("failed to adopt fuse session")
-    }
-
-    fn start(
-        session: fuser::Session<ErofsFs>,
-        mountpoint: &Path,
-        origin: SessionOrigin,
-        park_timeout: Option<Duration>,
-        owner: Arc<Mutex<Option<SessionOwner>>>,
-    ) -> Result<Self> {
-        // Capture handoff state before spawn consumes the session.
         let fuse_fd = session
             .as_fd()
             .try_clone_to_owned()
             .context("failed to dup the fuse fd")?;
-        let fuser::InitState {
-            proto_version: fuser::Version(proto_major, proto_minor),
-            negotiated,
-            kernel_capabilities,
-        } = session.init_state();
-        let init_state = FuseInitState {
-            proto_major,
-            proto_minor,
-            negotiated_init_flags: negotiated.bits(),
-            kernel_init_flags: kernel_capabilities.bits(),
-        };
-        let mount_dev = Some(
-            MountTable::read()
-                .with_context(|| {
-                    format!(
-                        "failed to record the mount device of {}",
-                        mountpoint.display()
-                    )
-                })?
-                .entry_of(mountpoint)
-                .ok_or_else(|| {
-                    Error::Runtime(format!(
-                        "no mount device found for {}",
-                        mountpoint.display()
-                    ))
-                })?
-                .device,
-        );
-        let session = match park_timeout {
-            Some(timeout) => session
-                .spawn_paused(timeout)
-                .context("failed to prepare paused fuse workers")?,
-            None => session.spawn().context("spawn failed")?,
-        };
-        let handle =
-            SessionRuntimeHandle::new(session.pauser(), fuse_fd, init_state, Arc::clone(&owner));
+        let session = session.spawn().context("spawn failed")?;
+
         Ok(Self {
             session,
+            fuse_fd,
             mountpoint: mountpoint.to_path_buf(),
-            handle,
-            origin,
-            mount_dev,
-            owner,
         })
     }
 
-    pub(super) fn runtime_handle(&self) -> SessionRuntimeHandle {
-        self.handle.clone()
-    }
-
-    pub(super) fn set_owner(&mut self, owner: SessionOwner) -> Result<()> {
-        let mut slot = self.owner.lock().unwrap();
-        if slot.is_some() {
-            return Err(Error::Runtime(
-                "session ownership is already assigned".into(),
-            ));
-        }
-        *slot = Some(owner);
-        Ok(())
-    }
-
-    pub(super) fn start_serving(&self) {
-        self.handle.resume();
-    }
-
-    /// Stops a failed startup: unmount fresh resources, preserve adopted mounts for retry.
-    pub(super) fn stop_unpublished(self) -> Result<()> {
-        let FuseService {
-            session,
-            mountpoint,
-            handle,
-            origin,
-            mount_dev,
-            owner,
-        } = self;
-        let _owner = owner;
-        if origin == SessionOrigin::Adopted {
-            // An adopted session owns no mount, so this cannot unmount it.
-            handle.exit();
-            return session
-                .join()
-                .context("failed to join the stopped fuse successor");
-        }
-        let released = handle.lifecycle().is_released();
-        finish_session(session, &mountpoint, origin, released, mount_dev.as_deref())
-            .context("failed to stop unpublished FUSE session")
-    }
-
-    /// Serves until shutdown or connection exit, then tears down only the owned mount.
-    ///
-    /// Teardown starts by reporting `STOPPING=1` through `sdnotify`, whatever ended
-    /// serving: a termination signal, a session released in a handoff, or a dead
-    /// connection.
+    /// Serves until `shutdown` is set or the kernel FUSE connection ends, then
+    /// unmounts and joins the background workers.
     pub fn serve(
         self,
         shutdown: &AtomicBool,
         sdnotify: Option<&sdnotify::Client>,
     ) -> std::io::Result<()> {
         let FuseService {
-            session: bg,
+            session,
+            fuse_fd,
             mountpoint,
-            handle,
-            origin,
-            mount_dev,
-            owner,
         } = self;
 
-        let _owner = owner;
-        let lifecycle = handle.lifecycle();
-        let fuse_fd = handle.fuse_fd_owner();
-        while !shutdown.load(Ordering::Acquire)
-            && !lifecycle.is_released()
-            && !connection_dead(fuse_fd.as_fd())
-            && !bg.is_finished()
-        {
+        while !shutdown.load(Ordering::Acquire) && !connection_dead(fuse_fd.as_fd()) {
             std::thread::sleep(Duration::from_millis(100));
         }
         if let Some(client) = sdnotify {
             client.notify_stopping();
         }
-        // Even a dead connection must exclude a concurrent handoff before teardown.
-        lifecycle.begin_teardown();
-        finish_session(
-            bg,
-            &mountpoint,
-            origin,
-            lifecycle.is_released(),
-            mount_dev.as_deref(),
-        )
+        drop(fuse_fd);
+
+        info!("unmounting {}", mountpoint.display());
+        session.umount_and_join()
     }
+}
+
+/// Polls only for connection failure; queued requests must not trigger teardown.
+fn connection_dead(fd: BorrowedFd<'_>) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: polling one fd owned by the caller for the duration of the call.
+    let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+    ret > 0 && pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::net::{UnixDatagram, UnixStream};
+    use std::collections::HashSet;
+    use std::fs;
+    use std::os::unix::net::UnixDatagram;
+    use std::sync::Arc;
+
+    use nydus_core::build::bootstrap::BootstrapBuilder;
+    use nydus_core::build::inode::{build_tree, resolve_chunk_addrs};
+    use nydus_core::ErofsReader;
+    use nydus_format::erofs::EROFS_BLOCK_SIZE;
 
     use super::*;
-    use crate::fuse::upgrade::test_support::{empty_session, fuse_init_state};
+    use crate::fuse::test_support::Kernel;
 
-    fn stub_service(origin: SessionOrigin) -> (FuseService, UnixStream) {
-        let (session, kernel) = empty_session(fuser::InitFlags::empty());
-        let fuse_fd = session.as_fd().try_clone_to_owned().unwrap();
-        let background = if origin == SessionOrigin::Adopted {
-            session.spawn_paused(Duration::from_secs(5)).unwrap()
-        } else {
-            session.spawn().unwrap()
-        };
-        let owner = Arc::new(Mutex::new(None));
-        let handle = SessionRuntimeHandle::new(
-            background.pauser(),
-            fuse_fd,
-            fuse_init_state(),
-            Arc::clone(&owner),
+    struct EmptyFilesystem;
+
+    impl fuser::Filesystem for EmptyFilesystem {}
+
+    fn empty_erofs_fs() -> ErofsFs {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let mut writer = crate::build::plain_blob_writer(
+            fs::File::create(directory.path().join("data")).unwrap(),
+            EROFS_BLOCK_SIZE,
         );
+        let mut inodes =
+            build_tree(&source, &mut writer, EROFS_BLOCK_SIZE, &HashSet::new()).unwrap();
+        writer.finish().unwrap();
+        resolve_chunk_addrs(&mut inodes, &writer).unwrap();
+        let bootstrap = directory.path().join("bootstrap");
+        fs::write(
+            &bootstrap,
+            BootstrapBuilder::new(&mut inodes).build().unwrap(),
+        )
+        .unwrap();
+        ErofsFs::new(Arc::new(
+            ErofsReader::open_metadata_only(&bootstrap).unwrap(),
+        ))
+        .unwrap()
+    }
+
+    fn stub_service() -> (FuseService, Kernel) {
+        let (session, kernel) = Kernel::handshake(EmptyFilesystem);
+        let fuse_fd = session.as_fd().try_clone_to_owned().unwrap();
         let service = FuseService {
-            session: background,
-            mountpoint: PathBuf::from("/nonexistent-shutdown-unpublished-stub"),
-            handle,
-            origin,
-            mount_dev: None,
-            owner,
+            session: session.spawn().unwrap(),
+            fuse_fd,
+            mountpoint: PathBuf::from("/nonexistent-fuse-service-stub"),
         };
         (service, kernel)
     }
@@ -267,7 +136,7 @@ mod tests {
     #[test]
     fn mount_rejects_a_relative_mountpoint_before_mounting() {
         let err = FuseService::mount(
-            crate::fuse::upgrade::test_support::empty_filesystem(),
+            empty_erofs_fs(),
             Path::new("relative/mountpoint"),
             &fuser::Config::default(),
         )
@@ -277,43 +146,30 @@ mod tests {
     }
 
     #[test]
-    fn stop_unpublished_stops_fresh_and_adopted_sessions_without_a_real_mount() {
-        for origin in [SessionOrigin::Fresh, SessionOrigin::Adopted] {
-            let (service, _kernel) = stub_service(origin);
-            service.stop_unpublished().unwrap();
-        }
-    }
-
-    #[test]
     fn serving_observes_shutdown_without_a_signal_thread() {
-        let (service, _kernel) = stub_service(SessionOrigin::Adopted);
+        let (service, mut kernel) = stub_service();
+        kernel.destroy();
         service.serve(&AtomicBool::new(true), None).unwrap();
     }
 
     #[test]
     fn serving_reports_stopping_when_teardown_begins() {
-        let test_cases = vec![(true, false), (false, true)];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify.sock");
+        let receiver = UnixDatagram::bind(&path).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let sdnotify = sdnotify::Client::new(path, None);
+        let (service, mut kernel) = stub_service();
+        kernel.destroy();
 
-        for (shutdown, released) in test_cases {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("notify.sock");
-            let receiver = UnixDatagram::bind(&path).unwrap();
-            receiver
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let sdnotify = sdnotify::Client::new(path, None);
-            let (service, _kernel) = stub_service(SessionOrigin::Adopted);
-            if released {
-                let lifecycle = service.handle.lifecycle();
-                lifecycle.begin_handoff().unwrap();
-                lifecycle.mark_released().unwrap();
-            }
-            service
-                .serve(&AtomicBool::new(shutdown), Some(&sdnotify))
-                .unwrap();
-            let mut buffer = [0; 64];
-            let len = receiver.recv(&mut buffer).unwrap();
-            assert_eq!(String::from_utf8_lossy(&buffer[..len]).trim(), "STOPPING=1");
-        }
+        service
+            .serve(&AtomicBool::new(true), Some(&sdnotify))
+            .unwrap();
+
+        let mut buf = [0u8; 64];
+        let n = receiver.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"STOPPING=1\n");
     }
 }

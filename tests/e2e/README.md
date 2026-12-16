@@ -48,7 +48,6 @@ Only adapters with a daemon check its signal and exit behavior.
 | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | `conformance/`              | Filesystem conformance, run against every adapter: `TestFUSE`, `TestKernel`, `TestFileio`, `TestNBD`, `TestUblk`, `TestFanotify`. |
 | `api/`                      | Per-daemon metrics/trace isolation, HTTP method/path errors, disconnected clients, shutdown and stale Unix socket replacement.         |
-| `continuity/`               | FUSE hot upgrade with open handles, pre-ready rollback, live-owner exclusion, no-API operation and exact FD transfer.                  |
 | `build/`                    | `nydus build/merge/check/optimize` across every GA layout: output contract, fsck.erofs, reproducibility.                                |
 | `tar/`                      | OCI layer tarballs (Go and containerd corpora, generated and mutated layers, large files) convert to the tree `archive.Apply` produces. |
 | `export/`                   | `nydus export` reproduces the layer; build -> export -> build is a fixed point.                                                         |
@@ -112,10 +111,8 @@ requests by itself; nothing is called from `ci.yml`.
   This is a smaller PR search budget than four independent 150-second shards,
   not an equivalent amount of exploration. FUSE runs its complete conformance suite in
   one job; Fileio keeps semantics/lifecycle, zstd data and other-layout data separate,
-  retaining every case and mount mode. Backend faults run separately; API, registry and FUSE continuity
-  share the image-tools job. `make e2e-continuity` runs it locally;
-  `NYDUS_E2E_FUSE_PREDECESSOR=/absolute/path/to/nydus` selects a separate
-  hot-upgrade-capable predecessor (not the older image-format baseline).
+  retaining every case and mount mode. Backend faults run separately; API and registry
+  share the image-tools job.
   The image-tools job checks that the real GA CLI includes all required
   commands; registry/Dragonfly E2E exercise their compiled backends. Arbitrary
   reduced-feature binaries are no longer a PR matrix. The main Rust job
@@ -351,7 +348,6 @@ run by hand only).
 | `NYDUS_E2E_TAR_SEEDS` | Number of `TestRandomTars` seeds (default 200). |
 | `NYDUS_E2E_COMPATIBILITY_DIR` | Compatibility image directory (default `compatibility/testdata`). |
 | `NYDUS_E2E_COMPATIBILITY_VERSIONS` | Space-separated versions that must be present. |
-| `NYDUS_E2E_FUSE_PREDECESSOR` | Older hot-upgrade-capable nydus for the continuity suite. |
 | `NYDUS_E2E_DRAGONFLY_SCHEDULER` | Dragonfly scheduler address for the dragonfly suite. |
 | `NYDUS_SNAPSHOTTER_BIN` | nydus-snapshotter under test (default the in-tree `nydus-snapshotter/bin/nydus-snapshotter`). |
 | `NYDUS_E2E_CONTAINERD` | containerd binary the snapshotter suite runs, 1.6 or 2.x; without it the suite skips locally and fails under CI. |

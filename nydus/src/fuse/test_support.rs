@@ -25,6 +25,7 @@ pub(crate) enum Opcode {
     Readdir = 28,
     Fsyncdir = 30,
     Access = 34,
+    Destroy = 38,
     Ioctl = 39,
     Lseek = 46,
     Statx = 52,
@@ -44,22 +45,40 @@ impl Kernel {
     where
         FS: fuser::Filesystem + Send + Sync + 'static,
     {
-        let (daemon, stream) = UnixStream::pair().unwrap();
-        let session = fuser::Session::from_initialized_fd(
+        let (session, kernel) = Self::handshake(filesystem);
+        (session.spawn().unwrap(), kernel)
+    }
+
+    pub(crate) fn handshake<FS>(filesystem: FS) -> (fuser::Session<FS>, Self)
+    where
+        FS: fuser::Filesystem + Send + Sync + 'static,
+    {
+        let (daemon, mut stream) = UnixStream::pair().unwrap();
+        let mut init = Vec::with_capacity(56);
+        init.extend_from_slice(&56u32.to_le_bytes());
+        // FUSE_INIT = 26
+        init.extend_from_slice(&26u32.to_le_bytes());
+        init.extend_from_slice(&1u64.to_le_bytes());
+        init.extend_from_slice(&0u64.to_le_bytes());
+        init.extend_from_slice(&[0; 16]);
+        init.extend_from_slice(&7u32.to_le_bytes());
+        init.extend_from_slice(&31u32.to_le_bytes());
+        init.extend_from_slice(&0u32.to_le_bytes());
+        init.extend_from_slice(&0u32.to_le_bytes());
+        stream.write_all(&init).unwrap();
+
+        let session = fuser::Session::from_fd(
             filesystem,
             OwnedFd::from(daemon),
             fuser::SessionACL::All,
             fuser::Config::default(),
-            fuser::InitState {
-                proto_version: fuser::Version(7, 31),
-                negotiated: fuser::InitFlags::empty(),
-                kernel_capabilities: fuser::InitFlags::empty(),
-            },
         )
-        .unwrap()
-        .spawn()
         .unwrap();
-        (session, Self { stream, unique: 0 })
+
+        let mut kernel = Self { stream, unique: 1 };
+        let (error, unique, _) = kernel.message();
+        assert_eq!((error, unique), (0, 1));
+        (session, kernel)
     }
 
     pub(crate) fn request(&mut self, opcode: Opcode, nodeid: u64, body: &[u8]) -> (i32, Vec<u8>) {
@@ -140,5 +159,9 @@ impl Kernel {
         body[8..16].copy_from_slice(&offset.to_le_bytes());
         body[16..20].copy_from_slice(&size.to_le_bytes());
         self.request(Opcode::Read, nodeid, &body)
+    }
+
+    pub(crate) fn destroy(&mut self) {
+        assert_eq!(self.request(Opcode::Destroy, 0, &[]), (0, Vec::new()));
     }
 }

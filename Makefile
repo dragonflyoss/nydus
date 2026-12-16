@@ -152,13 +152,9 @@ e2e: build-ci build-nydusify
 	$(MAKE) e2e-run E2E_PKG='$(E2E_PKG)'
 .PHONY: e2e
 
-e2e-ga: E2E_PKG = ./conformance/... ./api/... ./continuity/... ./build/... ./tar/... ./export/... ./nydusify/... ./registry/... ./cache/... ./fault/... ./soak/... ./kernel/... ./util/...
+e2e-ga: E2E_PKG = ./conformance/... ./api/... ./build/... ./tar/... ./export/... ./nydusify/... ./registry/... ./cache/... ./fault/... ./soak/... ./kernel/... ./util/...
 e2e-ga: e2e
 .PHONY: e2e-ga
-
-e2e-continuity: E2E_PKG = ./continuity/...
-e2e-continuity: e2e
-.PHONY: e2e-continuity
 
 e2e-dragonfly: E2E_PKG = ./dragonfly/...
 e2e-dragonfly: e2e
