@@ -8,9 +8,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fuser::{
     AccessFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
-    INodeNo, InitFlags, KernelConfig, LockOwner, OpenFlags, PollEvents, PollFlags, PollNotifier,
-    ReplyAttr, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen,
-    ReplyPoll, ReplyStatfs, ReplyXattr, Request,
+    INodeNo, InitFlags, IoctlFlags, KernelConfig, LockOwner, OpenFlags, PollEvents, PollFlags,
+    PollNotifier, ReplyAttr, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry,
+    ReplyIoctl, ReplyLseek, ReplyOpen, ReplyPoll, ReplyStatfs, ReplyStatx, ReplyXattr, Request,
+    StatxMask,
 };
 
 use nydus_format::erofs::{
@@ -449,6 +450,21 @@ impl Filesystem for ErofsFs {
         }
     }
 
+    fn statx(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: Option<FileHandle>,
+        _flags: u32,
+        _mask: StatxMask,
+        reply: ReplyStatx,
+    ) {
+        // ENOSYS makes the kernel set fc->no_statx = 1 and serve statx(2) out
+        // of getattr without fuser's default "[Not Implemented]" warning on
+        // Linux 6.13+.
+        reply.error(Errno::ENOSYS);
+    }
+
     fn open(
         &self,
         _req: &Request,
@@ -515,6 +531,19 @@ impl Filesystem for ErofsFs {
         // flush. Implement this explicitly to avoid the fuser default ENOSYS
         // warning on every close() of duplicated file descriptors.
         reply.ok();
+    }
+
+    fn fsync(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        // Read-only filesystem: ENOSYS makes the kernel set fc->no_fsync = 1
+        // and return success to callers without fuser's default warning.
+        reply.error(Errno::ENOSYS);
     }
 
     fn read(
@@ -669,6 +698,19 @@ impl Filesystem for ErofsFs {
         reply.ok();
     }
 
+    fn fsyncdir(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        // Read-only filesystem: ENOSYS makes the kernel set fc->no_fsyncdir = 1
+        // and return success to callers without fuser's default warning.
+        reply.error(Errno::ENOSYS);
+    }
+
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         let _m = FsOpMetric::new(&self.metrics.fs, metrics::FsOp::Statfs);
         let sb = self.reader.superblock();
@@ -703,6 +745,38 @@ impl Filesystem for ErofsFs {
         // Let the kernel cache unsupported polling and use DEFAULT_POLLMASK.
         // Forwarding every poll can block a reader's network event loop behind
         // reads that occupy all FUSE workers and need that loop to make progress.
+        reply.error(Errno::ENOSYS);
+    }
+
+    fn ioctl(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _flags: IoctlFlags,
+        _cmd: u32,
+        _in_data: &[u8],
+        _out_size: u32,
+        reply: ReplyIoctl,
+    ) {
+        // Read-only EROFS images expose no ioctls (e.g. FS_IOC_GETFLAGS from
+        // OverlayFS copy-up). Reply ENOTTY explicitly to avoid fuser's default
+        // "[Not Implemented]" warning on every copy-up.
+        reply.error(Errno::ENOTTY);
+    }
+
+    fn lseek(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _offset: i64,
+        _whence: i32,
+        reply: ReplyLseek,
+    ) {
+        // ENOSYS makes the kernel set fc->no_lseek = 1 and fall back to
+        // generic_file_llseek without fuser's default "[Not Implemented]"
+        // warning on the first SEEK_DATA/SEEK_HOLE probe.
         reply.error(Errno::ENOSYS);
     }
 
@@ -1084,6 +1158,26 @@ mod tests {
         assert_eq!(
             kernel.request(Opcode::Access, file, &access),
             (0, Vec::new())
+        );
+        assert_eq!(
+            kernel.request(Opcode::Ioctl, file, &[0; 32]),
+            (-libc::ENOTTY, Vec::new())
+        );
+        assert_eq!(
+            kernel.request(Opcode::Lseek, file, &[0; 24]),
+            (-libc::ENOSYS, Vec::new())
+        );
+        assert_eq!(
+            kernel.request(Opcode::Statx, file, &[0; 24]),
+            (-libc::ENOSYS, Vec::new())
+        );
+        assert_eq!(
+            kernel.request(Opcode::Fsync, file, &[0; 16]),
+            (-libc::ENOSYS, Vec::new())
+        );
+        assert_eq!(
+            kernel.request(Opcode::Fsyncdir, dir, &[0; 16]),
+            (-libc::ENOSYS, Vec::new())
         );
         for flags in [libc::O_WRONLY, libc::O_RDWR] {
             assert_eq!(kernel.open(Opcode::Open, file, flags).0, -libc::EROFS);
