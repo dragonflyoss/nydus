@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nydus_error::{Context, Error, Result};
-use tracing::info;
+use tracing::warn;
 
 use super::fs::ErofsFs;
 use crate::sdnotify;
@@ -62,8 +62,25 @@ impl FuseService {
         }
         drop(fuse_fd);
 
-        info!("unmounting {}", mountpoint.display());
-        session.umount_and_join()
+        finish_unmount(&mountpoint, session.umount_and_join())
+    }
+}
+
+/// Treats `EBUSY` from `fuser::BackgroundSession::umount_and_join` as a clean
+/// shutdown: on Linux, `fuser` detaches lazily (`MNT_DETACH`) and only returns
+/// `EBUSY` after waiting for lingering client handles and detaching its session
+/// thread.
+fn finish_unmount(mountpoint: &Path, result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {
+            warn!(
+                "mount {} lazily detached while still in use; exiting",
+                mountpoint.display()
+            );
+            Ok(())
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -171,5 +188,22 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = receiver.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"STOPPING=1\n");
+    }
+
+    #[test]
+    fn finish_unmount_accepts_lazy_ebusy_and_propagates_other_errors() {
+        let mountpoint = Path::new("/mnt/nydus");
+        finish_unmount(mountpoint, Ok(())).unwrap();
+        finish_unmount(
+            mountpoint,
+            Err(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        )
+        .unwrap();
+        let err = finish_unmount(
+            mountpoint,
+            Err(std::io::Error::from_raw_os_error(libc::EIO)),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
     }
 }
