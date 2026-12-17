@@ -732,9 +732,9 @@ mod tests {
         let backend = backend();
         backend.inject(FaultRule::read(Fault::Delay(Duration::from_millis(30))));
 
-        let start = Instant::now();
+        let now = Instant::now();
         let data = read(&backend, 0, 4).unwrap();
-        let elapsed = start.elapsed();
+        let elapsed = now.elapsed();
 
         assert_eq!(data, blob_data(0, 4));
         assert!(elapsed >= Duration::from_millis(30));

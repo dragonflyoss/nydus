@@ -14,6 +14,9 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc/codes"
@@ -23,6 +26,7 @@ import (
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs"
 	fsmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs/mocks"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/preheat/mocks"
 )
 
@@ -214,8 +218,26 @@ func TestServer_PreheatImage(t *testing.T) {
 			fileSystem := fsmocks.NewMockFileSystem(ctl)
 			tc.mock(resolver.EXPECT(), fileSystem.EXPECT())
 
+			total := testutil.ToFloat64(metrics.PreheatRequestCount.WithLabelValues(metrics.PreheatOperationPreheatImage))
+			failures := testutil.ToFloat64(metrics.PreheatRequestFailureCount.WithLabelValues(metrics.PreheatOperationPreheatImage))
+			var before dto.Metric
+			assert.NoError(t, metrics.PreheatRequestDuration.WithLabelValues(metrics.PreheatOperationPreheatImage).(prometheus.Metric).Write(&before))
+
 			_, err := NewServer(resolver, fileSystem).PreheatImage(t.Context(), tc.req)
 			tc.expect(t, err)
+
+			assert := assert.New(t)
+			var after dto.Metric
+			assert.NoError(metrics.PreheatRequestDuration.WithLabelValues(metrics.PreheatOperationPreheatImage).(prometheus.Metric).Write(&after))
+			assert.Equal(total+1, testutil.ToFloat64(metrics.PreheatRequestCount.WithLabelValues(metrics.PreheatOperationPreheatImage)))
+			if err != nil {
+				assert.Equal(failures+1, testutil.ToFloat64(metrics.PreheatRequestFailureCount.WithLabelValues(metrics.PreheatOperationPreheatImage)))
+				assert.Equal(before.GetHistogram().GetSampleCount(), after.GetHistogram().GetSampleCount())
+				return
+			}
+
+			assert.Equal(failures, testutil.ToFloat64(metrics.PreheatRequestFailureCount.WithLabelValues(metrics.PreheatOperationPreheatImage)))
+			assert.Equal(before.GetHistogram().GetSampleCount()+1, after.GetHistogram().GetSampleCount())
 		})
 	}
 }
@@ -353,8 +375,26 @@ func TestServer_StatPreheatImage(t *testing.T) {
 			fileSystem := fsmocks.NewMockFileSystem(ctl)
 			tc.mock(resolver.EXPECT(), fileSystem.EXPECT())
 
+			total := testutil.ToFloat64(metrics.PreheatRequestCount.WithLabelValues(metrics.PreheatOperationStatPreheatImage))
+			failures := testutil.ToFloat64(metrics.PreheatRequestFailureCount.WithLabelValues(metrics.PreheatOperationStatPreheatImage))
+			var before dto.Metric
+			assert.NoError(t, metrics.PreheatRequestDuration.WithLabelValues(metrics.PreheatOperationStatPreheatImage).(prometheus.Metric).Write(&before))
+
 			resp, err := NewServer(resolver, fileSystem).StatPreheatImage(t.Context(), tc.req)
 			tc.expect(t, resp, err)
+
+			assert := assert.New(t)
+			var after dto.Metric
+			assert.NoError(metrics.PreheatRequestDuration.WithLabelValues(metrics.PreheatOperationStatPreheatImage).(prometheus.Metric).Write(&after))
+			assert.Equal(total+1, testutil.ToFloat64(metrics.PreheatRequestCount.WithLabelValues(metrics.PreheatOperationStatPreheatImage)))
+			if err != nil {
+				assert.Equal(failures+1, testutil.ToFloat64(metrics.PreheatRequestFailureCount.WithLabelValues(metrics.PreheatOperationStatPreheatImage)))
+				assert.Equal(before.GetHistogram().GetSampleCount(), after.GetHistogram().GetSampleCount())
+				return
+			}
+
+			assert.Equal(failures, testutil.ToFloat64(metrics.PreheatRequestFailureCount.WithLabelValues(metrics.PreheatOperationStatPreheatImage)))
+			assert.Equal(before.GetHistogram().GetSampleCount()+1, after.GetHistogram().GetSampleCount())
 		})
 	}
 }

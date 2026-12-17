@@ -21,9 +21,13 @@ import (
 	"github.com/containerd/containerd/v2/core/snapshots/testsuite"
 	"github.com/containerd/containerd/v2/pkg/snapshotters"
 	"github.com/containerd/errdefs"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 
 	nydusfs "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
 )
 
 var (
@@ -544,6 +548,368 @@ func TestSnapshotter_Usage(t *testing.T) {
 				entries, err := os.ReadDir(snapshotsDir)
 				assert.NoError(err)
 				assert.Len(entries, 1)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sn, err := New(t.TempDir(), nil)
+			if !assert.NoError(t, err) {
+				t.FailNow()
+			}
+			defer func() { assert.NoError(t, sn.Close()) }()
+
+			tc.expect(t, sn)
+		})
+	}
+}
+
+func TestSnapshotter_OperationMetrics(t *testing.T) {
+	tests := []struct {
+		name      string
+		operation string
+		run       func(t *testing.T, sn Snapshotter, root string)
+		wantFail  bool
+		check     func(t *testing.T)
+	}{
+		{
+			name:      "prepare success",
+			operation: metrics.SnapshotOperationPrepare,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				_, err := sn.Prepare(t.Context(), "active", "")
+				assert.NoError(t, err)
+			},
+		},
+		{
+			name:      "prepare remote nydus data layer counts as success without double-counting stat or commit",
+			operation: metrics.SnapshotOperationPrepare,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				statBefore := testutil.ToFloat64(metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationStat))
+				commitBefore := testutil.ToFloat64(metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationCommit))
+				_, err := sn.Prepare(t.Context(), mockBlobExtractKey, "", snapshots.WithLabels(mockBlobLabels))
+				assert.ErrorIs(t, err, errdefs.ErrAlreadyExists)
+				assert.Equal(t, statBefore, testutil.ToFloat64(metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationStat)))
+				assert.Equal(t, commitBefore, testutil.ToFloat64(metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationCommit)))
+			},
+		},
+		{
+			name:      "prepare duplicate active key counts as failure",
+			operation: metrics.SnapshotOperationPrepare,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				_, err := sn.Prepare(t.Context(), "active", "")
+				assert.NoError(t, err)
+				total := testutil.ToFloat64(metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationPrepare))
+				failures := testutil.ToFloat64(metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationPrepare))
+				var before dto.Metric
+				assert.NoError(t, metrics.SnapshotOperationDuration.WithLabelValues(metrics.SnapshotOperationPrepare).(prometheus.Metric).Write(&before))
+
+				_, err = sn.Prepare(t.Context(), "active", "")
+				assert.ErrorIs(t, err, errdefs.ErrAlreadyExists)
+				var after dto.Metric
+				assert.NoError(t, metrics.SnapshotOperationDuration.WithLabelValues(metrics.SnapshotOperationPrepare).(prometheus.Metric).Write(&after))
+				assert.Equal(t, total+1, testutil.ToFloat64(metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationPrepare)))
+				assert.Equal(t, failures+1, testutil.ToFloat64(metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationPrepare)))
+				assert.Equal(t, before.GetHistogram().GetSampleCount(), after.GetHistogram().GetSampleCount())
+			},
+			check: func(t *testing.T) {},
+		},
+		{
+			name:      "prepare mount failure rolls back without counting remove",
+			operation: metrics.SnapshotOperationPrepare,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				ctx := t.Context()
+				_, err := sn.Prepare(ctx, mockBlobExtractKey, "", snapshots.WithLabels(mockBlobLabels))
+				assert.ErrorIs(t, err, errdefs.ErrAlreadyExists)
+
+				removeBefore := testutil.ToFloat64(metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationRemove))
+				total := testutil.ToFloat64(metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationPrepare))
+				failures := testutil.ToFloat64(metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationPrepare))
+
+				_, err = sn.Prepare(ctx, "container", mockBlobChainID)
+				assert.ErrorIs(t, err, errdefs.ErrFailedPrecondition)
+				assert.Equal(t, removeBefore, testutil.ToFloat64(metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationRemove)))
+				assert.Equal(t, total+1, testutil.ToFloat64(metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationPrepare)))
+				assert.Equal(t, failures+1, testutil.ToFloat64(metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationPrepare)))
+			},
+			check: func(t *testing.T) {},
+		},
+		{
+			name:      "stat success",
+			operation: metrics.SnapshotOperationStat,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				_, err := sn.Prepare(t.Context(), "active", "")
+				assert.NoError(t, err)
+				_, err = sn.Stat(t.Context(), "active")
+				assert.NoError(t, err)
+			},
+		},
+		{
+			name:      "stat failure",
+			operation: metrics.SnapshotOperationStat,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				_, err := sn.Stat(t.Context(), "missing")
+				assert.ErrorIs(t, err, errdefs.ErrNotFound)
+			},
+			wantFail: true,
+		},
+		{
+			name:      "update success",
+			operation: metrics.SnapshotOperationUpdate,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				_, err := sn.Prepare(t.Context(), "active", "")
+				assert.NoError(t, err)
+				_, err = sn.Update(t.Context(), snapshots.Info{Name: "active", Labels: map[string]string{"k": "v"}}, "labels")
+				assert.NoError(t, err)
+			},
+		},
+		{
+			name:      "update failure",
+			operation: metrics.SnapshotOperationUpdate,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				_, err := sn.Update(t.Context(), snapshots.Info{Name: "missing"}, "labels")
+				assert.ErrorIs(t, err, errdefs.ErrNotFound)
+			},
+			wantFail: true,
+		},
+		{
+			name:      "usage success",
+			operation: metrics.SnapshotOperationUsage,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				_, err := sn.Prepare(t.Context(), "active", "")
+				assert.NoError(t, err)
+				_, err = sn.Usage(t.Context(), "active")
+				assert.NoError(t, err)
+			},
+		},
+		{
+			name:      "usage failure",
+			operation: metrics.SnapshotOperationUsage,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				_, err := sn.Usage(t.Context(), "missing")
+				assert.ErrorIs(t, err, errdefs.ErrNotFound)
+			},
+			wantFail: true,
+		},
+		{
+			name:      "view success",
+			operation: metrics.SnapshotOperationView,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				_, err := sn.View(t.Context(), "view", "")
+				assert.NoError(t, err)
+			},
+		},
+		{
+			name:      "view failure",
+			operation: metrics.SnapshotOperationView,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				_, err := sn.View(t.Context(), "view", "missing")
+				assert.ErrorIs(t, err, errdefs.ErrNotFound)
+			},
+			wantFail: true,
+		},
+		{
+			name:      "mounts success",
+			operation: metrics.SnapshotOperationMounts,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				_, err := sn.Prepare(t.Context(), "active", "")
+				assert.NoError(t, err)
+				_, err = sn.Mounts(t.Context(), "active")
+				assert.NoError(t, err)
+			},
+		},
+		{
+			name:      "mounts failure",
+			operation: metrics.SnapshotOperationMounts,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				_, err := sn.Mounts(t.Context(), "missing")
+				assert.ErrorIs(t, err, errdefs.ErrNotFound)
+			},
+			wantFail: true,
+		},
+		{
+			name:      "commit success",
+			operation: metrics.SnapshotOperationCommit,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				_, err := sn.Prepare(t.Context(), "active", "")
+				assert.NoError(t, err)
+				assert.NoError(t, sn.Commit(t.Context(), "committed", "active"))
+			},
+		},
+		{
+			name:      "commit failure",
+			operation: metrics.SnapshotOperationCommit,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				assert.ErrorIs(t, sn.Commit(t.Context(), "committed", "missing"), errdefs.ErrNotFound)
+			},
+			wantFail: true,
+		},
+		{
+			name:      "remove success",
+			operation: metrics.SnapshotOperationRemove,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				_, err := sn.Prepare(t.Context(), "active", "")
+				assert.NoError(t, err)
+				assert.NoError(t, sn.Remove(t.Context(), "active"))
+			},
+		},
+		{
+			name:      "remove failure",
+			operation: metrics.SnapshotOperationRemove,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				assert.ErrorIs(t, sn.Remove(t.Context(), "missing"), errdefs.ErrNotFound)
+			},
+			wantFail: true,
+		},
+		{
+			name:      "walk success",
+			operation: metrics.SnapshotOperationWalk,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				assert.NoError(t, sn.Walk(t.Context(), func(context.Context, snapshots.Info) error { return nil }))
+			},
+		},
+		{
+			name:      "walk failure",
+			operation: metrics.SnapshotOperationWalk,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				_, err := sn.Prepare(t.Context(), "active", "")
+				assert.NoError(t, err)
+				assert.EqualError(t, sn.Walk(t.Context(), func(context.Context, snapshots.Info) error { return errors.New("foo") }), "foo")
+			},
+			wantFail: true,
+		},
+		{
+			name:      "cleanup success",
+			operation: metrics.SnapshotOperationCleanup,
+			run: func(t *testing.T, sn Snapshotter, _ string) {
+				assert.NoError(t, sn.Cleanup(t.Context()))
+			},
+		},
+		{
+			name:      "cleanup failure",
+			operation: metrics.SnapshotOperationCleanup,
+			run: func(t *testing.T, sn Snapshotter, root string) {
+				assert.NoError(t, os.RemoveAll(filepath.Join(root, snapshotsDirName)))
+				assert.ErrorIs(t, sn.Cleanup(t.Context()), os.ErrNotExist)
+			},
+			wantFail: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := assert.New(t)
+			root := t.TempDir()
+			sn, err := New(root, nil)
+			if !assert.NoError(err) {
+				t.FailNow()
+			}
+			defer func() { assert.NoError(sn.Close()) }()
+
+			if tc.check != nil {
+				tc.run(t, sn, root)
+				tc.check(t)
+				return
+			}
+
+			total := testutil.ToFloat64(metrics.SnapshotOperationCount.WithLabelValues(tc.operation))
+			failures := testutil.ToFloat64(metrics.SnapshotOperationFailureCount.WithLabelValues(tc.operation))
+			var before dto.Metric
+			assert.NoError(metrics.SnapshotOperationDuration.WithLabelValues(tc.operation).(prometheus.Metric).Write(&before))
+
+			tc.run(t, sn, root)
+
+			var after dto.Metric
+			assert.NoError(metrics.SnapshotOperationDuration.WithLabelValues(tc.operation).(prometheus.Metric).Write(&after))
+			assert.Equal(total+1, testutil.ToFloat64(metrics.SnapshotOperationCount.WithLabelValues(tc.operation)))
+			if tc.wantFail {
+				assert.Equal(failures+1, testutil.ToFloat64(metrics.SnapshotOperationFailureCount.WithLabelValues(tc.operation)))
+				assert.Equal(before.GetHistogram().GetSampleCount(), after.GetHistogram().GetSampleCount())
+				return
+			}
+
+			assert.Equal(failures, testutil.ToFloat64(metrics.SnapshotOperationFailureCount.WithLabelValues(tc.operation)))
+			assert.Equal(before.GetHistogram().GetSampleCount()+1, after.GetHistogram().GetSampleCount())
+		})
+	}
+}
+
+func TestSnapshotter_BootstrapPullMetrics(t *testing.T) {
+	tests := []struct {
+		name   string
+		expect func(t *testing.T, sn Snapshotter)
+	}{
+		{
+			name: "committed bootstrap pull observes duration and count",
+			expect: func(t *testing.T, sn Snapshotter) {
+				assert := assert.New(t)
+				ctx := t.Context()
+				total := testutil.ToFloat64(metrics.BootstrapPullCount)
+				failures := testutil.ToFloat64(metrics.BootstrapPullFailureCount)
+				var before dto.Metric
+				assert.NoError(metrics.BootstrapPullDuration.(prometheus.Metric).Write(&before))
+
+				_, err := sn.Prepare(ctx, mockBootstrapExtractKey, "", snapshots.WithLabels(mockBootstrapLabels))
+				assert.NoError(err)
+				assert.NoError(sn.Commit(ctx, mockBootstrapSnapshot, mockBootstrapExtractKey, snapshots.WithLabels(mockBootstrapLabels)))
+
+				var after dto.Metric
+				assert.NoError(metrics.BootstrapPullDuration.(prometheus.Metric).Write(&after))
+				assert.Equal(total+1, testutil.ToFloat64(metrics.BootstrapPullCount))
+				assert.Equal(failures, testutil.ToFloat64(metrics.BootstrapPullFailureCount))
+				assert.Equal(before.GetHistogram().GetSampleCount()+1, after.GetHistogram().GetSampleCount())
+
+				assert.NoError(sn.Remove(ctx, mockBootstrapSnapshot))
+				assert.Equal(total+1, testutil.ToFloat64(metrics.BootstrapPullCount))
+				assert.Equal(failures, testutil.ToFloat64(metrics.BootstrapPullFailureCount))
+			},
+		},
+		{
+			name: "removed active bootstrap pull counts failure",
+			expect: func(t *testing.T, sn Snapshotter) {
+				assert := assert.New(t)
+				ctx := t.Context()
+				total := testutil.ToFloat64(metrics.BootstrapPullCount)
+				failures := testutil.ToFloat64(metrics.BootstrapPullFailureCount)
+				var before dto.Metric
+				assert.NoError(metrics.BootstrapPullDuration.(prometheus.Metric).Write(&before))
+
+				_, err := sn.Prepare(ctx, mockBootstrapExtractKey, "", snapshots.WithLabels(mockBootstrapLabels))
+				assert.NoError(err)
+				assert.NoError(sn.Remove(ctx, mockBootstrapExtractKey))
+
+				var after dto.Metric
+				assert.NoError(metrics.BootstrapPullDuration.(prometheus.Metric).Write(&after))
+				assert.Equal(total+1, testutil.ToFloat64(metrics.BootstrapPullCount))
+				assert.Equal(failures+1, testutil.ToFloat64(metrics.BootstrapPullFailureCount))
+				assert.Equal(before.GetHistogram().GetSampleCount(), after.GetHistogram().GetSampleCount())
+			},
+		},
+		{
+			name: "plain oci unpack does not touch bootstrap pull metrics",
+			expect: func(t *testing.T, sn Snapshotter) {
+				assert := assert.New(t)
+				ctx := t.Context()
+				total := testutil.ToFloat64(metrics.BootstrapPullCount)
+				failures := testutil.ToFloat64(metrics.BootstrapPullFailureCount)
+				var before dto.Metric
+				assert.NoError(metrics.BootstrapPullDuration.(prometheus.Metric).Write(&before))
+
+				ociChainID := "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+				ociOpts := snapshots.WithLabels(map[string]string{labelSnapshotRef: ociChainID})
+				_, err := sn.Prepare(ctx, "k8s.io/1/extract-1 "+ociChainID, "", ociOpts)
+				assert.NoError(err)
+				assert.NoError(sn.Commit(ctx, "k8s.io/1/"+ociChainID, "k8s.io/1/extract-1 "+ociChainID, ociOpts))
+
+				_, err = sn.Prepare(ctx, "k8s.io/2/extract-2 "+ociChainID, "", ociOpts)
+				assert.NoError(err)
+				assert.NoError(sn.Remove(ctx, "k8s.io/2/extract-2 "+ociChainID))
+
+				var after dto.Metric
+				assert.NoError(metrics.BootstrapPullDuration.(prometheus.Metric).Write(&after))
+				assert.Equal(total, testutil.ToFloat64(metrics.BootstrapPullCount))
+				assert.Equal(failures, testutil.ToFloat64(metrics.BootstrapPullFailureCount))
+				assert.Equal(before.GetHistogram().GetSampleCount(), after.GetHistogram().GetSampleCount())
 			},
 		},
 	}

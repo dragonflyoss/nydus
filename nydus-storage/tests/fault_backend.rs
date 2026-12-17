@@ -224,7 +224,7 @@ fn read_at_coalesces_concurrent_misses_into_one_backend_read() {
     let delay = Duration::from_millis(100);
     backend.inject(FaultRule::read(Fault::Delay(delay)).overlapping(blob.compressed(1)));
 
-    let start = Instant::now();
+    let now = Instant::now();
     thread::scope(|scope| {
         let readers: Vec<_> = (0..8)
             .map(|_| scope.spawn(|| read(&cached, blob.logical(1))))
@@ -237,7 +237,7 @@ fn read_at_coalesces_concurrent_misses_into_one_backend_read() {
         }
     });
 
-    assert!(start.elapsed() >= delay);
+    assert!(now.elapsed() >= delay);
     assert_eq!(backend.read_calls(), 1);
 }
 
@@ -306,14 +306,14 @@ fn prefetch_open_waiting_on_the_backend_does_not_block_an_ondemand_open() {
         thread::sleep(Duration::from_millis(1));
     }
 
-    let start = Instant::now();
+    let now = Instant::now();
     let cached = caches.cache(1, ReadKind::Ondemand).unwrap();
 
     assert_eq!(
         read(cached.as_ref(), blob.logical(0)).unwrap(),
         blob.expected(blob.logical(0))
     );
-    assert!(start.elapsed() < delay / 2);
+    assert!(now.elapsed() < delay / 2);
     assert!(Arc::ptr_eq(&prefetch.join().unwrap().unwrap(), &cached));
 }
 

@@ -12,6 +12,7 @@ import (
 	"cmp"
 	"context"
 	"strings"
+	"time"
 
 	"github.com/containerd/errdefs/pkg/errgrpc"
 	"google.golang.org/grpc/codes"
@@ -22,6 +23,7 @@ import (
 	nydussnapshotterv1 "d7y.io/api/v2/pkg/apis/nydussnapshotter/v1"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
 )
 
 const (
@@ -96,7 +98,10 @@ func NewServer(resolver Resolver, fileSystem fs.FileSystem) *Server {
 // preheat. The credential of the request is used by this preheat only; no
 // error names it.
 func (s *Server) PreheatImage(ctx context.Context, req *nydussnapshotterv1.PreheatImageRequest) (*emptypb.Empty, error) {
+	start := time.Now()
+	metrics.PreheatRequestCount.WithLabelValues(metrics.PreheatOperationPreheatImage).Inc()
 	if err := req.Validate(); err != nil {
+		metrics.PreheatRequestFailureCount.WithLabelValues(metrics.PreheatOperationPreheatImage).Inc()
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
@@ -108,35 +113,44 @@ func (s *Server) PreheatImage(ctx context.Context, req *nydussnapshotterv1.Prehe
 
 	// A colon ends the username of a basic credential.
 	if strings.Contains(credential.Username, ":") {
+		metrics.PreheatRequestFailureCount.WithLabelValues(metrics.PreheatOperationPreheatImage).Inc()
 		return nil, status.Error(codes.InvalidArgument, "invalid PreheatImageRequest.BasicAuth.Username: value must not contain a colon")
 	}
 
 	image, err := s.resolver.Resolve(ctx, cmp.Or(req.GetNamespace(), defaultNamespace), req.GetImage())
 	if err != nil {
+		metrics.PreheatRequestFailureCount.WithLabelValues(metrics.PreheatOperationPreheatImage).Inc()
 		return nil, errgrpc.ToGRPC(err)
 	}
 
 	if err := s.fileSystem.PreheatImage(ctx, image, credential); err != nil {
+		metrics.PreheatRequestFailureCount.WithLabelValues(metrics.PreheatOperationPreheatImage).Inc()
 		return nil, errgrpc.ToGRPC(err)
 	}
 
+	metrics.PreheatRequestDuration.WithLabelValues(metrics.PreheatOperationPreheatImage).Observe(float64(time.Since(start).Milliseconds()))
 	return &emptypb.Empty{}, nil
 }
 
 // StatPreheatImage resolves an image containerd has pulled and returns the
 // state of its preheat and of every blob of the image.
 func (s *Server) StatPreheatImage(ctx context.Context, req *nydussnapshotterv1.StatPreheatImageRequest) (*nydussnapshotterv1.StatPreheatImageResponse, error) {
+	start := time.Now()
+	metrics.PreheatRequestCount.WithLabelValues(metrics.PreheatOperationStatPreheatImage).Inc()
 	if err := req.Validate(); err != nil {
+		metrics.PreheatRequestFailureCount.WithLabelValues(metrics.PreheatOperationStatPreheatImage).Inc()
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
 	image, err := s.resolver.Resolve(ctx, cmp.Or(req.GetNamespace(), defaultNamespace), req.GetImage())
 	if err != nil {
+		metrics.PreheatRequestFailureCount.WithLabelValues(metrics.PreheatOperationStatPreheatImage).Inc()
 		return nil, errgrpc.ToGRPC(err)
 	}
 
 	preheat, err := s.fileSystem.StatPreheat(image.ChainID)
 	if err != nil {
+		metrics.PreheatRequestFailureCount.WithLabelValues(metrics.PreheatOperationStatPreheatImage).Inc()
 		return nil, errgrpc.ToGRPC(err)
 	}
 
@@ -168,5 +182,6 @@ func (s *Server) StatPreheatImage(ctx context.Context, req *nydussnapshotterv1.S
 		resp.Description = &preheat.Description
 	}
 
+	metrics.PreheatRequestDuration.WithLabelValues(metrics.PreheatOperationStatPreheatImage).Observe(float64(time.Since(start).Milliseconds()))
 	return resp, nil
 }

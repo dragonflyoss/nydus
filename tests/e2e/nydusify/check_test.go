@@ -192,7 +192,7 @@ exec %q "$@"
 				}
 			})
 
-			started := time.Now()
+			start := time.Now()
 
 			d := mount.StartDaemon(t, env.WorkDir(t), "check-target-failure", checkBinary,
 				"check", "--source", target, "--target", target, "--builder", builder,
@@ -221,7 +221,7 @@ exec %q "$@"
 			}
 
 			if failure == "ForcedUnmount" {
-				assert.GreaterOrEqual(t, time.Since(started), 10*time.Second)
+				assert.GreaterOrEqual(t, time.Since(start), 10*time.Second)
 				calls, err := os.ReadFile(unmountCalls)
 				if !assert.NoError(t, err) {
 					t.FailNow()

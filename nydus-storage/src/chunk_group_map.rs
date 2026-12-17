@@ -69,7 +69,7 @@ pub(crate) struct ResetGuard<'a> {
 
 impl<'a> ResetGuard<'a> {
     fn exclusive(map: &'a ChunkGroupMap) -> io::Result<Self> {
-        let start = std::time::Instant::now();
+        let now = std::time::Instant::now();
         loop {
             if unsafe { libc::flock(map._file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                 break;
@@ -78,7 +78,7 @@ impl<'a> ResetGuard<'a> {
             if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
                 return Err(err);
             }
-            if start.elapsed() >= std::time::Duration::from_secs(2) {
+            if now.elapsed() >= std::time::Duration::from_secs(2) {
                 tracing::warn!("timed out waiting for chunk group map reset lock");
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -830,7 +830,7 @@ mod tests {
         // set_ready; the mmap version must stay in-memory fast.
         let chunk_group_count = 1_000_000usize;
 
-        let start = std::time::Instant::now();
+        let now = std::time::Instant::now();
         let map = ChunkGroupMap::open(&path, chunk_group_count).unwrap();
         for index in 0..chunk_group_count {
             map.set_ready(index).unwrap();
@@ -839,7 +839,7 @@ mod tests {
             assert!(map.is_ready(index).unwrap());
         }
         assert!(map.latch_all_ready());
-        let elapsed = start.elapsed();
+        let elapsed = now.elapsed();
         // Generous bound (debug builds included): catches only pathological
         // regressions such as reintroducing per-bit file I/O.
         assert!(

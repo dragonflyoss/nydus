@@ -18,12 +18,16 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/cgroup"
 	cgroupmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/cgroup/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/config"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/registry"
 )
 
@@ -157,11 +161,18 @@ func TestFileSystem_PreheatImage(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image) {
 				assert := assert.New(t)
+				total := testutil.ToFloat64(metrics.PreheatCount)
+				failures := testutil.ToFloat64(metrics.PreheatFailureCount)
+				var before dto.Metric
+				assert.NoError(metrics.PreheatDuration.(prometheus.Metric).Write(&before))
+
 				assert.NoError(f.PreheatImage(t.Context(), image, mockPreheatCredential))
 				assert.Eventually(func() bool {
 					preheat, err := f.StatPreheat(mockChainID)
 					return err == nil && preheat.State == PreheatStateSucceeded
 				}, time.Second, time.Millisecond)
+
+				f.Close()
 
 				preheat, err := f.StatPreheat(mockChainID)
 				assert.NoError(err)
@@ -170,6 +181,12 @@ func TestFileSystem_PreheatImage(t *testing.T) {
 				assert.Empty(preheat.Description)
 				assert.NoDirExists(f.cfg.Load().PreheatRuntimeDir(mockID))
 				assert.NoDirExists(f.cfg.Load().PreheatRootDir(mockID))
+
+				var after dto.Metric
+				assert.NoError(metrics.PreheatDuration.(prometheus.Metric).Write(&after))
+				assert.Equal(total+1, testutil.ToFloat64(metrics.PreheatCount))
+				assert.Equal(failures, testutil.ToFloat64(metrics.PreheatFailureCount))
+				assert.Equal(before.GetHistogram().GetSampleCount()+1, after.GetHistogram().GetSampleCount())
 			},
 		},
 		{
@@ -283,11 +300,18 @@ func TestFileSystem_PreheatImage(t *testing.T) {
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image) {
 				assert := assert.New(t)
+				total := testutil.ToFloat64(metrics.PreheatCount)
+				failures := testutil.ToFloat64(metrics.PreheatFailureCount)
+				var before dto.Metric
+				assert.NoError(metrics.PreheatDuration.(prometheus.Metric).Write(&before))
+
 				assert.NoError(f.PreheatImage(t.Context(), image, mockPreheatCredential))
 				assert.Eventually(func() bool {
 					preheat, err := f.StatPreheat(mockChainID)
 					return err == nil && preheat.State == PreheatStateFailed
 				}, time.Second, time.Millisecond)
+
+				f.Close()
 
 				preheat, err := f.StatPreheat(mockChainID)
 				assert.NoError(err)
@@ -296,6 +320,12 @@ func TestFileSystem_PreheatImage(t *testing.T) {
 				assert.Equal(mockPreheatFailed.Blobs, preheat.Blobs)
 				assert.NoDirExists(f.cfg.Load().PreheatRuntimeDir(mockID))
 				assert.DirExists(f.cfg.Load().PreheatLogDir(mockID))
+
+				var after dto.Metric
+				assert.NoError(metrics.PreheatDuration.(prometheus.Metric).Write(&after))
+				assert.Equal(total+1, testutil.ToFloat64(metrics.PreheatCount))
+				assert.Equal(failures+1, testutil.ToFloat64(metrics.PreheatFailureCount))
+				assert.Equal(before.GetHistogram().GetSampleCount(), after.GetHistogram().GetSampleCount())
 			},
 		},
 		{

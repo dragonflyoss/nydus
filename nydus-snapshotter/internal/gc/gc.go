@@ -112,34 +112,48 @@ func (g *GC) Run(ctx context.Context) {
 //	[3] evict in batches under per-blob exclusive .gc.lock
 //	    evictBatch ─▶ blob.evict (LOCK_EX ─▶ recheck .gc.lock mtime ─▶ unlink files, .gc.lock last)
 func (g *GC) evict(ctx context.Context) error {
+	start := time.Now()
+	metrics.CacheGCCount.Inc()
 	committed, err := g.committed(ctx)
 	if err != nil {
+		metrics.CacheGCFailureCount.Inc()
 		return err
 	}
 
 	// Scan cached blobs and sweep stale temporary files.
 	blobs, err := g.scan(ctx)
 	if err != nil {
+		metrics.CacheGCFailureCount.Inc()
 		return err
 	}
 
 	// Select blobs to evict by orphan, TTL, and disk usage thresholds.
-	evictions, err := g.selectEvictions(ctx, blobs, committed)
+	evictions, cacheSize, err := g.selectEvictions(ctx, blobs, committed)
 	if err != nil {
+		metrics.CacheGCFailureCount.Inc()
 		return err
 	}
 
 	if len(evictions) == 0 {
+		metrics.CacheBytesGauge.Set(float64(cacheSize))
+		metrics.CacheGCDuration.Observe(float64(time.Since(start).Milliseconds()))
 		return nil
 	}
 
 	// Evict in batches.
+	var evictedSize uint64
 	for batch := range slices.Chunk(evictions, evictBatchSize) {
-		if err := g.evictBatch(ctx, batch); err != nil {
+		evicted, err := g.evictBatch(ctx, batch)
+		evictedSize += evicted
+		if err != nil {
+			metrics.CacheBytesGauge.Set(float64(cacheSize - min(cacheSize, evictedSize)))
+			metrics.CacheGCFailureCount.Inc()
 			return err
 		}
 	}
 
+	metrics.CacheBytesGauge.Set(float64(cacheSize - min(cacheSize, evictedSize)))
+	metrics.CacheGCDuration.Observe(float64(time.Since(start).Milliseconds()))
 	return nil
 }
 
@@ -211,7 +225,7 @@ func (g *GC) scan(ctx context.Context) ([]*blob, error) {
 //  3. Least recently used blobs when disk usage exceeds the high threshold.
 //
 // Blobs in use by running processes or newer than minEvictAge are skipped.
-func (g *GC) selectEvictions(ctx context.Context, blobs []*blob, committed map[string]struct{}) ([]eviction, error) {
+func (g *GC) selectEvictions(ctx context.Context, blobs []*blob, committed map[string]struct{}) ([]eviction, uint64, error) {
 	var (
 		now        = time.Now()
 		evictions  []eviction
@@ -245,10 +259,10 @@ func (g *GC) selectEvictions(ctx context.Context, blobs []*blob, committed map[s
 	// Evict least recently used blobs when disk usage exceeds the high threshold.
 	usedSize, totalSize, err := g.diskUsage(cacheSize)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
-	return append(evictions, g.selectByDiskUsage(ctx, usedSize, totalSize, evictSize, candidates)...), nil
+	return append(evictions, g.selectByDiskUsage(ctx, usedSize, totalSize, evictSize, candidates)...), cacheSize, nil
 }
 
 // selectByDiskUsage picks least recently used blobs once disk usage reaches
@@ -292,11 +306,13 @@ func (g *GC) selectByDiskUsage(ctx context.Context, usedSize, totalSize, evictSi
 	return evictions
 }
 
-// evictBatch evicts each target under its exclusive GC lock and records metrics.
-func (g *GC) evictBatch(ctx context.Context, batch []eviction) error {
+// evictBatch evicts each target under its exclusive GC lock, records metrics
+// and returns the evicted size in bytes.
+func (g *GC) evictBatch(ctx context.Context, batch []eviction) (uint64, error) {
+	var evictedSize uint64
 	for _, target := range batch {
 		if err := ctx.Err(); err != nil {
-			return err
+			return evictedSize, err
 		}
 
 		logger := log.G(ctx).WithFields(log.Fields{"blob": target.blob.id, "reason": target.reason})
@@ -310,11 +326,12 @@ func (g *GC) evictBatch(ctx context.Context, batch []eviction) error {
 			continue
 		}
 
+		evictedSize += target.blob.size
 		metrics.CacheEvictedBytesCount.WithLabelValues(target.reason).Add(float64(target.blob.size))
 		logger.WithField("bytes", target.blob.size).Info("evicted blob")
 	}
 
-	return nil
+	return evictedSize, nil
 }
 
 // diskUsage returns the used and total bytes the disk thresholds apply to.

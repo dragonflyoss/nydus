@@ -10,15 +10,18 @@
 //!             └─ GET realm (with Basic auth if configured) ──▶ cache token ──▶ retry
 //! ```
 
+use std::io;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use http_auth::ChallengeParser;
+use nydus_telemetry::metrics::Metrics;
 use parking_lot::RwLock;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::Deserialize;
-use std::io;
-use std::str::FromStr;
-use std::time::{Duration, Instant};
 use url::Url;
 
 use super::transport::Fetcher;
@@ -266,6 +269,9 @@ pub(crate) struct Authorizer {
     /// The lock one handshake holds while it answers a challenge, so a burst
     /// of challenged requests fetches one token and the rest reuse it.
     handshake: tokio::sync::Mutex<()>,
+
+    /// The metrics of the image the authorizer serves.
+    metrics: Arc<Metrics>,
 }
 
 /// Implements the registry authorizer.
@@ -274,7 +280,11 @@ impl Authorizer {
     /// and the bearer token `bearer`, both validated here. `bearer` is sent
     /// before any challenge, `basic` answers the challenge once a `401`
     /// invalidates it.
-    pub(crate) fn new(basic: Option<&str>, bearer: Option<&str>) -> io::Result<Self> {
+    pub(crate) fn new(
+        basic: Option<&str>,
+        bearer: Option<&str>,
+        metrics: Arc<Metrics>,
+    ) -> io::Result<Self> {
         Ok(Self {
             state: RwLock::new(AuthorizerState {
                 basic_credentials: basic.map(Self::basic_header).transpose()?,
@@ -285,6 +295,7 @@ impl Authorizer {
                 generation: 0,
             }),
             handshake: tokio::sync::Mutex::new(()),
+            metrics,
         })
     }
 
@@ -386,8 +397,19 @@ impl Authorizer {
                     service,
                     scope,
                 } => {
-                    self.fetch_token(fetcher, realm, service, scope, basic_credentials.as_ref())
-                        .await
+                    let now = Instant::now();
+                    let result = self
+                        .fetch_token(fetcher, realm, service, scope, basic_credentials.as_ref())
+                        .await;
+                    match &result {
+                        Ok(_) => self
+                            .metrics
+                            .backend
+                            .collect_fetch_token_finished_metrics(now.elapsed()),
+                        Err(_) => self.metrics.backend.collect_fetch_token_failure_metrics(),
+                    }
+
+                    result
                 }
             };
 
@@ -575,7 +597,10 @@ mod tests {
         ];
 
         for (basic, bearer, ok) in test_cases {
-            assert_eq!(Authorizer::new(basic, bearer).is_ok(), ok);
+            assert_eq!(
+                Authorizer::new(basic, bearer, Arc::new(Metrics::new())).is_ok(),
+                ok
+            );
         }
     }
 
@@ -584,7 +609,7 @@ mod tests {
         let test_cases = vec!["", "   "];
 
         for bearer in test_cases {
-            assert!(Authorizer::new(None, Some(bearer)).is_err());
+            assert!(Authorizer::new(None, Some(bearer), Arc::new(Metrics::new())).is_err());
         }
     }
 
@@ -602,7 +627,9 @@ mod tests {
 
         for (basic, bearer) in test_cases {
             assert_eq!(
-                Authorizer::new(basic, bearer).err().map(|err| err.kind()),
+                Authorizer::new(basic, bearer, Arc::new(Metrics::new()))
+                    .err()
+                    .map(|err| err.kind()),
                 Some(io::ErrorKind::InvalidInput),
                 "{basic:?} {bearer:?}"
             );
@@ -614,14 +641,21 @@ mod tests {
         let test_cases = vec![(Some("secret\nvalue"), None), (None, Some("secret\nvalue"))];
 
         for (basic, bearer) in test_cases {
-            let err = Authorizer::new(basic, bearer).err().unwrap();
+            let err = Authorizer::new(basic, bearer, Arc::new(Metrics::new()))
+                .err()
+                .unwrap();
             assert!(!err.to_string().contains("secret"), "{err}");
         }
     }
 
     #[test]
     fn new_keeps_the_configured_bearer_token_until_it_is_invalidated() {
-        let authorizer = Authorizer::new(Some("YWxpY2U6c2VjcmV0"), Some("xyz")).unwrap();
+        let authorizer = Authorizer::new(
+            Some("YWxpY2U6c2VjcmV0"),
+            Some("xyz"),
+            Arc::new(Metrics::new()),
+        )
+        .unwrap();
         let mut headers = HeaderMap::new();
         authorizer.authorize(&mut headers);
         assert_eq!(headers[AUTHORIZATION], "Bearer xyz");
@@ -678,7 +712,7 @@ mod tests {
         ];
 
         for (authorization, expected) in test_cases {
-            let authorizer = Authorizer::new(None, None).unwrap();
+            let authorizer = Authorizer::new(None, None, Arc::new(Metrics::new())).unwrap();
             let mut headers = HeaderMap::new();
             authorizer.authorize(&mut headers);
             assert_eq!(headers.get(AUTHORIZATION), None);
@@ -718,7 +752,7 @@ mod tests {
         ];
 
         for (basic, assert_fn) in test_cases {
-            let authorizer = Authorizer::new(basic, None).unwrap();
+            let authorizer = Authorizer::new(basic, None, Arc::new(Metrics::new())).unwrap();
             let result = authorizer
                 .authenticate(&http_client, Challenge::Basic)
                 .await;
@@ -768,7 +802,8 @@ mod tests {
             None,
         )
         .unwrap();
-        let authorizer = Authorizer::new(None, None).unwrap();
+        let metrics = Arc::new(Metrics::new());
+        let authorizer = Authorizer::new(None, None, metrics.clone()).unwrap();
         let challenge = || Challenge::Bearer {
             realm: realm.clone(),
             service: String::new(),
@@ -786,6 +821,107 @@ mod tests {
         let mut headers = HeaderMap::new();
         authorizer.authorize(&mut headers);
         assert_eq!(headers[AUTHORIZATION], "Bearer abc");
+
+        let families = metrics.registry().gather();
+        assert_eq!(
+            families
+                .iter()
+                .filter(|family| family.get_name() == "nydus_backend_fetch_token_total")
+                .flat_map(|family| family.get_metric())
+                .map(|metric| metric.get_counter().get_value())
+                .sum::<f64>(),
+            1.0
+        );
+        assert_eq!(
+            families
+                .iter()
+                .filter(|family| family.get_name() == "nydus_backend_fetch_token_failure_total")
+                .flat_map(|family| family.get_metric())
+                .map(|metric| metric.get_counter().get_value())
+                .sum::<f64>(),
+            0.0
+        );
+        assert_eq!(
+            families
+                .iter()
+                .filter(|family| {
+                    family.get_name() == "nydus_backend_fetch_token_duration_milliseconds"
+                })
+                .flat_map(|family| family.get_metric())
+                .map(|metric| metric.get_histogram().get_sample_count())
+                .sum::<u64>(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticate_counts_failed_bearer_token_fetch() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let realm = format!("http://{}/token", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut buffer = [0u8; 1024];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let http_client = Http::new(
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            0,
+            None,
+            &TlsConfig::default(),
+            None,
+        )
+        .unwrap();
+        let metrics = Arc::new(Metrics::new());
+        let authorizer = Authorizer::new(None, None, metrics.clone()).unwrap();
+        let result = authorizer
+            .authenticate(
+                &http_client,
+                Challenge::Bearer {
+                    realm,
+                    service: String::new(),
+                    scope: String::new(),
+                },
+            )
+            .await;
+
+        assert!(result.is_err());
+        let families = metrics.registry().gather();
+        assert_eq!(
+            families
+                .iter()
+                .filter(|family| family.get_name() == "nydus_backend_fetch_token_total")
+                .flat_map(|family| family.get_metric())
+                .map(|metric| metric.get_counter().get_value())
+                .sum::<f64>(),
+            1.0
+        );
+        assert_eq!(
+            families
+                .iter()
+                .filter(|family| family.get_name() == "nydus_backend_fetch_token_failure_total")
+                .flat_map(|family| family.get_metric())
+                .map(|metric| metric.get_counter().get_value())
+                .sum::<f64>(),
+            1.0
+        );
+        assert_eq!(
+            families
+                .iter()
+                .filter(|family| {
+                    family.get_name() == "nydus_backend_fetch_token_duration_milliseconds"
+                })
+                .flat_map(|family| family.get_metric())
+                .map(|metric| metric.get_histogram().get_sample_count())
+                .sum::<u64>(),
+            0
+        );
     }
 
     #[test]
@@ -850,7 +986,8 @@ mod tests {
         for (case, ((username, password), initial, err, header, basic)) in
             test_cases.into_iter().enumerate()
         {
-            let authorizer = Authorizer::new(Some("YWxpY2U6c2VjcmV0"), None).unwrap();
+            let authorizer =
+                Authorizer::new(Some("YWxpY2U6c2VjcmV0"), None, Arc::new(Metrics::new())).unwrap();
             authorizer.state.write().authorization = Some(initial());
 
             assert_eq!(
@@ -893,7 +1030,7 @@ mod tests {
         ];
 
         for (basic, expected) in test_cases {
-            let authorizer = Authorizer::new(basic, None).unwrap();
+            let authorizer = Authorizer::new(basic, None, Arc::new(Metrics::new())).unwrap();
             authorizer.set_basic("bob", "hunter2").unwrap();
             authorizer
                 .authenticate(&http_client, Challenge::Basic)
@@ -959,7 +1096,8 @@ mod tests {
                     .unwrap();
                 }
             });
-            let authorizer = Authorizer::new(Some("YWxpY2U6c2VjcmV0"), None).unwrap();
+            let authorizer =
+                Authorizer::new(Some("YWxpY2U6c2VjcmV0"), None, Arc::new(Metrics::new())).unwrap();
             let challenge = Challenge::Bearer {
                 realm,
                 service: String::new(),
@@ -1058,7 +1196,8 @@ mod tests {
                     }
                 }
             });
-            let authorizer = Authorizer::new(Some("YWxpY2U6c2VjcmV0"), None).unwrap();
+            let authorizer =
+                Authorizer::new(Some("YWxpY2U6c2VjcmV0"), None, Arc::new(Metrics::new())).unwrap();
             let challenge = Challenge::Bearer {
                 realm,
                 service: String::new(),
@@ -1105,7 +1244,7 @@ mod tests {
 
     #[test]
     fn invalidate_forgets_only_the_answer_a_request_was_refused_with() {
-        let authorizer = Authorizer::new(None, None).unwrap();
+        let authorizer = Authorizer::new(None, None, Arc::new(Metrics::new())).unwrap();
         authorizer.state.write().authorization = Some(Authorization::IssuedBearer {
             value: Authorizer::bearer_header("fresh").unwrap(),
             created_at: Instant::now(),

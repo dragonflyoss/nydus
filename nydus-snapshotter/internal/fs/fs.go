@@ -385,7 +385,7 @@ func (f *fileSystem) MountImage(ctx context.Context, image *Image) (string, erro
 
 		return "", err
 	}
-	metrics.DaemonStartDuration.Observe(time.Since(start).Seconds())
+	metrics.DaemonStartDuration.Observe(float64(time.Since(start).Milliseconds()))
 
 	// A reload that listed processes before this one started missed it.
 	if latestCfg := f.cfg.Load(); latestCfg != cfg {
