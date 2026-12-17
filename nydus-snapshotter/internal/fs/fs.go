@@ -27,6 +27,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"golang.org/x/sync/errgroup"
+	"k8s.io/apimachinery/pkg/util/cache"
 	"k8s.io/client-go/util/workqueue"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/cgroup"
@@ -234,6 +235,11 @@ type fileSystem struct {
 	// notifySockets maps daemonID to its active *sdnotify.Socket listener.
 	notifySockets sync.Map
 
+	// mountpointCache caches verified daemon mountpoints for mountpointCacheTTL
+	// so repeated Prepare and Mounts calls skip systemd, mountinfo and /healthy
+	// checks while still synchronized by daemonLocker.
+	mountpointCache *cache.Expiring
+
 	// imageRefs maps chainID to imageRef for Prometheus metric labelling,
 	// populated on MountImage and refreshed/pruned on ReconcileDaemons.
 	imageRefs sync.Map
@@ -287,6 +293,7 @@ func New(ctx context.Context, cfg *config.Config, cg cgroup.Cgroup, keychain key
 		driver:          mountDriver,
 		newDaemonClient: nydusd.New,
 		daemonLocker:    kmutex.New(),
+		mountpointCache: cache.NewExpiring(),
 	}
 	fs.cfg.Store(cfg)
 	fs.preheater = newPreheater(&fs.cfg, cg)
@@ -317,12 +324,13 @@ func New(ctx context.Context, cfg *config.Config, cg cgroup.Cgroup, keychain key
 //
 //	[1] serialize per-image mount/reconcile
 //	    daemonLocker.Lock("a1b2c3...") (bounded by 2 * mount_timeout)
+//	    mountpointCache.Get(id) ─▶ hit ─▶ return .../mnt
 //
 //	[2] wait for any in-flight transition
-//	    waitForDaemonSettled ─▶ State == active ─▶ reuseDaemon ─▶ return .../mnt
+//	    waitForDaemonSettled ─▶ State == active ─▶ reuseDaemon ─▶ cache ─▶ return .../mnt
 //
 //	[3] start a new daemon (on failure, roll back with stopDaemon under WithoutCancel)
-//	    keychain.IsSynced() ─▶ ParseReference ─▶ startDaemon
+//	    keychain.IsSynced() ─▶ ParseReference ─▶ startDaemon ─▶ cache
 //
 //	[4] apply reloaded cgroup limits if config changed mid-start
 //	    SetResources ─▶ nydusd-a1b2c3...
@@ -343,6 +351,10 @@ func (f *fileSystem) MountImage(ctx context.Context, image *Image) (string, erro
 	}
 	defer f.daemonLocker.Unlock(string(id))
 
+	if mountpoint, ok := f.mountpointCache.Get(id); ok {
+		return mountpoint.(string), nil
+	}
+
 	cfg := f.cfg.Load()
 	daemon := f.newDaemon(cfg, id)
 	state, err := f.waitForDaemonSettled(ctx, cfg, daemon.id.Name())
@@ -355,7 +367,14 @@ func (f *fileSystem) MountImage(ctx context.Context, image *Image) (string, erro
 	}
 
 	if state == cgroup.StateActive {
-		return f.reuseDaemon(ctx, daemon)
+		mountpoint, err := f.reuseDaemon(ctx, daemon)
+		if err != nil {
+			f.mountpointCache.Delete(id)
+			return "", err
+		}
+
+		f.mountpointCache.Set(id, mountpoint, mountpointCacheTTL)
+		return mountpoint, nil
 	}
 
 	// Fail fast before credentials are known, or the daemon could never get
@@ -386,6 +405,7 @@ func (f *fileSystem) MountImage(ctx context.Context, image *Image) (string, erro
 		return "", err
 	}
 	metrics.DaemonStartDuration.Observe(float64(time.Since(start).Milliseconds()))
+	f.mountpointCache.Set(id, daemon.mountpoint, mountpointCacheTTL)
 
 	// A reload that listed processes before this one started missed it.
 	if latestCfg := f.cfg.Load(); latestCfg != cfg {
@@ -727,6 +747,7 @@ func (f *fileSystem) stopExitedDaemon(ctx context.Context, cfg *config.Config, i
 // increments the unexpected exit metric, keeping rootDir and its logs until
 // containers are removed.
 func (f *fileSystem) cleanupExitedDaemon(ctx context.Context, d *daemon) {
+	f.mountpointCache.Delete(d.id)
 	if value, ok := f.notifySockets.LoadAndDelete(d.id); ok {
 		_ = value.(*sdnotify.Socket).Close()
 	}
@@ -774,6 +795,7 @@ func (f *fileSystem) probeDaemons(ctx context.Context, cfg *config.Config, ids [
 		defer cancel()
 
 		if err := f.checkDaemonHealth(probeCtx, daemon, mounted); err != nil {
+			f.mountpointCache.Delete(daemon.id)
 			unresponsiveCount.Add(1)
 			log.G(ctx).WithError(err).WithField("name", daemon.id.Name()).Warn("daemon does not answer, its containers may hang")
 		}

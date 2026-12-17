@@ -30,6 +30,10 @@ const (
 	// for startup or transitions to settle.
 	readyPollInterval = 100 * time.Millisecond
 
+	// mountpointCacheTTL is how long a verified daemon mountpoint stays cached
+	// before MountImage re-checks systemd, mountinfo and /healthy.
+	mountpointCacheTTL = 5 * time.Second
+
 	// oomScoreAdjust keeps daemons away from the OOM killer, as
 	// containerd.service does.
 	oomScoreAdjust = -999
@@ -186,6 +190,7 @@ func (f *fileSystem) startDaemon(ctx context.Context, cfg *config.Config, d *dae
 //	    rm -rf         /run/nydus-snapshotter/nydusd/a1b2c3....sock
 //	    rm -rf         /var/lib/nydus-snapshotter/nydusd/a1b2c3.../ (image.boot, mnt/, log/)
 func (f *fileSystem) stopDaemon(ctx context.Context, d *daemon) error {
+	f.mountpointCache.Delete(d.id)
 	if err := f.cgroup.Stop(ctx, d.id.Name()); err != nil {
 		return err
 	}

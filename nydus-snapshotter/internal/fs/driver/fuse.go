@@ -56,10 +56,20 @@ func (f *fuseDriver) Mounted(mountpoints ...string) (map[string]struct{}, error)
 		resolved[filepath.Join(parent, filepath.Base(mountpoint))] = mountpoint
 	}
 
+	if len(resolved) == 0 {
+		return map[string]struct{}{}, nil
+	}
+
+	found := make(map[string]struct{}, len(resolved))
 	mounts, err := mountinfo.GetMounts(func(info *mountinfo.Info) (skip, stop bool) {
 		_, ok := resolved[info.Mountpoint]
 		fuse := info.FSType == "fuse" || strings.HasPrefix(info.FSType, "fuse.")
-		return !ok || !fuse, false
+		if !ok || !fuse {
+			return true, false
+		}
+
+		found[info.Mountpoint] = struct{}{}
+		return false, len(found) == len(resolved)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("read mountinfo: %w", err)

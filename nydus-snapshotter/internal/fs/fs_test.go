@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 	"gopkg.in/yaml.v3"
+	"k8s.io/apimachinery/pkg/util/cache"
 
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/cgroup"
 	cgroupmocks "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/cgroup/mocks"
@@ -856,6 +857,54 @@ func TestFileSystem_MountImage(t *testing.T) {
 				assert.True(f.cgroupLimitsDeferred.Load())
 			},
 		},
+		{
+			name: "reuse a recently verified daemon across concurrent mounts without re-probing",
+			mock: func(mc *cgroupmocks.MockCgroupMockRecorder, mk *keychainmocks.MockKeychainMockRecorder, md *drivermocks.MockDriverMockRecorder, client *nydusdmocks.MockClientMockRecorder, f *fileSystem, mounted *atomic.Bool, started *atomic.Pointer[cgroup.Process]) {
+				mounted.Store(true)
+				mc.State(gomock.Any(), mockName).Return(cgroup.StateActive, nil).Times(1)
+				client.CheckHealth(gomock.Any()).Return(nil).Times(1)
+			},
+			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[cgroup.Process]) {
+				assert := assert.New(t)
+				want := filepath.Join(f.cfg.Load().DaemonRootDir(mockID), "mnt")
+
+				var wg sync.WaitGroup
+				errs := make(chan error, 100)
+				for range 100 {
+					wg.Go(func() {
+						got, err := f.MountImage(t.Context(), image)
+						if err == nil && got != want {
+							err = fmt.Errorf("mountpoint = %q, want %q", got, want)
+						}
+						errs <- err
+					})
+				}
+				wg.Wait()
+				close(errs)
+				for err := range errs {
+					assert.NoError(err)
+				}
+			},
+		},
+		{
+			name: "re-verify a cached mountpoint once its cache ttl expires",
+			mock: func(mc *cgroupmocks.MockCgroupMockRecorder, mk *keychainmocks.MockKeychainMockRecorder, md *drivermocks.MockDriverMockRecorder, client *nydusdmocks.MockClientMockRecorder, f *fileSystem, mounted *atomic.Bool, started *atomic.Pointer[cgroup.Process]) {
+				mounted.Store(true)
+				mc.State(gomock.Any(), mockName).Return(cgroup.StateActive, nil).Times(2)
+				client.CheckHealth(gomock.Any()).Return(nil).Times(2)
+			},
+			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[cgroup.Process]) {
+				assert := assert.New(t)
+				mountpoint, err := f.MountImage(t.Context(), image)
+				assert.NoError(err)
+
+				f.mountpointCache.Set(daemonID(mockID), mountpoint, -time.Second)
+
+				got, err := f.MountImage(t.Context(), image)
+				assert.NoError(err)
+				assert.Equal(mountpoint, got)
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -903,6 +952,7 @@ func TestFileSystem_MountImage(t *testing.T) {
 				driver:          driver,
 				newDaemonClient: func(string) nydusd.Client { return client },
 				daemonLocker:    kmutex.New(),
+				mountpointCache: cache.NewExpiring(),
 			}
 			f.cfg.Store(cfg)
 			f.preheater = newPreheater(&f.cfg, f.cgroup)
@@ -1333,6 +1383,7 @@ func TestFileSystem_ReconcileDaemons(t *testing.T) {
 				driver:          driver,
 				newDaemonClient: func(string) nydusd.Client { return client },
 				daemonLocker:    kmutex.New(),
+				mountpointCache: cache.NewExpiring(),
 			}
 			f.cfg.Store(cfg)
 			f.preheater = newPreheater(&f.cfg, f.cgroup)
@@ -1472,6 +1523,7 @@ func TestFileSystem_MountImageReconcileDaemons(t *testing.T) {
 				driver:          driver,
 				newDaemonClient: func(string) nydusd.Client { return client },
 				daemonLocker:    kmutex.New(),
+				mountpointCache: cache.NewExpiring(),
 			}
 			f.cfg.Store(cfg)
 			f.preheater = newPreheater(&f.cfg, f.cgroup)
@@ -1573,6 +1625,7 @@ func TestFileSystem_ReconcileDaemonsConcurrent(t *testing.T) {
 					driver:          driver,
 					newDaemonClient: func(string) nydusd.Client { return nydusdmocks.NewMockClient(ctl) },
 					daemonLocker:    kmutex.New(),
+					mountpointCache: cache.NewExpiring(),
 				}
 				f.cfg.Store(cfg)
 
