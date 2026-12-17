@@ -10,6 +10,10 @@ on:
   schedule:
     - cron: '0 4 * * *'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -21,7 +25,7 @@ env:
 jobs:
   build:
     name: Build
-    runs-on: cncf-ubuntu-24-96-x86
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Checkout code
@@ -77,8 +81,8 @@ jobs:
   test:
     name: test (${{ matrix.containerd }}, ${{ matrix.cgroup-manager }})
     needs: [build]
-    runs-on: cncf-ubuntu-24-96-x86
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     env:
       COVERAGE: 1
     strategy:
@@ -135,7 +139,7 @@ jobs:
         run: |
           node_image="$(docker inspect --format '{{.Config.Image}}' kind-control-plane)"
           NYDUS_E2E_KUBECONFIG="${HOME}/.kube/config" NYDUS_E2E_NODE_IMAGE="${node_image}" \
-            make e2e-run E2E_PKG=./snapshotter/... E2E_PARALLEL=4 E2E_TIMEOUT=6m
+            make e2e-run E2E_PKG=./snapshotter/... E2E_PARALLEL=4 E2E_TIMEOUT=10m
 
       - name: Export coverage
         run: go tool covdata textfmt -i=coverage/raw/go -o=coverage/go-e2e.out
