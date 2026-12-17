@@ -3,6 +3,7 @@ use nydus_format::blob::{BlobMetadata, BlobMetadataChunkGroupExtent};
 use nydus_format::erofs::EROFS_BLOCK_SIZE;
 use nydus_format::utils::SHA256_DIGEST_SIZE;
 use nydus_telemetry::metrics::WriteKind;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -1413,15 +1414,19 @@ struct ChunkWriter<'a> {
 impl<'a> ChunkWriter<'a> {
     /// Creates a writer of `file`.
     fn new(file: &'a File) -> Self {
-        // SAFETY: sysconf takes no pointers; a failure returns -1.
-        let iov_max = unsafe { libc::sysconf(libc::_SC_IOV_MAX) };
+        static MAX_IOV: OnceLock<usize> = OnceLock::new();
+        let max_iov = *MAX_IOV.get_or_init(|| {
+            // SAFETY: sysconf takes no pointers; a failure returns -1.
+            let iov_max = unsafe { libc::sysconf(libc::_SC_IOV_MAX) };
+            usize::try_from(iov_max).unwrap_or(1024).clamp(2, 1024)
+        });
         Self {
             file,
             iov: Vec::new(),
             chunks: PhantomData,
             run_start: 0,
             run_end: 0,
-            max_iov: usize::try_from(iov_max).unwrap_or(1024).clamp(2, 1024),
+            max_iov,
         }
     }
 
@@ -1512,6 +1517,64 @@ impl<'a> ChunkWriter<'a> {
     }
 }
 
+/// Write packed decoded chunks into the shared 4 KiB-aligned cache layout.
+pub fn write_decoded_group(
+    file: &File,
+    first_block: u64,
+    lengths: &[u32],
+    payload: &[u8],
+) -> io::Result<u64> {
+    thread_local! {
+        static IOV: RefCell<Vec<libc::iovec>> = const { RefCell::new(Vec::new()) };
+    }
+    IOV.with(|iov| {
+        let mut batch = ChunkWriter::new(file);
+        batch.iov = std::mem::take(&mut *iov.borrow_mut());
+        let result = write_group(&mut batch, first_block, lengths, payload);
+        // Never retain pointers into the caller's payload across groups.
+        batch.iov.clear();
+        *iov.borrow_mut() = batch.iov;
+        result
+    })
+}
+
+fn write_group<'a>(
+    batch: &mut ChunkWriter<'a>,
+    first_block: u64,
+    lengths: &[u32],
+    payload: &'a [u8],
+) -> io::Result<u64> {
+    let mut block = first_block;
+    let mut consumed = 0usize;
+    for &len in lengths {
+        if len == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty chunk"));
+        }
+        let end = consumed
+            .checked_add(len as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "group size overflow"))?;
+        let chunk = payload.get(consumed..end).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "group payload is too short")
+        })?;
+        let offset = block
+            .checked_mul(EROFS_BLOCK_SIZE as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cache offset overflow"))?;
+        batch.push(offset, chunk)?;
+        block = block
+            .checked_add((len as u64).div_ceil(EROFS_BLOCK_SIZE as u64))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cache size overflow"))?;
+        consumed = end;
+    }
+    if consumed != payload.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "group payload has trailing bytes",
+        ));
+    }
+    batch.flush()?;
+    Ok(block)
+}
+
 /// The data file as an open finds it.
 enum DataFile {
     /// No data file exists.
@@ -1559,6 +1622,32 @@ mod tests {
     use tempfile::tempdir;
 
     const BLOB_ID: [u8; SHA256_DIGEST_SIZE] = [7; SHA256_DIGEST_SIZE];
+
+    #[test]
+    fn decoded_group_preserves_padding_and_validates_lengths() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let payload = vec![42; 4096 + 3 + 8192];
+        assert_eq!(
+            write_decoded_group(&file, 1, &[4096, 3, 8192], &payload).unwrap(),
+            5
+        );
+        let actual = fs::read(&path).unwrap();
+        assert_eq!(actual.len(), 5 * 4096);
+        assert!(actual[..4096].iter().all(|b| *b == 0));
+        assert!(actual[4096..8195].iter().all(|b| *b == 42));
+        assert!(actual[8195..12288].iter().all(|b| *b == 0));
+        assert!(actual[12288..].iter().all(|b| *b == 42));
+        for lengths in [vec![0], vec![4], vec![1]] {
+            assert!(write_decoded_group(&file, 0, &lengths, &[1, 2, 3]).is_err());
+        }
+    }
 
     #[test]
     fn read_at_reads_data_region_relative_compressed_offsets() {
