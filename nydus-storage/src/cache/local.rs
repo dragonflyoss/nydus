@@ -817,10 +817,10 @@ impl LocalBlobCache {
         interrupt: &AtomicBool,
         job: &(dyn Fn(&Range<usize>) -> io::Result<()> + Sync),
     ) -> io::Result<()> {
-        let start = Instant::now();
+        let now = Instant::now();
         if workers <= 1 || batches.len() == 1 {
             for batch in batches {
-                super::check_prefetch(start.elapsed(), timeout, interrupt)?;
+                super::check_prefetch(now.elapsed(), timeout, interrupt)?;
                 job(batch)?;
             }
 
@@ -834,7 +834,7 @@ impl LocalBlobCache {
             for _ in 0..workers.min(batches.len()) {
                 let run_worker = || {
                     while let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let result = super::check_prefetch(start.elapsed(), timeout, interrupt)
+                        let result = super::check_prefetch(now.elapsed(), timeout, interrupt)
                             .and_then(|()| job(batch));
                         if let Err(err) = result {
                             failure.lock().unwrap().get_or_insert(err);
@@ -857,7 +857,7 @@ impl LocalBlobCache {
 
             if spawned == 0 {
                 while let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let result = super::check_prefetch(start.elapsed(), timeout, interrupt)
+                    let result = super::check_prefetch(now.elapsed(), timeout, interrupt)
                         .and_then(|()| job(batch));
                     if let Err(err) = result {
                         failure.lock().unwrap().get_or_insert(err);
@@ -1186,7 +1186,7 @@ impl BlobCache for LocalBlobCache {
         } else {
             timeout.min(PREFETCH_LOCK_TIMEOUT)
         };
-        let start = Instant::now();
+        let now = Instant::now();
         let mut file = self.open_prefetch_lock()?;
         let mut reopens = 0;
         let mut waiting = false;
@@ -1239,7 +1239,7 @@ impl BlobCache for LocalBlobCache {
                 return None;
             }
 
-            let remaining = wait.saturating_sub(start.elapsed());
+            let remaining = wait.saturating_sub(now.elapsed());
             if remaining.is_zero() {
                 warn!(
                     "prefetch lock wait for blob {} timed out after {:?} (prefetching without cross-process lock)",
@@ -2152,11 +2152,11 @@ mod tests {
                 .prefetch_lock(Duration::ZERO, &AtomicBool::new(false))
                 .unwrap();
 
-            let start = Instant::now();
+            let now = Instant::now();
             assert!(waiter
                 .prefetch_lock(timeout, &AtomicBool::new(interrupted))
                 .is_none());
-            let elapsed = start.elapsed();
+            let elapsed = now.elapsed();
             assert!(
                 elapsed >= wait && elapsed < wait + Duration::from_secs(1),
                 "elapsed: {elapsed:?}"
@@ -2426,12 +2426,12 @@ mod tests {
                 0
             );
 
-            let start = Instant::now();
+            let now = Instant::now();
             let err = LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options)
                 .err()
                 .unwrap();
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-            assert!(start.elapsed() >= Duration::from_secs(2));
+            assert!(now.elapsed() >= Duration::from_secs(2));
             assert!(!data_path.exists());
 
             drop(map_file);

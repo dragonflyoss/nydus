@@ -255,7 +255,7 @@ fn negative_attr() -> FileAttr {
 struct FsOpMetric<'a> {
     metrics: &'a metrics::FsMetrics,
     op: metrics::FsOp,
-    start: Instant,
+    now: Instant,
     errored: bool,
 }
 
@@ -264,7 +264,7 @@ impl<'a> FsOpMetric<'a> {
         Self {
             metrics,
             op,
-            start: Instant::now(),
+            now: Instant::now(),
             errored: false,
         }
     }
@@ -280,7 +280,7 @@ impl Drop for FsOpMetric<'_> {
             self.metrics.collect_op_failure_metrics(self.op);
         } else {
             self.metrics
-                .collect_op_finished_metrics(self.op, self.start.elapsed());
+                .collect_op_finished_metrics(self.op, self.now.elapsed());
         }
     }
 }

@@ -462,7 +462,7 @@ impl BlobCaches {
         timeout: Duration,
         interrupt: &AtomicBool,
     ) -> io::Result<()> {
-        let timeout_start = Instant::now();
+        let now = Instant::now();
         let cache = self.cache(blob_index, ReadKind::Prefetch)?;
         // Serialize prefetch of the same blob across processes sharing the
         // cache directory: with many identical instances cold-starting on one
@@ -474,7 +474,7 @@ impl BlobCaches {
         let _prefetch_lock = cache.prefetch_lock(timeout, interrupt);
 
         // The lock wait and the prefetch share `timeout`.
-        let elapsed = timeout_start.elapsed();
+        let elapsed = now.elapsed();
         super::check_prefetch(elapsed, timeout, interrupt)?;
         let timeout = timeout.saturating_sub(elapsed);
         if !cache.is_ondemand() {
@@ -483,7 +483,7 @@ impl BlobCaches {
         // Time the ondemand blob prefetch and report how many source groups
         // it warmed versus skipped, so operators can tell whether the warmup
         // outran the workload.
-        let start = Instant::now();
+        let now = Instant::now();
         let filled = AtomicU64::new(0);
         let skipped = AtomicU64::new(0);
         let result = self.prefetch_ondemand_blob(
@@ -502,7 +502,7 @@ impl BlobCaches {
         info!(
             "ondemand blob {} prefetch finished in {:.3?} ({} workers): filled {} chunk groups, skipped {}, read {} bytes",
             blob_index,
-            start.elapsed(),
+            now.elapsed(),
             workers.max(1),
             filled.into_inner(),
             skipped.into_inner() + failed,

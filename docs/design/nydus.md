@@ -1662,6 +1662,11 @@ Backend (`nydus_backend_*`):
 	disk behind the reader, decompressing, verifying and writing the cache,
 	raises it the way a slow backend does, so read it as an upper bound on
 	the backend's latency, not as the network's alone.
+- `nydus_backend_fetch_token_total`, `nydus_backend_fetch_token_failure_total`,
+	`nydus_backend_fetch_token_duration_milliseconds` — registry bearer token
+	fetches triggered by `401 WWW-Authenticate: Bearer` challenges
+	(deduplicated per concurrent handshake), how many failed, and the
+	duration histogram of the successful ones.
 
 Storage (`nydus_storage_*`):
 

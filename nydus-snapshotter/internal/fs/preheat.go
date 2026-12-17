@@ -502,6 +502,7 @@ func (p *preheater) finishJob(ctx context.Context, cfg *config.Config, id daemon
 
 	metrics.PreheatCount.Inc()
 	if result.State == PreheatStateSucceeded {
+		metrics.PreheatDuration.Observe(float64(time.Since(job.CreatedAt).Milliseconds()))
 		logger.Info("preheat succeeded")
 		return
 	}

@@ -33,6 +33,7 @@ import (
 	bolt "go.etcd.io/bbolt"
 
 	nydusfs "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
 )
 
 const (
@@ -209,32 +210,42 @@ func New(rootDir string, fileSystem nydusfs.FileSystem) (Snapshotter, error) {
 
 // Stat returns the info for an active or committed snapshot by name or key.
 func (s *snapshotter) Stat(ctx context.Context, key string) (snapshots.Info, error) {
+	start := time.Now()
+	metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationStat).Inc()
 	var info snapshots.Info
 	if err := s.metaStore.WithTransaction(ctx, false, func(ctx context.Context) (err error) {
 		_, info, _, err = storage.GetInfo(ctx, key)
 		return err
 	}); err != nil {
+		metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationStat).Inc()
 		return snapshots.Info{}, err
 	}
 
+	metrics.SnapshotOperationDuration.WithLabelValues(metrics.SnapshotOperationStat).Observe(float64(time.Since(start).Milliseconds()))
 	return info, nil
 }
 
 // Update updates the info of a snapshot.
 func (s *snapshotter) Update(ctx context.Context, info snapshots.Info, fieldpaths ...string) (snapshots.Info, error) {
+	start := time.Now()
+	metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationUpdate).Inc()
 	if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) (err error) {
 		info, err = storage.UpdateInfo(ctx, info, fieldpaths...)
 		return err
 	}); err != nil {
+		metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationUpdate).Inc()
 		return snapshots.Info{}, err
 	}
 
+	metrics.SnapshotOperationDuration.WithLabelValues(metrics.SnapshotOperationUpdate).Observe(float64(time.Since(start).Milliseconds()))
 	return info, nil
 }
 
 // Usage returns the resources taken by a snapshot: the upper directory of an
 // active one, the recorded usage of a committed one.
 func (s *snapshotter) Usage(ctx context.Context, key string) (snapshots.Usage, error) {
+	start := time.Now()
+	metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationUsage).Inc()
 	var (
 		id    string
 		info  snapshots.Info
@@ -244,18 +255,21 @@ func (s *snapshotter) Usage(ctx context.Context, key string) (snapshots.Usage, e
 		id, info, usage, err = storage.GetInfo(ctx, key)
 		return err
 	}); err != nil {
+		metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationUsage).Inc()
 		return snapshots.Usage{}, err
 	}
 
 	if info.Kind == snapshots.KindActive {
 		diskUsage, err := fs.DiskUsage(ctx, s.snapshotFSDir(id))
 		if err != nil {
+			metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationUsage).Inc()
 			return snapshots.Usage{}, err
 		}
 
 		usage = snapshots.Usage(diskUsage)
 	}
 
+	metrics.SnapshotOperationDuration.WithLabelValues(metrics.SnapshotOperationUsage).Observe(float64(time.Since(start).Milliseconds()))
 	return usage, nil
 }
 
@@ -314,9 +328,12 @@ func (s *snapshotter) Usage(ctx context.Context, key string) (snapshots.Usage, e
 //	    ─▶ createSnapshot (snapshots/3/, KindActive)
 //	    ─▶ overlay(lower=snapshots/2/fs:snapshots/1/fs, upper=snapshots/3/fs) (no nydusd/cache)
 func (s *snapshotter) Prepare(ctx context.Context, key, parent string, opts ...snapshots.Opt) ([]mount.Mount, error) {
+	start := time.Now()
+	metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationPrepare).Inc()
 	var info snapshots.Info
 	for _, opt := range opts {
 		if err := opt(&info); err != nil {
+			metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationPrepare).Inc()
 			return nil, err
 		}
 	}
@@ -327,23 +344,42 @@ func (s *snapshotter) Prepare(ctx context.Context, key, parent string, opts ...s
 	// labels on container keys), and isNydusBlob marks a Nydus Data Layer
 	// rather than a Nydus Bootstrap Layer or an OCI Layer.
 	if labels(info.Labels).isUnpackKey(key) && labels(info.Labels).isNydusBlob() {
-		return nil, s.prepareRemoteSnapshot(ctx, key, parent, info.Labels[labelSnapshotRef], opts)
+		if err := s.prepareRemoteSnapshot(ctx, key, parent, info.Labels[labelSnapshotRef], opts); err != nil {
+			// ErrAlreadyExists on an Unpacking Nydus Data Layer is containerd's
+			// remote snapshot protocol signalling to skip downloading the layer.
+			if errdefs.IsAlreadyExists(err) {
+				metrics.SnapshotOperationDuration.WithLabelValues(metrics.SnapshotOperationPrepare).Observe(float64(time.Since(start).Milliseconds()))
+				return nil, err
+			}
+
+			metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationPrepare).Inc()
+			return nil, err
+		}
+
+		metrics.SnapshotOperationDuration.WithLabelValues(metrics.SnapshotOperationPrepare).Observe(float64(time.Since(start).Milliseconds()))
+		return nil, nil
 	}
 
 	snap, createdInfo, err := s.createSnapshot(ctx, snapshots.KindActive, key, parent, opts)
 	if err != nil {
+		metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationPrepare).Inc()
 		return nil, err
 	}
 
 	mounts, err := s.resolveActiveMounts(ctx, snap, createdInfo)
 	if err != nil {
-		if removeErr := s.Remove(ctx, key); removeErr != nil {
-			log.G(ctx).WithError(removeErr).WithField("key", key).Warn("remove snapshot whose mounts failed")
+		if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
+			_, _, err := storage.Remove(ctx, key)
+			return err
+		}); err != nil {
+			log.G(ctx).WithError(err).WithField("key", key).Warn("remove snapshot whose mounts failed")
 		}
 
+		metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationPrepare).Inc()
 		return nil, err
 	}
 
+	metrics.SnapshotOperationDuration.WithLabelValues(metrics.SnapshotOperationPrepare).Observe(float64(time.Since(start).Milliseconds()))
 	return mounts, nil
 }
 
@@ -351,20 +387,28 @@ func (s *snapshotter) Prepare(ctx context.Context, key, parent string, opts ...s
 // View). A view whose mounts fail (e.g. Unlabelled Nydus Chain) is removed, so
 // a retry with the same key does not find it; its directory is left to Cleanup.
 func (s *snapshotter) View(ctx context.Context, key, parent string, opts ...snapshots.Opt) ([]mount.Mount, error) {
+	start := time.Now()
+	metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationView).Inc()
 	snap, info, err := s.createSnapshot(ctx, snapshots.KindView, key, parent, opts)
 	if err != nil {
+		metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationView).Inc()
 		return nil, err
 	}
 
 	mounts, err := s.resolveViewMounts(ctx, snap, info)
 	if err != nil {
-		if removeErr := s.Remove(ctx, key); removeErr != nil {
-			log.G(ctx).WithError(removeErr).WithField("key", key).Warn("remove snapshot whose mounts failed")
+		if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
+			_, _, err := storage.Remove(ctx, key)
+			return err
+		}); err != nil {
+			log.G(ctx).WithError(err).WithField("key", key).Warn("remove snapshot whose mounts failed")
 		}
 
+		metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationView).Inc()
 		return nil, err
 	}
 
+	metrics.SnapshotOperationDuration.WithLabelValues(metrics.SnapshotOperationView).Observe(float64(time.Since(start).Milliseconds()))
 	return mounts, nil
 }
 
@@ -372,6 +416,8 @@ func (s *snapshotter) View(ctx context.Context, key, parent string, opts ...snap
 // Nydus Read-Only View, OCI Container, or OCI Read-Only View), starting the
 // image's daemon again when it is gone.
 func (s *snapshotter) Mounts(ctx context.Context, key string) ([]mount.Mount, error) {
+	start := time.Now()
+	metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationMounts).Inc()
 	var (
 		snap storage.Snapshot
 		info snapshots.Info
@@ -389,15 +435,31 @@ func (s *snapshotter) Mounts(ctx context.Context, key string) ([]mount.Mount, er
 
 		return nil
 	}); err != nil {
+		metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationMounts).Inc()
 		return nil, err
 	}
 
 	switch snap.Kind {
 	case snapshots.KindActive:
-		return s.resolveActiveMounts(ctx, snap, info)
+		mounts, err := s.resolveActiveMounts(ctx, snap, info)
+		if err != nil {
+			metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationMounts).Inc()
+			return nil, err
+		}
+
+		metrics.SnapshotOperationDuration.WithLabelValues(metrics.SnapshotOperationMounts).Observe(float64(time.Since(start).Milliseconds()))
+		return mounts, nil
 	case snapshots.KindView:
-		return s.resolveViewMounts(ctx, snap, info)
+		mounts, err := s.resolveViewMounts(ctx, snap, info)
+		if err != nil {
+			metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationMounts).Inc()
+			return nil, err
+		}
+
+		metrics.SnapshotOperationDuration.WithLabelValues(metrics.SnapshotOperationMounts).Observe(float64(time.Since(start).Milliseconds()))
+		return mounts, nil
 	default:
+		metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationMounts).Inc()
 		return nil, fmt.Errorf("unexpected snapshot kind %v: %w", snap.Kind, errdefs.ErrFailedPrecondition)
 	}
 }
@@ -405,6 +467,8 @@ func (s *snapshotter) Mounts(ctx context.Context, key string) ([]mount.Mount, er
 // Commit commits an active snapshot (e.g. Unpacking Nydus Bootstrap Layer or
 // Unpacking OCI Layer) under name.
 func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snapshots.Opt) error {
+	start := time.Now()
+	metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationCommit).Inc()
 	var (
 		id   string
 		info snapshots.Info
@@ -413,11 +477,13 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
 		id, info, _, err = storage.GetInfo(ctx, key)
 		return err
 	}); err != nil {
+		metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationCommit).Inc()
 		return err
 	}
 
 	usage, err := fs.DiskUsage(ctx, s.snapshotFSDir(id))
 	if err != nil {
+		metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationCommit).Inc()
 		return err
 	}
 
@@ -428,13 +494,31 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
 		})
 	}
 
-	return s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
+	if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
 		if _, err := storage.CommitActive(ctx, key, name, snapshots.Usage(usage), opts...); err != nil {
 			return fmt.Errorf("commit snapshot %s: %w", key, err)
 		}
 
 		return nil
-	})
+	}); err != nil {
+		metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationCommit).Inc()
+		return err
+	}
+
+	metrics.SnapshotOperationDuration.WithLabelValues(metrics.SnapshotOperationCommit).Observe(float64(time.Since(start).Milliseconds()))
+
+	// Record a succeeded Nydus Bootstrap Layer pull when containerd commits
+	// its active unpack workspace; info.Created marks Prepare (before fetch):
+	//
+	//	Prepare(key=".../extract-...", labels={nydus-bootstrap:"true"})  ──▶ info.Created
+	//	  ─▶ containerd fetches bootstrap tar & runs diff.Apply (unpack)
+	//	  ─▶ Commit(chainID, key) ──▶ KindCommitted                      ──▶ BootstrapPullDuration
+	if info.Kind == snapshots.KindActive && labels(info.Labels).isUnpackKey(key) && labels(info.Labels).isNydusBootstrap() {
+		metrics.BootstrapPullCount.Inc()
+		metrics.BootstrapPullDuration.Observe(float64(time.Since(info.Created).Milliseconds()))
+	}
+
+	return nil
 }
 
 // Remove abandons a snapshot. Its directories are removed by Cleanup and the
@@ -443,14 +527,42 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
 // and Cleanup after it, so Remove does no slow work and never fails on a
 // daemon.
 func (s *snapshotter) Remove(ctx context.Context, key string) error {
+	start := time.Now()
+	metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationRemove).Inc()
+	var (
+		info    snapshots.Info
+		hasInfo bool
+	)
 	if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
+		if _, loaded, _, err := storage.GetInfo(ctx, key); err == nil {
+			info = loaded
+			hasInfo = true
+		}
+
 		if _, _, err := storage.Remove(ctx, key); err != nil {
 			return fmt.Errorf("remove snapshot %s: %w", key, err)
 		}
 
 		return nil
 	}); err != nil {
+		metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationRemove).Inc()
 		return err
+	}
+
+	metrics.SnapshotOperationDuration.WithLabelValues(metrics.SnapshotOperationRemove).Observe(float64(time.Since(start).Milliseconds()))
+
+	// Record a failed Nydus Bootstrap Layer pull when containerd removes an
+	// uncommitted active unpack workspace (e.g. fetch 401/5xx/timeout,
+	// digest mismatch, unpack error or canceled pull). Image deletion
+	// removes KindCommitted ("sha256:...") and container deletion removes a
+	// non-unpack key without nydus-bootstrap, so neither matches here:
+	//
+	//	Prepare(key=".../extract-...", labels={nydus-bootstrap:"true"})
+	//	  ─▶ fetch / diff.Apply fails or is canceled before Commit
+	//	  ─▶ defer Remove(key) [KindActive] ──▶ BootstrapPullFailureCount
+	if hasInfo && info.Kind == snapshots.KindActive && labels(info.Labels).isUnpackKey(key) && labels(info.Labels).isNydusBootstrap() {
+		metrics.BootstrapPullCount.Inc()
+		metrics.BootstrapPullFailureCount.Inc()
 	}
 
 	return nil
@@ -458,14 +570,22 @@ func (s *snapshotter) Remove(ctx context.Context, key string) error {
 
 // Walk walks the snapshots matching the filters.
 func (s *snapshotter) Walk(ctx context.Context, fn snapshots.WalkFunc, filters ...string) error {
-	return s.metaStore.WithTransaction(ctx, false, func(ctx context.Context) error {
+	start := time.Now()
+	metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationWalk).Inc()
+	if err := s.metaStore.WithTransaction(ctx, false, func(ctx context.Context) error {
 		// A fresh metastore has no snapshots bucket yet.
 		if err := storage.WalkInfo(ctx, fn, filters...); err != nil && !errdefs.IsNotFound(err) {
 			return err
 		}
 
 		return nil
-	})
+	}); err != nil {
+		metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationWalk).Inc()
+		return err
+	}
+
+	metrics.SnapshotOperationDuration.WithLabelValues(metrics.SnapshotOperationWalk).Observe(float64(time.Since(start).Milliseconds()))
+	return nil
 }
 
 // Cleanup removes the directories of removed snapshots.
@@ -478,6 +598,8 @@ func (s *snapshotter) Walk(ctx context.Context, fn snapshots.WalkFunc, filters .
 //
 //	[3] trigger daemon reconciliation to stop any now-unused daemons
 func (s *snapshotter) Cleanup(ctx context.Context) error {
+	start := time.Now()
+	metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationCleanup).Inc()
 	var orphanDirs []string
 	if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
 		// A fresh metastore has no snapshots bucket yet.
@@ -500,6 +622,7 @@ func (s *snapshotter) Cleanup(ctx context.Context) error {
 
 		return nil
 	}); err != nil {
+		metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationCleanup).Inc()
 		return err
 	}
 
@@ -515,6 +638,7 @@ func (s *snapshotter) Cleanup(ctx context.Context) error {
 	default:
 	}
 
+	metrics.SnapshotOperationDuration.WithLabelValues(metrics.SnapshotOperationCleanup).Observe(float64(time.Since(start).Milliseconds()))
 	return nil
 }
 
@@ -575,8 +699,22 @@ func (s *snapshotter) prepareRemoteSnapshot(ctx context.Context, key, parent, ta
 		return err
 	}
 
-	if err := s.Commit(ctx, name, key, opts...); err != nil {
-		if err := s.Remove(ctx, key); err != nil {
+	if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
+		usage, err := fs.DiskUsage(ctx, s.snapshotFSDir(snap.ID))
+		if err != nil {
+			return err
+		}
+
+		if _, err := storage.CommitActive(ctx, key, name, snapshots.Usage(usage), opts...); err != nil {
+			return fmt.Errorf("commit snapshot %s: %w", key, err)
+		}
+
+		return nil
+	}); err != nil {
+		if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
+			_, _, err := storage.Remove(ctx, key)
+			return err
+		}); err != nil {
 			log.G(ctx).WithError(err).WithField("key", key).Warn("remove snapshot whose commit failed")
 		} else if err := os.RemoveAll(filepath.Join(s.snapshotsDir(), snap.ID)); err != nil {
 			log.G(ctx).WithError(err).WithField("id", snap.ID).Warn("remove snapshot directory whose commit failed")
@@ -616,9 +754,15 @@ func (s *snapshotter) remoteSnapshotName(parent, target string) string {
 // hasRemoteSnapshot reports whether name is already a committed snapshot for
 // target directly above parent.
 func (s *snapshotter) hasRemoteSnapshot(ctx context.Context, name, parent, target string) bool {
-	info, err := s.Stat(ctx, name)
-	return err == nil &&
-		info.Kind == snapshots.KindCommitted &&
+	var info snapshots.Info
+	if err := s.metaStore.WithTransaction(ctx, false, func(ctx context.Context) (err error) {
+		_, info, _, err = storage.GetInfo(ctx, name)
+		return err
+	}); err != nil {
+		return false
+	}
+
+	return info.Kind == snapshots.KindCommitted &&
 		info.Parent == parent &&
 		info.Labels[labelSnapshotRef] == target
 }

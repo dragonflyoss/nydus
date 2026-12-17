@@ -607,10 +607,10 @@ mod tests {
             Duration::from_secs(10),
         );
 
-        let start = Instant::now();
+        let now = Instant::now();
         let err = preheat.run().unwrap_err();
 
-        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(now.elapsed() < Duration::from_secs(10));
         assert_eq!(
             err.to_string(),
             read_progress(&state_file).unwrap().description

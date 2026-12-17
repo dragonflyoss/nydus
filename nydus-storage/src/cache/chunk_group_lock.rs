@@ -92,7 +92,7 @@ impl ChunkGroupLocks {
             return None;
         }
         let file = self.file()?;
-        let start = std::time::Instant::now();
+        let now = std::time::Instant::now();
         let result = loop {
             match set_lock(
                 file,
@@ -102,7 +102,7 @@ impl ChunkGroupLocks {
             ) {
                 Err(err)
                     if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EACCES))
-                        && start.elapsed() < std::time::Duration::from_secs(2) =>
+                        && now.elapsed() < std::time::Duration::from_secs(2) =>
                 {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
@@ -201,9 +201,9 @@ mod tests {
         let locks = ChunkGroupLocks::new(path);
         let claim = peer.acquire(3..4).unwrap();
 
-        let started = Instant::now();
+        let now = Instant::now();
         let contended = locks.acquire(3..4);
-        let elapsed = started.elapsed();
+        let elapsed = now.elapsed();
 
         assert!(contended.is_none());
         assert!(elapsed >= Duration::from_secs(2));

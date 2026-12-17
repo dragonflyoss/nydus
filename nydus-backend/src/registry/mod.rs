@@ -224,6 +224,7 @@ impl Registry {
                 authorizer: Authorizer::new(
                     registry.auth.as_ref().map(RedactedString::expose),
                     registry.registry_token.as_ref().map(RedactedString::expose),
+                    metrics.clone(),
                 )?,
                 redirects: RedirectCache::new(),
                 prefetch_retry_interval: config.prefetch.retry_interval

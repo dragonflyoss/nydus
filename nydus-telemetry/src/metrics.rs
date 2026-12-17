@@ -139,6 +139,18 @@ impl Metrics {
             .expect("metric can be registered");
 
         self.registry
+            .register(Box::new(self.backend.fetch_token_count.clone()))
+            .expect("metric can be registered");
+
+        self.registry
+            .register(Box::new(self.backend.fetch_token_failure_count.clone()))
+            .expect("metric can be registered");
+
+        self.registry
+            .register(Box::new(self.backend.fetch_token_duration.clone()))
+            .expect("metric can be registered");
+
+        self.registry
             .register(Box::new(self.storage.prefetch_task_count.clone()))
             .expect("metric can be registered");
 
@@ -203,6 +215,15 @@ pub struct BackendMetrics {
     /// backend does, so it bounds the backend's latency from above and is
     /// not the network's alone.
     read_duration: HistogramVec,
+
+    /// Used to count the number of backend bearer token fetches.
+    fetch_token_count: IntCounterVec,
+
+    /// Used to count the failed number of backend bearer token fetches.
+    fetch_token_failure_count: IntCounterVec,
+
+    /// Used to record the backend bearer token fetch duration.
+    fetch_token_duration: HistogramVec,
 }
 
 /// Implements the backend metrics.
@@ -251,6 +272,37 @@ impl BackendMetrics {
                 &["type", "source"],
             )
             .expect("metric can be created"),
+            fetch_token_count: IntCounterVec::new(
+                Opts::new(
+                    "fetch_token_total",
+                    "Counter of the number of the backend fetch token.",
+                )
+                .namespace(nydus_config::NAME)
+                .subsystem(Self::SUBSYSTEM),
+                &[],
+            )
+            .expect("metric can be created"),
+            fetch_token_failure_count: IntCounterVec::new(
+                Opts::new(
+                    "fetch_token_failure_total",
+                    "Counter of the number of failed of the backend fetch token.",
+                )
+                .namespace(nydus_config::NAME)
+                .subsystem(Self::SUBSYSTEM),
+                &[],
+            )
+            .expect("metric can be created"),
+            fetch_token_duration: HistogramVec::new(
+                HistogramOpts::new(
+                    "fetch_token_duration_milliseconds",
+                    "Histogram of the backend fetch token duration.",
+                )
+                .namespace(nydus_config::NAME)
+                .subsystem(Self::SUBSYSTEM)
+                .buckets(exponential_buckets(1.0, 2.0, 18).unwrap()),
+                &[],
+            )
+            .expect("metric can be created"),
         }
     }
 
@@ -285,6 +337,20 @@ impl BackendMetrics {
         self.read_failure_count
             .with_label_values(&[&kind.to_string(), &source.to_string()])
             .inc();
+    }
+
+    /// Collects the backend bearer token fetch finished metrics.
+    pub fn collect_fetch_token_finished_metrics(&self, cost: Duration) {
+        self.fetch_token_count.with_label_values(&[]).inc();
+        self.fetch_token_duration
+            .with_label_values(&[])
+            .observe(cost.as_millis() as f64);
+    }
+
+    /// Collects the backend bearer token fetch failure metrics.
+    pub fn collect_fetch_token_failure_metrics(&self) {
+        self.fetch_token_count.with_label_values(&[]).inc();
+        self.fetch_token_failure_count.with_label_values(&[]).inc();
     }
 }
 
@@ -888,6 +954,30 @@ mod tests {
     }
 
     #[test]
+    fn backend_fetch_tokens_are_counted_and_timed_with_their_failures() {
+        let metrics = Metrics::new().backend;
+        metrics.collect_fetch_token_finished_metrics(Duration::from_millis(12));
+        metrics.collect_fetch_token_finished_metrics(Duration::from_millis(25));
+        metrics.collect_fetch_token_failure_metrics();
+
+        assert_eq!(metrics.fetch_token_count.with_label_values(&[]).get(), 3);
+        assert_eq!(
+            metrics
+                .fetch_token_failure_count
+                .with_label_values(&[])
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .fetch_token_duration
+                .with_label_values(&[])
+                .get_sample_count(),
+            2
+        );
+    }
+
+    #[test]
     fn registry_gathers_every_metric_under_the_nydus_namespace() {
         let metrics = Metrics::new();
         metrics.backend.collect_read_finished_metrics(
@@ -896,6 +986,9 @@ mod tests {
             10,
             Duration::from_millis(1),
         );
+        metrics
+            .backend
+            .collect_fetch_token_finished_metrics(Duration::from_millis(5));
         metrics.storage.collect_prefetch_task_finished_metrics();
         metrics.cache.collect_read_metrics(10);
         metrics
@@ -918,6 +1011,8 @@ mod tests {
             r#"nydus_backend_read_total{source="http",type="ondemand"} 1"#,
             r#"nydus_backend_read_bytes_total{source="http",type="ondemand"} 10"#,
             r#"nydus_backend_read_duration_milliseconds_count{source="http",type="ondemand"} 1"#,
+            r#"nydus_backend_fetch_token_total 1"#,
+            r#"nydus_backend_fetch_token_duration_milliseconds_count 1"#,
             r#"nydus_storage_prefetch_task_total 1"#,
             r#"nydus_cache_read_total 1"#,
             r#"nydus_cache_read_bytes_total 10"#,

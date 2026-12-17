@@ -1310,12 +1310,20 @@ injected with `-ldflags` like `nydusify`, and
 `nydus` binary of the same tag, built natively per architecture and carrying a
 build provenance attestation.
 
-Metrics use the `nydus_snapshotter_` prefix, base units and `_total` counters
-(prometheus.io naming practices), with no per-image labels:
+Metrics use the `nydus_snapshotter_` prefix, `_duration_milliseconds` histograms
+and `_total` counters (matching `nydus` daemon metrics and Dragonfly), with no
+per-image labels:
 
 | Metric | Type | Labels |
 | --- | --- | --- |
-| `nydus_snapshotter_daemon_start_duration_seconds` | histogram | |
+| `nydus_snapshotter_version` | gauge | `git_version`, `git_commit`, `platform`, `build_time` |
+| `nydus_snapshotter_snapshot_operation_duration_milliseconds` | histogram | `operation`: `stat`, `update`, `usage`, `mounts`, `prepare`, `view`, `commit`, `remove`, `walk`, `cleanup` |
+| `nydus_snapshotter_snapshot_operation_total` | counter | `operation`: `stat`, `update`, `usage`, `mounts`, `prepare`, `view`, `commit`, `remove`, `walk`, `cleanup` |
+| `nydus_snapshotter_snapshot_operation_failure_total` | counter | `operation`: `stat`, `update`, `usage`, `mounts`, `prepare`, `view`, `commit`, `remove`, `walk`, `cleanup` |
+| `nydus_snapshotter_bootstrap_pull_duration_milliseconds` | histogram | |
+| `nydus_snapshotter_bootstrap_pull_total` | counter | |
+| `nydus_snapshotter_bootstrap_pull_failure_total` | counter | |
+| `nydus_snapshotter_daemon_start_duration_milliseconds` | histogram | |
 | `nydus_snapshotter_daemon_start_total` | counter | |
 | `nydus_snapshotter_daemon_start_failure_total` | counter | |
 | `nydus_snapshotter_daemon_unexpected_exit_total` | counter | |
@@ -1323,15 +1331,26 @@ Metrics use the `nydus_snapshotter_` prefix, base units and `_total` counters
 | `nydus_snapshotter_unresponsive_daemons` | gauge | |
 | `nydus_snapshotter_daemon_credential_sync_total` | counter | |
 | `nydus_snapshotter_daemon_credential_sync_failure_total` | counter | |
+| `nydus_snapshotter_preheat_request_duration_milliseconds` | histogram | `operation`: `preheat_image`, `stat_preheat_image` |
+| `nydus_snapshotter_preheat_request_total` | counter | `operation`: `preheat_image`, `stat_preheat_image` |
+| `nydus_snapshotter_preheat_request_failure_total` | counter | `operation`: `preheat_image`, `stat_preheat_image` |
+| `nydus_snapshotter_preheat_duration_milliseconds` | histogram | |
 | `nydus_snapshotter_preheat_total` | counter | |
 | `nydus_snapshotter_preheat_failure_total` | counter | |
 | `nydus_snapshotter_running_preheats` | gauge | |
+| `nydus_snapshotter_cache_bytes` | gauge | |
+| `nydus_snapshotter_cache_gc_duration_milliseconds` | histogram | |
+| `nydus_snapshotter_cache_gc_total` | counter | |
+| `nydus_snapshotter_cache_gc_failure_total` | counter | |
 | `nydus_snapshotter_cache_evicted_bytes_total` | counter | `reason`: `orphan`, `ttl`, `disk_usage` |
 
-Every start attempted counts in `nydus_snapshotter_daemon_start_total`, so the failures are a
-share of it, and the labelled counters report each known label value from 0,
-so a rate over one that has not counted yet is 0 and not absent
-(prometheus.io instrumentation practices).
+Every operation or start attempted counts in its `_total` counter, so failures
+are a share of it, and duration histograms observe successes alone. `Prepare`
+returning `ErrAlreadyExists` for a remote Nydus data layer is part of
+containerd's skip protocol and counts as a success; bootstrap pull duration
+measures the wall-clock span between `Prepare` and `Commit` of an unpack
+bootstrap key (covering containerd's download and extraction), and removing
+that active snapshot before `Commit` counts as a pull failure.
 
 `/metrics` also serves node-aggregated daemon metrics (`nydus_backend_*`,
 `nydus_cache_*`, `nydus_storage_*`, `nydus_fs_*`, refer to
