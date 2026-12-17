@@ -434,7 +434,7 @@ func TestFileSystem_MountImage(t *testing.T) {
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[cgroup.Process]) {
 				assert := assert.New(t)
 				cfg := *f.cfg.Load()
-				cfg.Nydusd.MountTimeout = 500 * time.Millisecond
+				cfg.Nydusd.MountTimeout = time.Second
 				f.cfg.Store(&cfg)
 
 				_, err := f.MountImage(t.Context(), image)

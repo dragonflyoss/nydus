@@ -32,7 +32,7 @@ const (
 
 	// mountpointCacheTTL is how long a verified daemon mountpoint stays cached
 	// before MountImage re-checks systemd, mountinfo and /healthy.
-	mountpointCacheTTL = 5 * time.Second
+	mountpointCacheTTL = 30 * time.Second
 
 	// oomScoreAdjust keeps daemons away from the OOM killer, as
 	// containerd.service does.
@@ -307,8 +307,8 @@ func (f *fileSystem) waitForDaemonSettled(ctx context.Context, cfg *config.Confi
 // waitForDaemonReady waits for READY=1 on socket, failing immediately if the
 // process exits before reporting ready or when MountTimeout expires.
 func (f *fileSystem) waitForDaemonReady(ctx context.Context, cfg *config.Config, d *daemon, socket *sdnotify.Socket) error {
-	waitCtx, cancel := context.WithTimeout(ctx, cfg.Nydusd.MountTimeout)
-	defer cancel()
+	timer := time.NewTimer(cfg.Nydusd.MountTimeout)
+	defer timer.Stop()
 
 	ticker := time.NewTicker(readyPollInterval)
 	defer ticker.Stop()
@@ -317,14 +317,12 @@ func (f *fileSystem) waitForDaemonReady(ctx context.Context, cfg *config.Config,
 		select {
 		case <-socket.Ready():
 			return nil
-		case <-waitCtx.Done():
-			if ctx.Err() != nil {
-				return fmt.Errorf("wait for daemon %s ready: %w", d.id.Name(), ctx.Err())
-			}
-
+		case <-timer.C:
 			return fmt.Errorf("daemon %s not ready within %s, see %s", d.id.Name(), cfg.Nydusd.MountTimeout, d.logDir)
+		case <-ctx.Done():
+			return fmt.Errorf("wait for daemon %s ready: %w", d.id.Name(), ctx.Err())
 		case <-ticker.C:
-			state, err := f.cgroup.State(waitCtx, d.id.Name())
+			state, err := f.cgroup.State(ctx, d.id.Name())
 			if err != nil {
 				continue
 			}
