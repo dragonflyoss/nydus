@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/unix"
@@ -124,7 +125,19 @@ func TryEROFSWithFlags(t testing.TB, mnt, bootstrap string, devices []string, fl
 	}
 
 	attach := func(path string) string {
-		dev := strings.TrimSpace(env.Run(t, losetup, "--find", "--show", "--read-only", path))
+		var dev string
+		for range 20 {
+			if out, err := env.Command(t, losetup, "--find", "--show", "--read-only", path).Output(); err == nil {
+				dev = strings.TrimSpace(string(out))
+				break
+			}
+
+			time.Sleep(100 * time.Millisecond)
+		}
+
+		if dev == "" {
+			dev = strings.TrimSpace(env.Run(t, losetup, "--find", "--show", "--read-only", path))
+		}
 
 		t.Cleanup(func() {
 			assert.NoError(t, exec.Command(losetup, "--detach", dev).Run())

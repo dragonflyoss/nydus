@@ -10,6 +10,10 @@ on:
   schedule:
     - cron: '0 4 * * *'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -24,7 +28,7 @@ env:
 jobs:
   test:
     name: Test
-    runs-on: cncf-ubuntu-24-96-x86
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       COVERAGE: 1
