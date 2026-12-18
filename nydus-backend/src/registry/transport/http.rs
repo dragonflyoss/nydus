@@ -14,7 +14,7 @@ use reqwest_retry::{policies::ExponentialBackoff, RetryTransientMiddleware};
 use tracing::debug;
 use url::{Position, Url};
 
-use nydus_config::{ProxyConfig, TlsConfig};
+use nydus_config::{FallbackConfig, HttpConfig, ProxyConfig, TlsConfig};
 
 use crate::Source;
 
@@ -36,9 +36,12 @@ use super::Fetcher;
 /// [`CircuitBreaker`].
 #[derive(Clone)]
 pub(crate) struct Http {
-    /// The reqwest client behind the retry, rate limit and circuit breaker
+    /// The reqwest client wrapped with retry, rate limit, and circuit breaker
     /// middleware.
     client: ClientWithMiddleware,
+
+    /// The per-request timeout, its body included.
+    request_timeout: Duration,
 
     /// The proxy the requests go through.
     proxy: Option<ProxyConfig>,
@@ -56,6 +59,74 @@ impl Http {
         tls: &TlsConfig,
         rate_limit: Option<RateLimit>,
     ) -> io::Result<Self> {
+        let client = Self::client(request_read_timeout, proxy, tls)?;
+        Ok(Self::from_client(
+            client,
+            request_timeout,
+            max_retries,
+            proxy,
+            rate_limit,
+        ))
+    }
+
+    /// Creates the HTTP client and its fallback client. When `proxy` is `None`
+    /// and both use the same read timeout, they share one underlying
+    /// `reqwest::Client` (TLS root store, DNS resolver, and connection pool).
+    pub(crate) fn clients(
+        http: &HttpConfig,
+        fallback: &FallbackConfig,
+        proxy: Option<&ProxyConfig>,
+    ) -> io::Result<(Self, Self)> {
+        let fallback_rate_limit = Some(RateLimit::new(fallback.rate_limit, Duration::from_secs(1)));
+        if proxy.is_none() && fallback.request_read_timeout == http.request_read_timeout {
+            let client = Self::client(http.request_read_timeout, None, &http.tls)?;
+            let http_client = Self::from_client(
+                client.clone(),
+                http.request_timeout,
+                http.max_retries,
+                None,
+                None,
+            );
+
+            let fallback_http_client = Self::from_client(
+                client,
+                fallback.request_timeout,
+                fallback.max_retries,
+                None,
+                fallback_rate_limit,
+            );
+
+            return Ok((http_client, fallback_http_client));
+        }
+
+        let http_client = Self::new(
+            http.request_timeout,
+            http.request_read_timeout,
+            http.max_retries,
+            proxy,
+            &http.tls,
+            None,
+        )?;
+
+        let fallback_http_client = Self::new(
+            fallback.request_timeout,
+            fallback.request_read_timeout,
+            fallback.max_retries,
+            None,
+            &http.tls,
+            fallback_rate_limit,
+        )?;
+
+        Ok((http_client, fallback_http_client))
+    }
+
+    /// Builds a `reqwest::Client` with the TLS root store, DNS resolver,
+    /// connection pool, proxy, and read/connect timeout.
+    fn client(
+        request_read_timeout: Duration,
+        proxy: Option<&ProxyConfig>,
+        tls: &TlsConfig,
+    ) -> io::Result<Client> {
         // Return redirects so the caller caches them, and keep rustls even when
         // another crate enables reqwest's `default-tls`.
         let mut builder = Client::builder()
@@ -73,10 +144,9 @@ impl Http {
             None => builder.no_proxy(),
         };
 
-        // Bound the whole request, and each wait within it: for the
-        // connection, the response and every part of the body.
+        // Bound each wait within a request: for the connection, the response and
+        // every part of the body. The overall request timeout is applied per request.
         builder = builder
-            .timeout(request_timeout)
             .read_timeout(request_read_timeout)
             .connect_timeout(request_read_timeout);
 
@@ -89,7 +159,18 @@ impl Http {
                 .add_root_certificate(Certificate::from_der(&cert).map_err(io::Error::other)?);
         }
 
-        let client = builder.build().map_err(io::Error::other)?;
+        builder.build().map_err(io::Error::other)
+    }
+
+    /// Wraps an existing `reqwest::Client` with request timeout, retry,
+    /// rate-limit, and proxy circuit-breaker middleware.
+    fn from_client(
+        client: Client,
+        request_timeout: Duration,
+        max_retries: u32,
+        proxy: Option<&ProxyConfig>,
+        rate_limit: Option<RateLimit>,
+    ) -> Self {
         let retry_policy = ExponentialBackoff::builder().build_with_max_retries(max_retries);
         let mut client = ClientBuilder::new(client)
             .with(RetryTransientMiddleware::new_with_policy(retry_policy));
@@ -102,10 +183,11 @@ impl Http {
             client = client.with(CircuitBreaker::new(&proxy.addr));
         }
 
-        Ok(Self {
+        Self {
             client: client.build(),
+            request_timeout,
             proxy: proxy.cloned(),
-        })
+        }
     }
 
     /// Converts the reqwest answer to a `GET` into a response.
@@ -135,7 +217,15 @@ impl Fetcher for Http {
     /// Sends the `GET` of an on-demand read, the body left streaming.
     async fn get(&self, url: &Url, headers: HeaderMap) -> io::Result<Response> {
         let now = Instant::now();
-        let result = Self::response(self.client.get(url.clone()).headers(headers).send().await);
+        let result = Self::response(
+            self.client
+                .get(url.clone())
+                .timeout(self.request_timeout)
+                .headers(headers)
+                .send()
+                .await,
+        );
+
         let url = &url[..Position::AfterPath];
         match &result {
             Ok(response) => debug!(
@@ -155,7 +245,15 @@ impl Fetcher for Http {
     /// Sends the `GET` of a prefetch read, the body left streaming.
     async fn prefetch(&self, url: &Url, headers: HeaderMap) -> io::Result<Response> {
         let now = Instant::now();
-        let result = Self::response(self.client.get(url.clone()).headers(headers).send().await);
+        let result = Self::response(
+            self.client
+                .get(url.clone())
+                .timeout(self.request_timeout)
+                .headers(headers)
+                .send()
+                .await,
+        );
+
         let url = &url[..Position::AfterPath];
         match &result {
             Ok(response) => debug!(
@@ -284,5 +382,43 @@ mod tests {
             .unwrap();
             assert_eq!(http.get(&url, HeaderMap::new()).await.is_ok(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn clients_enforce_independent_request_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                        )
+                        .await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let http = HttpConfig {
+            request_timeout: Duration::from_secs(2),
+            request_read_timeout: Duration::from_secs(5),
+            max_retries: 0,
+            ..Default::default()
+        };
+        let fallback = FallbackConfig {
+            request_timeout: Duration::from_millis(40),
+            request_read_timeout: Duration::from_secs(5),
+            max_retries: 0,
+            rate_limit: 10,
+        };
+        let (slow_timeout, fast_timeout) = Http::clients(&http, &fallback, None).unwrap();
+        let url: Url = format!("http://{addr}/").parse().unwrap();
+
+        assert!(fast_timeout.get(&url, HeaderMap::new()).await.is_err());
+        assert!(slow_timeout.get(&url, HeaderMap::new()).await.is_ok());
     }
 }
