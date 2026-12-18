@@ -56,6 +56,15 @@ const (
 	// metadataOpenTimeout bounds waiting for another process's lock on the
 	// metadata store.
 	metadataOpenTimeout = 10 * time.Second
+
+	// metadataNoFreelistSync skips syncing bbolt's freelist on every commit,
+	// as containerd's own meta.db does (plugins/metadata/plugin.go): bbolt
+	// rebuilds it on open.
+	metadataNoFreelistSync = true
+
+	// metadataInitialMmapSize pre-maps metadata.db so concurrent snapshot bursts
+	// do not trigger repeated mmap remapping as the file grows.
+	metadataInitialMmapSize = 16 << 20
 )
 
 // Snapshotter is containerd's Snapshotter and Cleaner, plus daemon
@@ -189,6 +198,8 @@ func New(rootDir string, fileSystem nydusfs.FileSystem) (Snapshotter, error) {
 
 	metaStore, err := storage.NewMetaStore(filepath.Join(rootDir, metadataFileName), func(options *bolt.Options) error {
 		options.Timeout = metadataOpenTimeout
+		options.NoFreelistSync = metadataNoFreelistSync
+		options.InitialMmapSize = metadataInitialMmapSize
 		return nil
 	})
 	if err != nil {
