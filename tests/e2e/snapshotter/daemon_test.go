@@ -16,6 +16,7 @@ import (
 
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/images"
+	"github.com/containerd/containerd/v2/core/leases"
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/unix"
@@ -348,12 +349,17 @@ func TestSnapshotterRestart(t *testing.T) {
 
 func (n *testNode) triggerReconcile(t *testing.T) {
 	t.Helper()
+	ls := n.client.LeasesService()
+	lease, err := ls.Create(n.ctx, leases.WithRandomID())
+	if !assert.NoError(t, err) {
+		return
+	}
+
+	ctx := leases.WithLease(n.ctx, lease.ID)
 	key := fmt.Sprintf("reconcile-%08x", rand.Uint32())
-	sn := n.client.SnapshotService(snapshotterPlugin)
-	_, err := sn.Prepare(n.ctx, key, "")
+	_, err = n.client.SnapshotService(snapshotterPlugin).Prepare(ctx, key, "")
 	assert.NoError(t, err)
-	assert.NoError(t, sn.Remove(n.ctx, key))
-	n.triggerGC(t)
+	assert.NoError(t, ls.Delete(n.ctx, lease, leases.SynchronousDelete))
 }
 
 func (n *testNode) runningDaemons(t *testing.T) []string {
