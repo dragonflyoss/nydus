@@ -109,8 +109,8 @@ func (f *fileSystem) newDaemon(cfg *config.Config, id daemonID) *daemon {
 //	    waitForDaemonReady ─▶ READY=1, or fail on early exit / mount_timeout
 //
 //	[3] verify mount & inspect API v1
-//	    checkDaemonHealth  ─▶ Mounted(/var/lib/nydus-snapshotter/nydusd/a1b2c3.../mnt) & GET /healthy
-//	    GetDaemon          ─▶ GET /api/v1/daemon over /run/nydus-snapshotter/nydusd/a1b2c3....sock
+//	    driver.Mounted ─▶ /var/lib/nydus-snapshotter/nydusd/a1b2c3.../mnt
+//	    GetDaemon      ─▶ GET /api/v1/daemon over /run/nydus-snapshotter/nydusd/a1b2c3....sock
 func (f *fileSystem) startDaemon(ctx context.Context, cfg *config.Config, d *daemon, ref *registry.Reference, image *Image) error {
 	if err := f.prepareDaemon(cfg, d, image); err != nil {
 		return err
@@ -148,14 +148,15 @@ func (f *fileSystem) startDaemon(ctx context.Context, cfg *config.Config, d *dae
 	}
 
 	// Check once what ready stands for, so a daemon that reported it without
-	// its mount or its API fails here and not under a container.
+	// its mount or its API fails here and not under a container. GetDaemon
+	// checks both API liveness and API v1 compatibility in one round trip.
 	mounted, err := f.driver.Mounted(d.mountpoint)
 	if err != nil {
 		return err
 	}
 
-	if err := f.checkDaemonHealth(ctx, d, mounted); err != nil {
-		return fmt.Errorf("daemon %s reported ready but is not: %w", d.id.Name(), err)
+	if _, ok := mounted[d.mountpoint]; !ok {
+		return fmt.Errorf("daemon %s reported ready but is not: %s is not mounted", d.id.Name(), d.mountpoint)
 	}
 
 	daemonResp, err := f.newDaemonClient(d.socketPath).GetDaemon(ctx)

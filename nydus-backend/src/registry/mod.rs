@@ -21,7 +21,7 @@ use std::io::{self, BufRead};
 use std::panic;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use futures::{TryFutureExt, TryStreamExt};
 use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
@@ -41,7 +41,7 @@ use self::reader::StreamReader;
 use self::redirect::RedirectCache;
 #[cfg(feature = "dragonfly")]
 use self::transport::Dragonfly;
-use self::transport::{Fetcher, Http, RateLimit, Transport};
+use self::transport::{Fetcher, Http, Transport};
 
 /// The tokio runtime a registry backend runs its requests on.
 enum RuntimeOrHandle {
@@ -134,26 +134,8 @@ impl Registry {
             match (&registry.dragonfly, &registry.http.proxy) {
                 #[cfg(feature = "dragonfly")]
                 (Some(dragonfly), _) => {
-                    let http_client = Http::new(
-                        registry.http.request_timeout,
-                        registry.http.request_read_timeout,
-                        registry.http.max_retries,
-                        None,
-                        &registry.http.tls,
-                        None,
-                    )?;
-
-                    let fallback_http_client = Http::new(
-                        registry.fallback.request_timeout,
-                        registry.fallback.request_read_timeout,
-                        registry.fallback.max_retries,
-                        None,
-                        &registry.http.tls,
-                        Some(RateLimit::new(
-                            registry.fallback.rate_limit,
-                            Duration::from_secs(1),
-                        )),
-                    )?;
+                    let (http_client, fallback_http_client) =
+                        Http::clients(&registry.http, &registry.fallback, None)?;
 
                     let dragonfly = Dragonfly::new(config, dragonfly, runtime.handle())?;
                     let auth_transport = Transport::Direct {
@@ -166,26 +148,8 @@ impl Registry {
                     (auth_transport, transport)
                 }
                 (None, Some(proxy)) => {
-                    let http_client = Http::new(
-                        registry.http.request_timeout,
-                        registry.http.request_read_timeout,
-                        registry.http.max_retries,
-                        Some(proxy),
-                        &registry.http.tls,
-                        None,
-                    )?;
-
-                    let fallback_http_client = Http::new(
-                        registry.fallback.request_timeout,
-                        registry.fallback.request_read_timeout,
-                        registry.fallback.max_retries,
-                        None,
-                        &registry.http.tls,
-                        Some(RateLimit::new(
-                            registry.fallback.rate_limit,
-                            Duration::from_secs(1),
-                        )),
-                    )?;
+                    let (http_client, fallback_http_client) =
+                        Http::clients(&registry.http, &registry.fallback, Some(proxy))?;
 
                     let auth_transport = Transport::Fallback {
                         fetcher: Box::new(http_client.clone()),
