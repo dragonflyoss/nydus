@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"testing/fstest"
@@ -925,4 +926,70 @@ func TestSnapshotter_BootstrapPullMetrics(t *testing.T) {
 			tc.expect(t, sn)
 		})
 	}
+}
+
+func TestSnapshotter_ConcurrentPrepareAndCleanup(t *testing.T) {
+	assert := assert.New(t)
+	sn, err := New(t.TempDir(), nil)
+	if !assert.NoError(err) {
+		t.FailNow()
+	}
+	defer func() { assert.NoError(sn.Close()) }()
+
+	ctx := t.Context()
+	const containers = 64
+
+	_, err = sn.Prepare(ctx, "k8s.io/1/extract-base", "")
+	if !assert.NoError(err) {
+		t.FailNow()
+	}
+	if !assert.NoError(sn.Commit(ctx, "k8s.io/2/base", "k8s.io/1/extract-base")) {
+		t.FailNow()
+	}
+
+	stopCleanup := make(chan struct{})
+	cleanupErr := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stopCleanup:
+				cleanupErr <- nil
+				return
+			default:
+				if err := sn.Cleanup(ctx); err != nil {
+					cleanupErr <- err
+					return
+				}
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	errs := make([]error, containers)
+	for i := range containers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			key := fmt.Sprintf("k8s.io/%d/container-%d", idx+10, idx)
+			_, errs[idx] = sn.Prepare(ctx, key, "k8s.io/2/base")
+		}(i)
+	}
+	wg.Wait()
+
+	close(stopCleanup)
+	assert.NoError(<-cleanupErr)
+
+	for i, err := range errs {
+		assert.NoErrorf(err, "container %d", i)
+	}
+
+	for i := range containers {
+		key := fmt.Sprintf("k8s.io/%d/container-%d", i+10, i)
+		assert.NoError(sn.Remove(ctx, key))
+	}
+	assert.NoError(sn.Cleanup(ctx))
+
+	entries, err := os.ReadDir(sn.(*snapshotter).snapshotsDir())
+	assert.NoError(err)
+	assert.Len(entries, 1)
 }
