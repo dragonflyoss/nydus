@@ -104,7 +104,7 @@ func (g *GC) Run(ctx context.Context) {
 //
 //	[1] collect committed blob references & scan cache dir
 //	    committed(ctx) ─▶ blobs referenced by committed bootstrap snapshots
-//	    scan(ctx)      ─▶ readdir /var/lib/nydus-snapshotter/cache, sweep stale .blob-meta-*.tmp
+//	    scan(ctx)      ─▶ readdir /var/lib/nydus-snapshotter/cache, sweep stale .blob-meta-*.tmp and .group-map-*.tmp
 //
 //	[2] select eviction targets (skipping age < 10m & locked .gc.lock)
 //	    selectEvictions ─▶ orphan ─▶ TTL expired ─▶ LRU until disk <= low threshold
@@ -163,7 +163,7 @@ func (g *GC) evict(ctx context.Context) error {
 //	    readdir <cache_dir>
 //
 //	[2] sweep stale temp files & group blob files by sha256 ID
-//	    .blob-meta-*.tmp (age > minEvictAge) ─▶ remove
+//	    .blob-meta-*.tmp / .group-map-*.tmp (age > minEvictAge) ─▶ remove
 //	    <blob>.{blob.meta,blob.data,group.map,prefetch.lock,gc.lock} ─▶ blobsByID[<blob>]
 //	    last use ◀─ the newest mtime of the blob's files
 //
@@ -184,7 +184,7 @@ func (g *GC) scan(ctx context.Context) ([]*blob, error) {
 			continue
 		}
 
-		if strings.HasPrefix(entry.Name(), config.CacheTempMetaPrefix) {
+		if strings.HasPrefix(entry.Name(), config.CacheTempMetaPrefix) || strings.HasPrefix(entry.Name(), config.CacheTempGroupMapPrefix) {
 			if now.Sub(info.ModTime()) > minEvictAge {
 				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 					log.G(ctx).WithError(err).WithField("path", path).Warn("remove stale temporary file")

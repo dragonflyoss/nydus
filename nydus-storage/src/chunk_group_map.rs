@@ -13,6 +13,9 @@ use memmap2::MmapRaw;
 /// by the `feature_compat` and `feature_incompat` words of the blob meta and
 /// footer prefix; this local, rebuildable state has no crc32 and no version.
 const CHUNK_GROUP_MAP_MAGIC: [u8; 8] = *b"NDGRPMAP";
+/// Prefix of temporary files used to publish a new `.group.map` atomically via
+/// `persist_noclobber`; stale ones left by a crash are swept by cache GC.
+const CHUNK_GROUP_MAP_TEMP_PREFIX: &str = ".group-map-";
 /// Fixed header size: one block-sized page, so the bitmap starts on a page
 /// boundary; the unused header tail is reserved for future fields.
 const CHUNK_GROUP_MAP_HEADER_SIZE: usize = nydus_format::erofs::EROFS_BLOCK_SIZE as usize;
@@ -63,31 +66,54 @@ fn boot_tag_from(boot_id: &str) -> Option<u32> {
 }
 
 /// Holds `flock(LOCK_EX)` on a file for the guard's lifetime.
+struct FileLockGuard<'a> {
+    file: &'a File,
+}
+
+impl<'a> FileLockGuard<'a> {
+    fn exclusive(file: &'a File, lock_name: &'static str) -> io::Result<Self> {
+        let now = std::time::Instant::now();
+        let mut backoff = std::time::Duration::from_millis(1);
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EWOULDBLOCK) => {}
+                _ => return Err(err),
+            }
+            if now.elapsed() >= std::time::Duration::from_secs(2) {
+                tracing::warn!("timed out waiting for {lock_name}");
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{lock_name} timeout"),
+                ));
+            }
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(std::time::Duration::from_millis(20));
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for FileLockGuard<'_> {
+    fn drop(&mut self) {
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+/// Holds `flock(LOCK_EX)` on a map's backing file for a reset sequence.
 pub(crate) struct ResetGuard<'a> {
     map: &'a ChunkGroupMap,
+    _lock: FileLockGuard<'a>,
 }
 
 impl<'a> ResetGuard<'a> {
     fn exclusive(map: &'a ChunkGroupMap) -> io::Result<Self> {
-        let now = std::time::Instant::now();
-        loop {
-            if unsafe { libc::flock(map._file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                break;
-            }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
-                return Err(err);
-            }
-            if now.elapsed() >= std::time::Duration::from_secs(2) {
-                tracing::warn!("timed out waiting for chunk group map reset lock");
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "group map reset lock timeout",
-                ));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        Ok(Self { map })
+        let lock = FileLockGuard::exclusive(&map._file, "chunk group map reset lock")?;
+        Ok(Self { map, _lock: lock })
     }
 
     pub(crate) fn reset(&self) {
@@ -101,12 +127,6 @@ impl<'a> ResetGuard<'a> {
         self.map
             .header_u32(GROUP_MAP_STATE_OFFSET)
             .fetch_and(!GROUP_MAP_STATE_ALL_READY, Ordering::AcqRel);
-    }
-}
-
-impl Drop for ResetGuard<'_> {
-    fn drop(&mut self) {
-        unsafe { libc::flock(self.map._file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -178,25 +198,127 @@ impl ChunkGroupMap {
         Ok(())
     }
 
+    /// Opens an existing group map at `path`, or creates and publishes a fully
+    /// initialized one atomically via `persist_noclobber` without replacing any
+    /// existing inode.
+    ///
+    /// Racing creators build private temporary files and compete atomically at
+    /// the directory entry: the single winner publishes its initialized inode
+    /// and every loser drops its temporary file and opens the winner's inode.
+    fn open_or_create_file(
+        path: &Path,
+        chunk_group_count: usize,
+        expected_len: u64,
+    ) -> io::Result<File> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        for _ in 0..4 {
+            match OpenOptions::new().read(true).write(true).open(path) {
+                Ok(file) => return Ok(file),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+
+            let temp_file = tempfile::Builder::new()
+                .prefix(CHUNK_GROUP_MAP_TEMP_PREFIX)
+                .suffix(".tmp")
+                .tempfile_in(parent)?;
+            Self::reserve_blocks(temp_file.as_file(), expected_len)?;
+            temp_file.as_file().set_len(expected_len)?;
+            temp_file
+                .as_file()
+                .write_all_at(&header_bytes(chunk_group_count), 0)?;
+
+            match temp_file.persist_noclobber(path) {
+                Ok(_published) => {
+                    // Reopen via `path` so `/proc/self/maps` and `/proc/self/fd`
+                    // report the final filename instead of the unlinked temp name.
+                    match OpenOptions::new().read(true).write(true).open(path) {
+                        Ok(file) => return Ok(file),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
+                    // Another creator published first; drop our temp file and
+                    // open the winner's inode on the next iteration.
+                    continue;
+                }
+                Err(err) => return Err(err.error),
+            }
+        }
+
+        OpenOptions::new().read(true).write(true).open(path)
+    }
+
+    fn validate_header(path: &Path, header: &[u8], chunk_group_count: usize) -> io::Result<()> {
+        // No incompatible feature is defined yet.
+        let incompat = u32::from_le_bytes(
+            header[GROUP_MAP_FEATURE_INCOMPAT_OFFSET..GROUP_MAP_FEATURE_INCOMPAT_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        if incompat != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "chunk_group_map {} has unsupported incompat features {incompat:#x}",
+                    path.display()
+                ),
+            ));
+        }
+        let existing = u32::from_le_bytes(
+            header[GROUP_MAP_CHUNK_GROUP_COUNT_OFFSET..GROUP_MAP_CHUNK_GROUP_COUNT_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        if existing != chunk_group_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "chunk_group_map {} group count mismatch: expected {}, got {}",
+                    path.display(),
+                    chunk_group_count,
+                    existing
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn open(path: &Path, chunk_group_count: usize) -> io::Result<Self> {
         let bytes_len = chunk_group_count.div_ceil(8);
         let expected_len = (CHUNK_GROUP_MAP_HEADER_SIZE + bytes_len) as u64;
 
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
+        let file = Self::open_or_create_file(path, chunk_group_count, expected_len)?;
 
+        // Fast path: files published by `persist_noclobber` are already sized
+        // and carry a valid header, so normal opens take no lock. Only recover
+        // legacy 0-byte or all-zero files (e.g. from an older process that
+        // crashed between `set_len` and writing the header) under an exclusive
+        // flock.
         let file_len = file.metadata()?.len();
         if file_len == 0 {
-            // First creation. Racing creators run the same idempotent
-            // sequence: reserve the blocks, size the file, then write the
-            // identical header bytes.
-            Self::reserve_blocks(&file, expected_len)?;
-            file.set_len(expected_len)?;
-            file.write_all_at(&header_bytes(chunk_group_count), 0)?;
+            let _heal_lock = FileLockGuard::exclusive(&file, "chunk group map heal lock")?;
+            let locked_len = file.metadata()?.len();
+            if locked_len == 0 {
+                Self::reserve_blocks(&file, expected_len)?;
+                file.set_len(expected_len)?;
+                file.write_all_at(&header_bytes(chunk_group_count), 0)?;
+            } else if locked_len < expected_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "chunk_group_map {} is truncated: expected at least {}, got {}",
+                        path.display(),
+                        expected_len,
+                        locked_len
+                    ),
+                ));
+            }
         } else if file_len < expected_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -217,53 +339,22 @@ impl ChunkGroupMap {
             ));
         }
 
-        // There is a race window between a concurrent creator's `set_len` and
-        // its header write, during which we may map an all-zero header. That
-        // window is detected here and healed by (re)writing the identical
-        // header bytes; anything else is a corrupt or foreign file. The
-        // mutable fields (ready count, state) cannot have been touched in
-        // that window: no process can update them before a successful open.
         let header =
             unsafe { std::slice::from_raw_parts(map.as_ptr(), CHUNK_GROUP_MAP_HEADER_SIZE) };
-        if header[..CHUNK_GROUP_MAP_MAGIC.len()] != CHUNK_GROUP_MAP_MAGIC {
-            if header.iter().all(|byte| *byte == 0) {
+        if header[..CHUNK_GROUP_MAP_MAGIC.len()] == CHUNK_GROUP_MAP_MAGIC {
+            Self::validate_header(path, header, chunk_group_count)?;
+        } else {
+            let _heal_lock = FileLockGuard::exclusive(&file, "chunk group map heal lock")?;
+            let header =
+                unsafe { std::slice::from_raw_parts(map.as_ptr(), CHUNK_GROUP_MAP_HEADER_SIZE) };
+            if header[..CHUNK_GROUP_MAP_MAGIC.len()] == CHUNK_GROUP_MAP_MAGIC {
+                Self::validate_header(path, header, chunk_group_count)?;
+            } else if header.iter().all(|byte| *byte == 0) {
                 file.write_all_at(&header_bytes(chunk_group_count), 0)?;
             } else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("invalid chunk_group_map magic: {}", path.display()),
-                ));
-            }
-        } else {
-            // No incompatible feature is defined yet.
-            let incompat = u32::from_le_bytes(
-                header[GROUP_MAP_FEATURE_INCOMPAT_OFFSET..GROUP_MAP_FEATURE_INCOMPAT_OFFSET + 4]
-                    .try_into()
-                    .unwrap(),
-            );
-            if incompat != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!(
-                        "chunk_group_map {} has unsupported incompat features {incompat:#x}",
-                        path.display()
-                    ),
-                ));
-            }
-            let existing = u32::from_le_bytes(
-                header[GROUP_MAP_CHUNK_GROUP_COUNT_OFFSET..GROUP_MAP_CHUNK_GROUP_COUNT_OFFSET + 4]
-                    .try_into()
-                    .unwrap(),
-            ) as usize;
-            if existing != chunk_group_count {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "chunk_group_map {} group count mismatch: expected {}, got {}",
-                        path.display(),
-                        chunk_group_count,
-                        existing
-                    ),
                 ));
             }
         }
@@ -890,5 +981,164 @@ mod tests {
             bytes[GROUP_MAP_BOOT_TAG_OFFSET..GROUP_MAP_BOOT_TAG_OFFSET + 4],
             0x1234_5678u32.to_le_bytes()
         );
+    }
+
+    #[test]
+    fn group_map_concurrent_open_preserves_boot_tag_and_ready_state() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempdir().unwrap();
+        let chunk_group_count = 16usize;
+        let threads = 8usize;
+
+        // Race concurrent creators on a fresh file: the first opener to return
+        // immediately publishes a boot tag and a ready bit (as LocalBlobCache
+        // does). Atomic `persist_noclobber` guarantees every opener lands on
+        // the same inode and no lagging creator overwrites boot_tag/ready_count
+        // or leaves temporary files behind.
+        for round in 0..200 {
+            let path = dir.path().join(format!("race-{round}.group.map"));
+            let barrier = Arc::new(Barrier::new(threads));
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..threads)
+                    .map(|_| {
+                        let barrier = Arc::clone(&barrier);
+                        let path = &path;
+                        scope.spawn(move || {
+                            barrier.wait();
+                            let map = ChunkGroupMap::open(path, chunk_group_count)?;
+                            map.set_boot_tag(0x1234_5678);
+                            map.set_ready(0)?;
+                            let ino = map._file.metadata()?.ino();
+                            Ok::<_, io::Error>((map, ino))
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+            let mut expected_ino = None;
+            for res in &results {
+                let (_, ino) = res
+                    .as_ref()
+                    .unwrap_or_else(|err| panic!("round {round}: concurrent open failed: {err:?}"));
+                if let Some(first) = expected_ino {
+                    assert_eq!(
+                        *ino, first,
+                        "round {round}: concurrent openers landed on different inodes"
+                    );
+                } else {
+                    expected_ino = Some(*ino);
+                }
+            }
+            let verify = ChunkGroupMap::open(&path, chunk_group_count).unwrap();
+            assert_eq!(
+                verify._file.metadata().unwrap().ino(),
+                expected_ino.unwrap()
+            );
+            assert_eq!(
+                verify.boot_tag(),
+                0x1234_5678,
+                "round {round}: lagging creator overwrote boot_tag"
+            );
+            assert!(verify.is_ready(0).unwrap());
+            assert_eq!(
+                verify.ready_count(),
+                1,
+                "round {round}: lagging creator overwrote ready_count"
+            );
+        }
+
+        let leftover_temps: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(CHUNK_GROUP_MAP_TEMP_PREFIX)
+            })
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "leftover temp files: {leftover_temps:?}"
+        );
+    }
+
+    #[test]
+    fn group_map_existing_open_is_lock_free_and_preserves_inode() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("existing.group.map");
+        let map = ChunkGroupMap::open(&path, 16).unwrap();
+        let original_ino = map._file.metadata().unwrap().ino();
+        map.set_boot_tag(0x1234_5678);
+        map.set_ready(5).unwrap();
+
+        // Hold an exclusive flock (as ResetGuard does during an unrelated reset
+        // check): reopening an already-initialized map must not block or time
+        // out, and must keep the original inode and state intact.
+        let _guard = map.lock_for_reset().unwrap();
+        let reopened = ChunkGroupMap::open(&path, 16).unwrap();
+        assert_eq!(reopened._file.metadata().unwrap().ino(), original_ino);
+        assert_eq!(reopened.boot_tag(), 0x1234_5678);
+        assert!(reopened.is_ready(5).unwrap());
+        assert_eq!(reopened.ready_count(), 1);
+    }
+
+    #[test]
+    fn group_map_legacy_zero_heal_serializes_under_flock() {
+        use std::sync::mpsc;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("legacy-zero.group.map");
+        let chunk_group_count = 16usize;
+        let expected_len = (CHUNK_GROUP_MAP_HEADER_SIZE + chunk_group_count.div_ceil(8)) as u64;
+
+        // Model a legacy all-zero file being healed under an exclusive flock:
+        // a concurrent opener seeing the all-zero header waits for the healer
+        // instead of overwriting the healed header.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        file.set_len(expected_len).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let opener_path = path.clone();
+        let opener = std::thread::spawn(move || {
+            tx.send(ChunkGroupMap::open(&opener_path, chunk_group_count))
+                .unwrap();
+        });
+
+        assert!(
+            matches!(
+                rx.recv_timeout(std::time::Duration::from_millis(150)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "second opener must wait while legacy healer holds the lock"
+        );
+
+        let mut header = header_bytes(chunk_group_count);
+        header[GROUP_MAP_BOOT_TAG_OFFSET..GROUP_MAP_BOOT_TAG_OFFSET + 4]
+            .copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        file.write_all_at(&header, 0).unwrap();
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) }, 0);
+
+        let map = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(map.boot_tag(), 0x1234_5678);
+        opener.join().unwrap();
     }
 }
