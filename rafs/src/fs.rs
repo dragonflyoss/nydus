@@ -21,6 +21,7 @@ use std::io::Result;
 use std::ops::Deref;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -82,6 +83,9 @@ pub struct Rafs {
     // Streaming blob prefetcher for Dragonfly proxy optimization
     blob_prefetcher: Option<Arc<BlobPrefetcher>>,
     stream_prefetch: bool,
+    // Set by the first `stop_prefetch()`: `BlobCache::stop_prefetch` pairs with each
+    // `start_prefetch`, so stopping twice would release another mount's prefetch.
+    prefetch_stopped: AtomicBool,
     prefetch_threads: usize,
     prefetch_bandwidth_limit: u32,
 
@@ -129,6 +133,7 @@ impl Rafs {
 
             blob_prefetcher: None,
             stream_prefetch: rafs_cfg.prefetch.stream_prefetch,
+            prefetch_stopped: AtomicBool::new(false),
             prefetch_threads: rafs_cfg.prefetch.threads_count,
             prefetch_bandwidth_limit: rafs_cfg.prefetch.bandwidth_limit,
 
@@ -251,23 +256,38 @@ impl Rafs {
         info!("Destroy rafs");
 
         if self.initialized {
-            // Stop streaming blob prefetcher first
-            if let Some(ref prefetcher) = self.blob_prefetcher {
-                prefetcher.stop();
-            }
+            self.stop_prefetch();
             self.blob_prefetcher = None;
 
             Arc::get_mut(&mut self.sb)
                 .expect("Superblock is no longer used")
                 .destroy();
-            if self.fs_prefetch && !self.stream_prefetch {
-                self.device.stop_prefetch();
-            }
             self.device.close()?;
             self.initialized = false;
         }
 
         Ok(())
+    }
+
+    /// Stop the background prefetch `import()` started, streaming or filesystem.
+    ///
+    /// Unmounting must call this: queued prefetch work holds the instance's blob caches, so
+    /// without it prefetch keeps reading into them after the unmount and `BLOB_FACTORY.gc()`
+    /// can't release them. Only the first call stops anything.
+    pub fn stop_prefetch(&self) {
+        if !self.initialized
+            || !self.fs_prefetch
+            || self.prefetch_stopped.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        if self.stream_prefetch {
+            if let Some(ref prefetcher) = self.blob_prefetcher {
+                prefetcher.stop();
+            }
+        } else {
+            self.device.stop_prefetch();
+        }
     }
 
     /// Get id of the filesystem instance.
@@ -1184,6 +1204,7 @@ mod tests {
             prefetch_batch_size: 0,
             blob_prefetcher: None,
             stream_prefetch: false,
+            prefetch_stopped: AtomicBool::new(false),
             prefetch_threads: 0,
             prefetch_bandwidth_limit: 0,
             i_uid: 0,
@@ -1230,12 +1251,55 @@ mod tests {
             prefetch_batch_size: 128,
             blob_prefetcher: None,
             stream_prefetch: false,
+            prefetch_stopped: AtomicBool::new(false),
             prefetch_threads: 0,
             prefetch_bandwidth_limit: 0,
             i_uid: 1000,
             i_gid: 1000,
             i_time: 12345678,
         }
+    }
+
+    fn make_stream_prefetch_rafs() -> (Rafs, Arc<BlobPrefetcher>) {
+        let mut rafs = make_test_rafs();
+        rafs.fs_prefetch = true;
+        rafs.stream_prefetch = true;
+        let prefetcher = BlobPrefetcher::new(Arc::new(RafsSuper::default()), Vec::new(), 1, 0);
+        rafs.blob_prefetcher = Some(prefetcher.clone());
+        (rafs, prefetcher)
+    }
+
+    #[test]
+    fn test_stop_prefetch_stops_the_stream_prefetcher_once() {
+        let (mut rafs, prefetcher) = make_stream_prefetch_rafs();
+        rafs.initialized = true;
+
+        rafs.stop_prefetch();
+        assert!(prefetcher.is_stopped());
+        assert!(rafs.prefetch_stopped.load(Ordering::Acquire));
+
+        // `destroy()` takes the same path and doesn't stop it a second time.
+        Rafs::destroy(&mut rafs).unwrap();
+        assert!(rafs.blob_prefetcher.is_none());
+        assert!(!rafs.initialized);
+    }
+
+    #[test]
+    fn test_stop_prefetch_does_nothing_before_import() {
+        let (rafs, prefetcher) = make_stream_prefetch_rafs();
+
+        rafs.stop_prefetch();
+        assert!(!prefetcher.is_stopped());
+        assert!(!rafs.prefetch_stopped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_stop_prefetch_does_nothing_without_fs_prefetch() {
+        let mut rafs = make_test_rafs();
+        rafs.initialized = true;
+
+        rafs.stop_prefetch();
+        assert!(!rafs.prefetch_stopped.load(Ordering::Acquire));
     }
 
     #[test]
@@ -1296,6 +1360,7 @@ mod tests {
             prefetch_batch_size: 0,
             blob_prefetcher: None,
             stream_prefetch: false,
+            prefetch_stopped: AtomicBool::new(false),
             prefetch_threads: 0,
             prefetch_bandwidth_limit: 0,
             i_uid: 0,

@@ -223,6 +223,11 @@ impl BlobPrefetcher {
         }
     }
 
+    /// Whether `stop()` was called since the last `start()`.
+    pub fn is_stopped(&self) -> bool {
+        self.state.stop_flag.load(Ordering::Acquire)
+    }
+
     /// Get progress tracking data.
     pub fn progress(&self) -> &PrefetchProgress {
         &self.state.progress
