@@ -993,3 +993,55 @@ func TestSnapshotter_ConcurrentPrepareAndCleanup(t *testing.T) {
 	assert.NoError(err)
 	assert.Len(entries, 1)
 }
+
+func TestSnapshotter_ConcurrentPrepareRemoteSnapshot(t *testing.T) {
+	assert := assert.New(t)
+	sn, err := New(t.TempDir(), nil)
+	if !assert.NoError(err) {
+		t.FailNow()
+	}
+	defer func() { assert.NoError(sn.Close()) }()
+
+	ctx := t.Context()
+	const pullers = 16
+	layer1 := "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	layer2 := "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	layer1Opts := snapshots.WithLabels(map[string]string{
+		labelSnapshotRef: layer1,
+		labelNydusBlob:   labelTrue,
+	})
+	layer2Opts := snapshots.WithLabels(map[string]string{
+		labelSnapshotRef: layer2,
+		labelNydusBlob:   labelTrue,
+	})
+
+	// Multiple pullers prepare the same two-layer chain concurrently; layer 2
+	// must never stat layer 1's directory before layer 1's rename completes.
+	var wg sync.WaitGroup
+	errs := make([]error, pullers)
+	for i := range pullers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			key1 := fmt.Sprintf("k8s.io/%d/extract-1 %s", idx+1, layer1)
+			if _, err := sn.Prepare(ctx, key1, "", layer1Opts); !errdefs.IsAlreadyExists(err) {
+				errs[idx] = fmt.Errorf("layer1: %w", err)
+				return
+			}
+
+			key2 := fmt.Sprintf("k8s.io/%d/extract-2 %s", idx+1, layer2)
+			if _, err := sn.Prepare(ctx, key2, layer1, layer2Opts); !errdefs.IsAlreadyExists(err) {
+				errs[idx] = fmt.Errorf("layer2: %w", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		assert.NoErrorf(err, "puller %d", i)
+	}
+
+	entries, err := os.ReadDir(sn.(*snapshotter).snapshotsDir())
+	assert.NoError(err)
+	assert.Len(entries, 2)
+}

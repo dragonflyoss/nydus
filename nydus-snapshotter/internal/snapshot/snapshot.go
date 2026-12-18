@@ -713,9 +713,9 @@ func (s *snapshotter) Close() error {
 //	    Stat v1/snapshots/<name> in metadata.db ─▶ ErrAlreadyExists if committed
 //	    with matching parent and snapshot.ref (0 write txs, 0 directories)
 //
-//	[2] create empty directory and commit in one batched write transaction
-//	    prepareSnapshotDir ─▶ CreateSnapshot(key) + CommitActive(key ─▶ name, Usage{})
-//	    ─▶ finalizeSnapshotDir
+//	[2] create empty directory and commit atomically in one write transaction
+//	    prepareSnapshotDir ─▶ tx(CreateSnapshot + CommitActive(Usage{}) + finalizeSnapshotDir)
+//	    (directory exists on disk before name becomes visible to concurrent pulls)
 //
 //	[3] return ErrAlreadyExists so containerd skips downloading the Nydus Data Layer
 func (s *snapshotter) prepareRemoteSnapshot(ctx context.Context, key, parent, target string, opts []snapshots.Opt) error {
@@ -738,18 +738,14 @@ func (s *snapshotter) prepareRemoteSnapshot(ctx context.Context, key, parent, ta
 		return err
 	}
 
-	var (
-		snap storage.Snapshot
-		info snapshots.Info
-	)
-	if err := s.batcher.write(ctx, func(ctx context.Context) error {
-		var err error
-		snap, err = storage.CreateSnapshot(ctx, snapshots.KindActive, key, parent, opts...)
+	var snapshotDir string
+	if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
+		snap, err := storage.CreateSnapshot(ctx, snapshots.KindActive, key, parent, opts...)
 		if err != nil {
 			return fmt.Errorf("create snapshot: %w", err)
 		}
 
-		_, info, _, err = storage.GetInfo(ctx, key)
+		_, info, _, err := storage.GetInfo(ctx, key)
 		if err != nil {
 			return fmt.Errorf("get snapshot info: %w", err)
 		}
@@ -758,10 +754,24 @@ func (s *snapshotter) prepareRemoteSnapshot(ctx context.Context, key, parent, ta
 			return fmt.Errorf("commit snapshot %s: %w", key, err)
 		}
 
+		if err := s.finalizeSnapshotDir(ctx, tempDir, snap, info); err != nil {
+			return err
+		}
+
+		tempDir = ""
+		snapshotDir = filepath.Join(s.snapshotsDir(), snap.ID)
 		return nil
 	}); err != nil {
-		if removeErr := os.RemoveAll(tempDir); removeErr != nil {
-			log.G(ctx).WithError(removeErr).Warn("remove temporary snapshot directory")
+		if tempDir != "" {
+			if removeErr := os.RemoveAll(tempDir); removeErr != nil {
+				log.G(ctx).WithError(removeErr).Warn("remove temporary snapshot directory")
+			}
+		}
+
+		if snapshotDir != "" {
+			if removeErr := os.RemoveAll(snapshotDir); removeErr != nil {
+				log.G(ctx).WithError(removeErr).WithField("path", snapshotDir).Warn("remove snapshot directory whose commit failed")
+			}
 		}
 
 		if !errdefs.IsAlreadyExists(err) {
@@ -773,21 +783,6 @@ func (s *snapshotter) prepareRemoteSnapshot(ctx context.Context, key, parent, ta
 		}
 
 		return fmt.Errorf("target snapshot %q: %w", target, errdefs.ErrAlreadyExists)
-	}
-
-	if err := s.finalizeSnapshotDir(ctx, tempDir, snap, info); err != nil {
-		if removeErr := os.RemoveAll(tempDir); removeErr != nil {
-			log.G(ctx).WithError(removeErr).Warn("remove temporary snapshot directory")
-		}
-
-		if removeErr := s.batcher.write(context.WithoutCancel(ctx), func(ctx context.Context) error {
-			_, _, err := storage.Remove(ctx, name)
-			return err
-		}); removeErr != nil {
-			log.G(ctx).WithError(removeErr).WithField("name", name).Warn("remove snapshot whose directory finalization failed")
-		}
-
-		return err
 	}
 
 	return fmt.Errorf("target snapshot %q: %w", target, errdefs.ErrAlreadyExists)
