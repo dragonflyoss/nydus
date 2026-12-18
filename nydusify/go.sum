@@ -1,6 +1,6 @@
 cloud.google.com/go v0.26.0/go.mod h1:aQUYkXzVsufM+DwF1aE+0xfcU+56JwCaLick0ClmMTw=
-d7y.io/api/v2 v2.3.17 h1:b7r+i/rXOvZ5tvkaHeM+7GWVEZBookFLN1ofTHebnTY=
-d7y.io/api/v2 v2.3.17/go.mod h1:hQOqfvk0SSuSUZ25VrF/L4dlP4JnREaUiUui07muLws=
+d7y.io/api/v2 v2.3.18 h1:D6Oxr38m6/rnM7IHaxXlNlRldKg8yUlgrAoEyeisMuE=
+d7y.io/api/v2 v2.3.18/go.mod h1:hQOqfvk0SSuSUZ25VrF/L4dlP4JnREaUiUui07muLws=
 d7y.io/dragonfly-sdk/client-request/go v0.0.0-20261027033902-418d116f44da h1:rF0TiD7Moh+lx3Zue6s39+/ENRPN64YpszcWVmG5Bzc=
 d7y.io/dragonfly-sdk/client-request/go v0.0.0-20261027033902-418d116f44da/go.mod h1:M5iyTABEJJpWQj0S74L5Dn0QmuU4g6zXYPpeDptj2/4=
 d7y.io/dragonfly/v2 v2.5.2-rc.3 h1:y/hyUBeIrEVT3dQDhwVWsv7Q3nW/ikhK38H6kTRaLM4=
