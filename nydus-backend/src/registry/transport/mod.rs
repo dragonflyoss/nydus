@@ -26,7 +26,6 @@ use super::response::Response;
 #[cfg(feature = "dragonfly")]
 pub(crate) use self::dragonfly::Dragonfly;
 pub(crate) use self::http::Http;
-pub(crate) use self::middleware::RateLimit;
 
 /// A fetcher of blob ranges, each call returning after its own retries.
 ///

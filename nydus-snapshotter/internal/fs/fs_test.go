@@ -247,7 +247,6 @@ func TestFileSystem_MountImage(t *testing.T) {
 					_, err = conn.Write([]byte("READY=1"))
 					return err
 				}).Times(1)
-				client.CheckHealth(gomock.Any()).Return(nil).Times(1)
 				client.GetDaemon(gomock.Any()).Return(mockDaemonInfo, nil).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[cgroup.Process]) {
@@ -326,7 +325,6 @@ func TestFileSystem_MountImage(t *testing.T) {
 					_, err = conn.Write([]byte("READY=1"))
 					return err
 				}).Times(1)
-				client.CheckHealth(gomock.Any()).Return(nil).Times(1)
 				client.GetDaemon(gomock.Any()).Return(nil, fmt.Errorf("GET /api/v1/daemon: %w", errdefs.ErrNotImplemented)).Times(1)
 				mc.Stop(gomock.Any(), mockName).Return(nil).Times(1)
 			},
@@ -465,34 +463,6 @@ func TestFileSystem_MountImage(t *testing.T) {
 				assert := assert.New(t)
 				_, err := f.MountImage(t.Context(), image)
 				assert.ErrorContains(err, "is not mounted")
-				assert.NoDirExists(f.cfg.Load().DaemonRootDir(mockID))
-			},
-		},
-		{
-			name: "stop a daemon that reports ready without its api",
-			mock: func(mc *cgroupmocks.MockCgroupMockRecorder, mk *keychainmocks.MockKeychainMockRecorder, md *drivermocks.MockDriverMockRecorder, client *nydusdmocks.MockClientMockRecorder, f *fileSystem, mounted *atomic.Bool, started *atomic.Pointer[cgroup.Process]) {
-				mc.State(gomock.Any(), mockName).Return(cgroup.StateInactive, nil).Times(1)
-				mk.IsSynced().Return(true).Times(1)
-				mk.Resolve(gomock.Any(), gomock.Any()).Return("", nil).Times(1)
-				md.Unmount(gomock.Any()).Return(nil).Times(2)
-				mc.Start(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, *cgroup.Process) error {
-					mounted.Store(true)
-					conn, err := net.Dial("unixgram", f.cfg.Load().DaemonNotifySocketPath(mockID))
-					if err != nil {
-						return err
-					}
-					defer conn.Close()
-
-					_, err = conn.Write([]byte("READY=1"))
-					return err
-				}).Times(1)
-				client.CheckHealth(gomock.Any()).Return(errors.New("foo")).Times(1)
-				mc.Stop(gomock.Any(), mockName).Return(nil).Times(1)
-			},
-			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[cgroup.Process]) {
-				assert := assert.New(t)
-				_, err := f.MountImage(t.Context(), image)
-				assert.ErrorContains(err, "reported ready but is not: foo")
 				assert.NoDirExists(f.cfg.Load().DaemonRootDir(mockID))
 			},
 		},
@@ -750,7 +720,6 @@ func TestFileSystem_MountImage(t *testing.T) {
 					_, err = conn.Write([]byte("READY=1"))
 					return err
 				}).Times(1)
-				client.CheckHealth(gomock.Any()).Return(nil).Times(1)
 				client.GetDaemon(gomock.Any()).Return(nil, errors.New("foo")).Times(1)
 			},
 			expect: func(t *testing.T, f *fileSystem, image *Image, started *atomic.Pointer[cgroup.Process]) {
@@ -815,7 +784,6 @@ func TestFileSystem_MountImage(t *testing.T) {
 					_, err = conn.Write([]byte("READY=1"))
 					return err
 				}).Times(1)
-				client.CheckHealth(gomock.Any()).Return(nil).Times(1)
 				client.GetDaemon(gomock.Any()).Return(mockDaemonInfo, nil).Times(1)
 				mc.SetResources(gomock.Any(), mockName, cgroup.Resources{MemoryHigh: 2 << 30, CPUs: 1}).Return(nil).Times(1)
 			},
@@ -845,7 +813,6 @@ func TestFileSystem_MountImage(t *testing.T) {
 					_, err = conn.Write([]byte("READY=1"))
 					return err
 				}).Times(1)
-				client.CheckHealth(gomock.Any()).Return(nil).Times(1)
 				client.GetDaemon(gomock.Any()).Return(mockDaemonInfo, nil).Times(1)
 				mc.SetResources(gomock.Any(), mockName, gomock.Any()).Return(errors.New("foo")).Times(1)
 			},
