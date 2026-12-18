@@ -19,7 +19,7 @@ tempfile = "3.1.0"
 thiserror = "2"
 tokio = "1"
 tracing = "0.1"
-validator = { version = "0.20", features = ["derive"] }
+validator = { version = "0.21", features = ["derive"] }
 xattr = "1"
 
 [profile.bench]
