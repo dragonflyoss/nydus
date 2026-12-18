@@ -19,7 +19,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -149,6 +151,14 @@ type snapshotter struct {
 	// separate from containerd's meta.db).
 	metaStore *storage.MetaStore
 
+	// batcher coalesces concurrent metadata writes into shared bbolt
+	// transactions.
+	batcher *batcher
+
+	// cleanupMu coordinates snapshot directory creation (RLock) with Cleanup's
+	// orphan scan (Lock) so Cleanup never removes a temp dir before Rename.
+	cleanupMu sync.RWMutex
+
 	// mountOptions are the overlay mount options detected at start, as
 	// containerd's overlay snapshotter does: userxattr and index=off.
 	mountOptions []string
@@ -202,6 +212,7 @@ func New(rootDir string, fileSystem nydusfs.FileSystem) (Snapshotter, error) {
 	return &snapshotter{
 		rootDir:      rootDir,
 		metaStore:    metaStore,
+		batcher:      newBatcher(metaStore),
 		mountOptions: mountOptions,
 		fileSystem:   fileSystem,
 		reconcile:    make(chan struct{}, 1),
@@ -229,8 +240,9 @@ func (s *snapshotter) Stat(ctx context.Context, key string) (snapshots.Info, err
 func (s *snapshotter) Update(ctx context.Context, info snapshots.Info, fieldpaths ...string) (snapshots.Info, error) {
 	start := time.Now()
 	metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationUpdate).Inc()
-	if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) (err error) {
-		info, err = storage.UpdateInfo(ctx, info, fieldpaths...)
+	var updatedInfo snapshots.Info
+	if err := s.batcher.write(ctx, func(ctx context.Context) (err error) {
+		updatedInfo, err = storage.UpdateInfo(ctx, info, fieldpaths...)
 		return err
 	}); err != nil {
 		metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationUpdate).Inc()
@@ -238,7 +250,7 @@ func (s *snapshotter) Update(ctx context.Context, info snapshots.Info, fieldpath
 	}
 
 	metrics.SnapshotOperationDuration.WithLabelValues(metrics.SnapshotOperationUpdate).Observe(float64(time.Since(start).Milliseconds()))
-	return info, nil
+	return updatedInfo, nil
 }
 
 // Usage returns the resources taken by a snapshot: the upper directory of an
@@ -368,7 +380,7 @@ func (s *snapshotter) Prepare(ctx context.Context, key, parent string, opts ...s
 
 	mounts, err := s.resolveActiveMounts(ctx, snap, createdInfo)
 	if err != nil {
-		if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
+		if err := s.batcher.write(context.WithoutCancel(ctx), func(ctx context.Context) error {
 			_, _, err := storage.Remove(ctx, key)
 			return err
 		}); err != nil {
@@ -397,7 +409,7 @@ func (s *snapshotter) View(ctx context.Context, key, parent string, opts ...snap
 
 	mounts, err := s.resolveViewMounts(ctx, snap, info)
 	if err != nil {
-		if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
+		if err := s.batcher.write(context.WithoutCancel(ctx), func(ctx context.Context) error {
 			_, _, err := storage.Remove(ctx, key)
 			return err
 		}); err != nil {
@@ -494,7 +506,7 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
 		})
 	}
 
-	if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
+	if err := s.batcher.write(ctx, func(ctx context.Context) error {
 		if _, err := storage.CommitActive(ctx, key, name, snapshots.Usage(usage), opts...); err != nil {
 			return fmt.Errorf("commit snapshot %s: %w", key, err)
 		}
@@ -533,7 +545,9 @@ func (s *snapshotter) Remove(ctx context.Context, key string) error {
 		info    snapshots.Info
 		hasInfo bool
 	)
-	if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
+	if err := s.batcher.write(ctx, func(ctx context.Context) error {
+		info = snapshots.Info{}
+		hasInfo = false
 		if _, loaded, _, err := storage.GetInfo(ctx, key); err == nil {
 			info = loaded
 			hasInfo = true
@@ -590,7 +604,7 @@ func (s *snapshotter) Walk(ctx context.Context, fn snapshots.WalkFunc, filters .
 
 // Cleanup removes the directories of removed snapshots.
 //
-//	[1] find orphan snapshot dirs under write tx (blocks concurrent creates)
+//	[1] find orphan snapshot dirs under cleanupMu.Lock (blocks concurrent creates)
 //	    readdir <root_dir>/snapshots/ \ storage.IDMap (<root_dir>/metadata.db)
 //
 //	[2] remove orphan dirs on disk
@@ -601,27 +615,35 @@ func (s *snapshotter) Cleanup(ctx context.Context) error {
 	start := time.Now()
 	metrics.SnapshotOperationCount.WithLabelValues(metrics.SnapshotOperationCleanup).Inc()
 	var orphanDirs []string
-	if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
-		// A fresh metastore has no snapshots bucket yet.
-		ids, err := storage.IDMap(ctx)
-		if err != nil && !errdefs.IsNotFound(err) {
-			return err
-		}
 
-		snapshotsDir := s.snapshotsDir()
-		entries, err := os.ReadDir(snapshotsDir)
-		if err != nil {
-			return err
-		}
+	// Hold cleanupMu.Lock across the scan so no createSnapshot has a
+	// temporary dir on disk, then release before removing directories.
+	if err := func() error {
+		s.cleanupMu.Lock()
+		defer s.cleanupMu.Unlock()
 
-		for _, entry := range entries {
-			if _, ok := ids[entry.Name()]; !ok {
-				orphanDirs = append(orphanDirs, filepath.Join(snapshotsDir, entry.Name()))
+		return s.metaStore.WithTransaction(ctx, false, func(ctx context.Context) error {
+			// A fresh metastore has no snapshots bucket yet.
+			ids, err := storage.IDMap(ctx)
+			if err != nil && !errdefs.IsNotFound(err) {
+				return err
 			}
-		}
 
-		return nil
-	}); err != nil {
+			snapshotsDir := s.snapshotsDir()
+			entries, err := os.ReadDir(snapshotsDir)
+			if err != nil {
+				return err
+			}
+
+			for _, entry := range entries {
+				if _, ok := ids[entry.Name()]; !ok {
+					orphanDirs = append(orphanDirs, filepath.Join(snapshotsDir, entry.Name()))
+				}
+			}
+
+			return nil
+		})
+	}(); err != nil {
 		metrics.SnapshotOperationFailureCount.WithLabelValues(metrics.SnapshotOperationCleanup).Inc()
 		return err
 	}
@@ -767,29 +789,20 @@ func (s *snapshotter) hasRemoteSnapshot(ctx context.Context, name, parent, targe
 		info.Labels[labelSnapshotRef] == target
 }
 
-// createSnapshot atomically creates a snapshot's on-disk directory and its
-// metadata.db record. It first strips labels disallowed for the key kind
-// (uid/gid mappings on unpack keys; nydus remote labels on non-unpack keys),
-// then prepares the directory inside a write transaction and cleans up both
-// temp and target directories on any error (including transaction commit
-// failure).
+// createSnapshot creates a snapshot's on-disk directory and its metadata.db
+// record in three phases so directory I/O runs concurrently outside the bbolt
+// write lock while batcher coalesces concurrent metadata commits:
 //
-// Directory operations:
+//	cleanupMu.RLock() (concurrent across creates; Cleanup takes cleanupMu.Lock)
+//	  [1] mkdir temp dir (snap.ID is unknown until DB insert)
+//	      <root_dir>/snapshots/new-XXXXXX/{fs,work}
+//	  [2] batched write tx: insert v1/snapshots/<key> ─▶ allocates snap.ID (e.g. "42")
+//	  [3] chown <tempDir>/fs and atomic rename ─▶ <root_dir>/snapshots/42/
+//	cleanupMu.RUnlock()
 //
-//	[1] mkdir temp dir (snap.ID is unknown until DB insert)
-//	    <root_dir>/snapshots/new-XXXXXX/
-//	    ├── fs/     layer rootfs or overlay upperdir
-//	    └── work/   overlay workdir (KindActive only; omitted for KindView)
-//
-//	[2] insert v1/snapshots/<key> in metadata.db ─▶ allocates snap.ID (e.g. "42")
-//	    chown <tempDir>/fs (see below)
-//
-//	[3] atomic publish
-//	    rename <root_dir>/snapshots/new-XXXXXX/ ─▶ <root_dir>/snapshots/42/
-//
-//	[on error] bbolt rolls back the DB record, and disk cleanup runs:
-//	    tempDir != ""     ─▶ rm -rf <root_dir>/snapshots/new-XXXXXX/
-//	    snapshotDir != "" ─▶ rm -rf <root_dir>/snapshots/42/ (rename target or failed commit)
+//	[on error]
+//	  phase [2] failed ─▶ bbolt rolled back DB; rm -rf <tempDir>
+//	  phase [3] failed ─▶ rm -rf <tempDir>, reclaim <snapshotDir>, storage.Remove(key)
 //
 // Permissions & ownership (chownFS on <tempDir>/fs):
 //
@@ -804,7 +817,7 @@ func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
 	// Uid/gid mappings are honoured on every key but an unpack key, whose
 	// labels containerd 1.6 copies from image annotations; remoteLabels on
 	// unpack keys only.
-	opts = append(opts, func(info *snapshots.Info) error {
+	opts = append(slices.Clone(opts), func(info *snapshots.Info) error {
 		if labels(info.Labels).isUnpackKey(key) {
 			labels(info.Labels).dropIDMap()
 		} else {
@@ -814,29 +827,22 @@ func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
 		return nil
 	})
 
+	s.cleanupMu.RLock()
+	defer s.cleanupMu.RUnlock()
+
+	// [1] Create temporary directories outside the DB write lock.
+	tempDir, err := s.prepareSnapshotDir(kind)
+	if err != nil {
+		return storage.Snapshot{}, snapshots.Info{}, err
+	}
+
+	// [2] Commit metadata in a batched write transaction.
 	var (
-		snap        storage.Snapshot
-		info        snapshots.Info
-		tempDir     string
-		snapshotDir string
+		snap storage.Snapshot
+		info snapshots.Info
 	)
-	if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) (err error) {
-		tempDir, err = os.MkdirTemp(s.snapshotsDir(), "new-")
-		if err != nil {
-			return fmt.Errorf("create snapshot directory: %w", err)
-		}
-
-		fsDir := filepath.Join(tempDir, fsDirName)
-		if err := os.Mkdir(fsDir, 0o755); err != nil {
-			return fmt.Errorf("create snapshot directory: %w", err)
-		}
-
-		if kind == snapshots.KindActive {
-			if err := os.Mkdir(filepath.Join(tempDir, workDirName), 0o711); err != nil {
-				return fmt.Errorf("create snapshot directory: %w", err)
-			}
-		}
-
+	if err := s.batcher.write(ctx, func(ctx context.Context) error {
+		var err error
 		snap, err = storage.CreateSnapshot(ctx, kind, key, parent, opts...)
 		if err != nil {
 			return fmt.Errorf("create snapshot: %w", err)
@@ -847,36 +853,79 @@ func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
 			return fmt.Errorf("get snapshot info: %w", err)
 		}
 
-		if err := s.chownFS(fsDir, snap, info); err != nil {
-			return err
-		}
-
-		snapshotDir = filepath.Join(s.snapshotsDir(), snap.ID)
-		if err := os.Rename(tempDir, snapshotDir); err != nil {
-			return fmt.Errorf("rename snapshot directory: %w", err)
-		}
-		tempDir = ""
-
 		return nil
 	}); err != nil {
-		if tempDir != "" {
-			if removeErr := os.RemoveAll(tempDir); removeErr != nil {
-				log.G(ctx).WithError(removeErr).Warn("remove temporary snapshot directory")
-			}
+		if removeErr := os.RemoveAll(tempDir); removeErr != nil {
+			log.G(ctx).WithError(removeErr).Warn("remove temporary snapshot directory")
 		}
 
-		if snapshotDir != "" {
-			if removeErr := os.RemoveAll(snapshotDir); removeErr != nil {
-				log.G(ctx).WithError(removeErr).WithField("path", snapshotDir).Error("remove snapshot directory, it may need manual removal")
-				// Only err's class reaches containerd, as overlay does.
-				err = fmt.Errorf("remove path: %v: %w", removeErr, err) //nolint:errorlint // the cause is named, only the class is wrapped
-			}
+		return storage.Snapshot{}, snapshots.Info{}, err
+	}
+
+	// [3] Set ownership and atomically rename tempDir to snapshots/<snap.ID>.
+	if err := s.finalizeSnapshotDir(ctx, tempDir, snap, info); err != nil {
+		if removeErr := os.RemoveAll(tempDir); removeErr != nil {
+			log.G(ctx).WithError(removeErr).Warn("remove temporary snapshot directory")
+		}
+
+		if removeErr := s.batcher.write(context.WithoutCancel(ctx), func(ctx context.Context) error {
+			_, _, err := storage.Remove(ctx, key)
+			return err
+		}); removeErr != nil {
+			log.G(ctx).WithError(removeErr).WithField("key", key).Warn("remove snapshot whose directory finalization failed")
 		}
 
 		return storage.Snapshot{}, snapshots.Info{}, err
 	}
 
 	return snap, info, nil
+}
+
+// prepareSnapshotDir creates a temporary snapshot directory with fs/ (and
+// work/ for active snapshots) under snapshots/new-XXXXXX, as containerd's
+// overlay prepareDirectory does.
+func (s *snapshotter) prepareSnapshotDir(kind snapshots.Kind) (string, error) {
+	tempDir, err := os.MkdirTemp(s.snapshotsDir(), "new-")
+	if err != nil {
+		return "", fmt.Errorf("create snapshot directory: %w", err)
+	}
+
+	if err := os.Mkdir(filepath.Join(tempDir, fsDirName), 0o755); err != nil {
+		_ = os.RemoveAll(tempDir)
+		return "", fmt.Errorf("create snapshot directory: %w", err)
+	}
+
+	if kind == snapshots.KindActive {
+		if err := os.Mkdir(filepath.Join(tempDir, workDirName), 0o711); err != nil {
+			_ = os.RemoveAll(tempDir)
+			return "", fmt.Errorf("create snapshot directory: %w", err)
+		}
+	}
+
+	return tempDir, nil
+}
+
+// finalizeSnapshotDir sets ownership on tempDir/fs and renames tempDir to
+// snapshots/<snap.ID>, reclaiming a colliding target directory as containerd's
+// overlay snapshotter does.
+func (s *snapshotter) finalizeSnapshotDir(ctx context.Context, tempDir string, snap storage.Snapshot, info snapshots.Info) error {
+	if err := s.chownFS(filepath.Join(tempDir, fsDirName), snap, info); err != nil {
+		return err
+	}
+
+	snapshotDir := filepath.Join(s.snapshotsDir(), snap.ID)
+	if err := os.Rename(tempDir, snapshotDir); err != nil {
+		err = fmt.Errorf("rename snapshot directory: %w", err)
+		if removeErr := os.RemoveAll(snapshotDir); removeErr != nil {
+			log.G(ctx).WithError(removeErr).WithField("path", snapshotDir).Error("remove snapshot directory, it may need manual removal")
+			// Only err's class reaches containerd, as overlay does.
+			err = fmt.Errorf("remove path: %v: %w", removeErr, err) //nolint:errorlint // the cause is named, only the class is wrapped
+		}
+
+		return err
+	}
+
+	return nil
 }
 
 // chownFS gives a new snapshot's fs directory the owner its mount needs: the
