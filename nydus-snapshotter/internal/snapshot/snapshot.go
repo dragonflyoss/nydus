@@ -713,44 +713,55 @@ func (s *snapshotter) Close() error {
 //	    Stat v1/snapshots/<name> in metadata.db ─▶ ErrAlreadyExists if committed
 //	    with matching parent and snapshot.ref (0 write txs, 0 directories)
 //
-//	[2] create empty active snapshot (createSnapshot)
-//	    mkdir  <root_dir>/snapshots/<id>/{fs,work}
-//	    insert v1/snapshots/<key> (KindActive) in metadata.db
+//	[2] create empty directory and commit in one batched write transaction
+//	    prepareSnapshotDir ─▶ CreateSnapshot(key) + CommitActive(key ─▶ name, Usage{})
+//	    ─▶ finalizeSnapshotDir
 //
-//	[3] commit immediately under name (remove active key and dir on failure)
-//	    Commit: v1/snapshots/<key> ─▶ v1/snapshots/<name> (KindCommitted) in metadata.db
-//
-//	[4] return ErrAlreadyExists so containerd skips downloading the Nydus Data Layer
+//	[3] return ErrAlreadyExists so containerd skips downloading the Nydus Data Layer
 func (s *snapshotter) prepareRemoteSnapshot(ctx context.Context, key, parent, target string, opts []snapshots.Opt) error {
 	name := s.remoteSnapshotName(parent, target)
 	if s.hasRemoteSnapshot(ctx, name, parent, target) {
 		return fmt.Errorf("target snapshot %q: %w", target, errdefs.ErrAlreadyExists)
 	}
 
-	snap, _, err := s.createSnapshot(ctx, snapshots.KindActive, key, parent, opts)
+	// Strip uid/gid mappings on unpack keys, matching createSnapshot.
+	opts = append(slices.Clone(opts), func(info *snapshots.Info) error {
+		labels(info.Labels).dropIDMap()
+		return nil
+	})
+
+	s.cleanupMu.RLock()
+	defer s.cleanupMu.RUnlock()
+
+	tempDir, err := s.prepareSnapshotDir(snapshots.KindActive)
 	if err != nil {
 		return err
 	}
 
-	if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
-		usage, err := fs.DiskUsage(ctx, s.snapshotFSDir(snap.ID))
+	var (
+		snap storage.Snapshot
+		info snapshots.Info
+	)
+	if err := s.batcher.write(ctx, func(ctx context.Context) error {
+		var err error
+		snap, err = storage.CreateSnapshot(ctx, snapshots.KindActive, key, parent, opts...)
 		if err != nil {
-			return err
+			return fmt.Errorf("create snapshot: %w", err)
 		}
 
-		if _, err := storage.CommitActive(ctx, key, name, snapshots.Usage(usage), opts...); err != nil {
+		_, info, _, err = storage.GetInfo(ctx, key)
+		if err != nil {
+			return fmt.Errorf("get snapshot info: %w", err)
+		}
+
+		if _, err := storage.CommitActive(ctx, key, name, snapshots.Usage{}, opts...); err != nil {
 			return fmt.Errorf("commit snapshot %s: %w", key, err)
 		}
 
 		return nil
 	}); err != nil {
-		if err := s.metaStore.WithTransaction(ctx, true, func(ctx context.Context) error {
-			_, _, err := storage.Remove(ctx, key)
-			return err
-		}); err != nil {
-			log.G(ctx).WithError(err).WithField("key", key).Warn("remove snapshot whose commit failed")
-		} else if err := os.RemoveAll(filepath.Join(s.snapshotsDir(), snap.ID)); err != nil {
-			log.G(ctx).WithError(err).WithField("id", snap.ID).Warn("remove snapshot directory whose commit failed")
+		if removeErr := os.RemoveAll(tempDir); removeErr != nil {
+			log.G(ctx).WithError(removeErr).Warn("remove temporary snapshot directory")
 		}
 
 		if !errdefs.IsAlreadyExists(err) {
@@ -760,6 +771,23 @@ func (s *snapshotter) prepareRemoteSnapshot(ctx context.Context, key, parent, ta
 		if !s.hasRemoteSnapshot(ctx, name, parent, target) {
 			return fmt.Errorf("commit remote snapshot %q: incompatible snapshot already exists: %w", name, errdefs.ErrFailedPrecondition)
 		}
+
+		return fmt.Errorf("target snapshot %q: %w", target, errdefs.ErrAlreadyExists)
+	}
+
+	if err := s.finalizeSnapshotDir(ctx, tempDir, snap, info); err != nil {
+		if removeErr := os.RemoveAll(tempDir); removeErr != nil {
+			log.G(ctx).WithError(removeErr).Warn("remove temporary snapshot directory")
+		}
+
+		if removeErr := s.batcher.write(context.WithoutCancel(ctx), func(ctx context.Context) error {
+			_, _, err := storage.Remove(ctx, name)
+			return err
+		}); removeErr != nil {
+			log.G(ctx).WithError(removeErr).WithField("name", name).Warn("remove snapshot whose directory finalization failed")
+		}
+
+		return err
 	}
 
 	return fmt.Errorf("target snapshot %q: %w", target, errdefs.ErrAlreadyExists)
