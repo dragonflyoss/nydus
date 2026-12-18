@@ -225,4 +225,8 @@ const (
 	// CacheTempMetaPrefix prefixes the temporary file of a blob meta being
 	// written into the cache, which GC sweeps once a crash left it behind.
 	CacheTempMetaPrefix = ".blob-meta-"
+
+	// CacheTempGroupMapPrefix prefixes the temporary file of a group map being
+	// published into the cache, which GC sweeps once a crash left it behind.
+	CacheTempGroupMapPrefix = ".group-map-"
 )
