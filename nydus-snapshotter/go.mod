@@ -6,7 +6,7 @@ require (
 	d7y.io/api/v2 v2.3.18
 	github.com/alecthomas/units v0.0.0-20240927000941-0f3dac36c52b
 	github.com/containerd/cgroups/v3 v3.1.3
-	github.com/containerd/containerd/api v1.10.0
+	github.com/containerd/containerd/api v1.12.0
 	github.com/containerd/containerd/v2 v2.2.10
 	github.com/containerd/continuity v0.5.0
 	github.com/containerd/errdefs v1.0.0
