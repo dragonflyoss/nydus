@@ -184,8 +184,10 @@ pub trait FsService: Send + Sync {
             .backend_from_mountpoint(&cmd.mountpoint)?
             .ok_or(Error::NotFound)?;
 
-        if self.is_fuse() {
-            if let Some(rafs) = fs.deref().as_any().downcast_ref::<Rafs>() {
+        if let Some(rafs) = fs.deref().as_any().downcast_ref::<Rafs>() {
+            // Before the gc below: queued prefetch work holds this instance's blob caches.
+            rafs.stop_prefetch();
+            if self.is_fuse() {
                 let root_ino = rafs.get_root_inode().unwrap();
                 let (mountpoint_parent_ino, mountpoint_name) =
                     mountpoint_invalidation_target(self.get_vfs(), &cmd.mountpoint)?;
