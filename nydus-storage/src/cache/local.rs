@@ -229,33 +229,57 @@ impl LocalBlobCache {
             BlobMetadata::from_bytes(mmap).map_err(io::Error::other)
         };
 
-        if blob_metadata_path.is_file() {
-            match map_blob_metadata() {
-                Ok(blob_metadata) => return Ok(blob_metadata),
-                Err(err) => warn!(
+        let mut replace_existing = false;
+        match map_blob_metadata() {
+            Ok(blob_metadata) => return Ok(blob_metadata),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                replace_existing = true;
+                warn!(
                     "cached blob meta {} is invalid, fetching it again: {err}",
                     blob_metadata_path.display()
-                ),
+                );
             }
         }
 
-        // Create the temporary file with O_EXCL, unique among the processes
-        // sharing the directory and removed on an early return.
-        let temp_file = tempfile::Builder::new()
-            .prefix(".blob-meta-")
-            .suffix(".tmp")
-            .tempfile_in(cache_dir)?;
         let blob_metadata = match kind {
             ReadKind::Ondemand => backend.get_blob_metadata(&blob_id)?,
             ReadKind::Prefetch => backend.prefetch_blob_metadata(&blob_id)?,
         };
+
+        // Create the temporary file with O_EXCL only after the backend fetch
+        // succeeds, unique among the processes sharing the directory and
+        // removed on an early return.
+        let mut temp_file = tempfile::Builder::new()
+            .prefix(".blob-meta-")
+            .suffix(".tmp")
+            .tempfile_in(cache_dir)?;
         blob_metadata
-            .save(temp_file.path())
+            .write_to(temp_file.as_file_mut())
             .map_err(io::Error::other)?;
-        BlobMetadata::from_path(temp_file.path()).map_err(io::Error::other)?;
-        temp_file
-            .persist(blob_metadata_path)
-            .map_err(|err| err.error)?;
+
+        if replace_existing {
+            temp_file
+                .persist(blob_metadata_path)
+                .map_err(|err| err.error)?;
+        } else {
+            // Prefer `persist_noclobber` on cold creation so racing openers
+            // share one published inode and one page-cache copy instead of
+            // replacing each other's mappings. If an existing file turned out
+            // invalid in the meantime, replace it atomically via `persist`.
+            match temp_file.persist_noclobber(blob_metadata_path) {
+                Ok(_) => {}
+                Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
+                    if let Ok(existing) = map_blob_metadata() {
+                        return Ok(existing);
+                    }
+                    err.file
+                        .persist(blob_metadata_path)
+                        .map_err(|err| err.error)?;
+                }
+                Err(err) => return Err(err.error),
+            }
+        }
 
         map_blob_metadata()
     }
@@ -2889,5 +2913,76 @@ mod tests {
         let mut all = vec![0u8; image.len()];
         rebuilt.read_at(0, &mut all).unwrap();
         assert_eq!(all, image);
+    }
+
+    #[test]
+    fn concurrent_blob_meta_open_keeps_single_inode_and_recovers_corrupt_meta() {
+        use std::sync::Barrier;
+
+        let payload = vec![0x42u8; 4096];
+        let meta = single_chunk_group(&payload);
+        let backend: Arc<dyn Backend> =
+            Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, payload, &meta));
+        let cache_dir = tempdir().unwrap();
+        let meta_path =
+            cache_dir
+                .path()
+                .join(format!("{}{}", hex::encode(BLOB_ID), BlobMetadata::SUFFIX));
+
+        // Racing cold opens publish via `persist_noclobber`, so once one
+        // opener publishes the inode, concurrent losers do not replace it.
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let observed_inodes: Vec<u64> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    let barrier = Arc::clone(&barrier);
+                    let backend = Arc::clone(&backend);
+                    let cache_dir = cache_dir.path();
+                    let meta_path = &meta_path;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let loaded = LocalBlobCache::load_or_fetch_blob_metadata(
+                            BLOB_ID,
+                            cache_dir,
+                            meta_path,
+                            &backend,
+                            ReadKind::Ondemand,
+                        )
+                        .unwrap();
+                        assert_eq!(loaded.chunk_group_count(), 1);
+                        fs::metadata(meta_path).unwrap().ino()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let final_ino = fs::metadata(&meta_path).unwrap().ino();
+        assert!(
+            observed_inodes.iter().all(|&ino| ino == final_ino),
+            "concurrent cold opens replaced the published blob.meta inode: {observed_inodes:?}"
+        );
+        let leftover_temps: Vec<_> = fs::read_dir(cache_dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".blob-meta-"))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "leftover temp files: {leftover_temps:?}"
+        );
+
+        // A corrupted cached meta file is still replaced atomically via `persist`.
+        fs::write(&meta_path, b"corrupt").unwrap();
+        let recovered = LocalBlobCache::load_or_fetch_blob_metadata(
+            BLOB_ID,
+            cache_dir.path(),
+            &meta_path,
+            &backend,
+            ReadKind::Ondemand,
+        )
+        .unwrap();
+        assert_eq!(recovered.chunk_group_count(), 1);
     }
 }
