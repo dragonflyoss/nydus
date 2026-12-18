@@ -44,7 +44,7 @@ jobs:
           repo-token: ${{ github.token }}
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-llvm-cov
 
@@ -101,7 +101,7 @@ jobs:
           cache-dependency-path: nydusify/go.sum
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-llvm-cov
 
