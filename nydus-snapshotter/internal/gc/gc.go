@@ -178,13 +178,14 @@ func (g *GC) scan(ctx context.Context) ([]*blob, error) {
 	now := time.Now()
 	blobsByID := map[string]*blob{}
 	for _, entry := range entries {
-		path := filepath.Join(g.dir, entry.Name())
+		name := entry.Name()
+		path := filepath.Join(g.dir, name)
 		info, err := entry.Info()
 		if err != nil {
 			continue
 		}
 
-		if strings.HasPrefix(entry.Name(), config.CacheTempMetaPrefix) || strings.HasPrefix(entry.Name(), config.CacheTempGroupMapPrefix) {
+		if strings.HasPrefix(name, config.CacheTempMetaPrefix) || strings.HasPrefix(name, config.CacheTempGroupMapPrefix) {
 			if now.Sub(info.ModTime()) > minEvictAge {
 				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 					log.G(ctx).WithError(err).WithField("path", path).Warn("remove stale temporary file")
@@ -194,7 +195,7 @@ func (g *GC) scan(ctx context.Context) ([]*blob, error) {
 			continue
 		}
 
-		id, ok := blobIDFromFilename(entry.Name())
+		id, ok := blobIDFromFilename(name)
 		if !ok {
 			continue
 		}
