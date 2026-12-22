@@ -3,7 +3,7 @@ module github.com/dragonflyoss/nydus/nydusify
 go 1.25.0
 
 require (
-	d7y.io/api/v2 v2.3.17
+	d7y.io/api/v2 v2.3.18
 	d7y.io/dragonfly-sdk/client-request/go v0.0.0-20261027033902-418d116f44da
 	github.com/cenkalti/backoff/v5 v5.0.3
 	github.com/containerd/containerd/v2 v2.0.2
