@@ -600,9 +600,9 @@ Nix's per-path `flock` store GC. The unit is one blob: `<hex>.blob.data`,
   - Blobs whose files are all hard links held elsewhere free 0 bytes and are
     skipped by the disk-usage pass. Blobs of committed but idle images may be
     evicted; a daemon refetches data and `.blob.meta` on demand.
-- Every round also sweeps stale `.blob-meta-*.tmp` files older than
-  `minEvictAge`. A bootstrap layer whose image dir cannot be read is skipped,
-  never failing the round.
+- Every round also sweeps stale `.blob-meta-*.tmp` and `.group-map-*.tmp` files
+  older than `minEvictAge`. A bootstrap layer whose image dir cannot be read is
+  skipped, never failing the round.
 
 ## Daemon process
 

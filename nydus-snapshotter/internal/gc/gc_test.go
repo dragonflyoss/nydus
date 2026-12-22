@@ -153,6 +153,16 @@ func TestGC_evict(t *testing.T) {
 			},
 		},
 		{
+			name:  "remove stale temporary group map",
+			files: map[string]time.Time{".group-map-123.tmp": mockOld, ".group-map-456.tmp": mockNow},
+			expect: func(t *testing.T, dir string, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.NoFileExists(filepath.Join(dir, ".group-map-123.tmp"))
+				assert.FileExists(filepath.Join(dir, ".group-map-456.tmp"))
+			},
+		},
+		{
 			name:  "ignore a file that is no blob",
 			files: map[string]time.Time{"notes.txt": mockOld},
 			expect: func(t *testing.T, dir string, err error) {
