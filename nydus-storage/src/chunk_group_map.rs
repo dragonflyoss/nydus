@@ -257,12 +257,21 @@ impl ChunkGroupMap {
 
     /// Reads the immutable header prefix (`magic`, feature words, and
     /// `chunk_group_count`), excluding the mutable atomic fields that follow.
-    fn header_prefix(map: &MmapRaw) -> &[u8; GROUP_MAP_READY_COUNT_OFFSET] {
+    ///
+    /// Loaded byte-by-byte through `AtomicU8` so a lock-free fast-path open
+    /// never forms a non-atomic `&[u8]` racing with legacy header recovery.
+    fn header_prefix(map: &MmapRaw) -> [u8; GROUP_MAP_READY_COUNT_OFFSET] {
         debug_assert!(map.len() >= CHUNK_GROUP_MAP_HEADER_SIZE);
-        // SAFETY: `map` is at least `CHUNK_GROUP_MAP_HEADER_SIZE` bytes (checked
-        // in `open`), and the first `GROUP_MAP_READY_COUNT_OFFSET` bytes hold
-        // only write-once header metadata, never mutated concurrently via atomics.
-        unsafe { &*map.as_ptr().cast::<[u8; GROUP_MAP_READY_COUNT_OFFSET]>() }
+        let mut header = [0u8; GROUP_MAP_READY_COUNT_OFFSET];
+        for (i, dst) in header.iter_mut().enumerate() {
+            // SAFETY: `map` is at least `CHUNK_GROUP_MAP_HEADER_SIZE` bytes
+            // (checked in `open`), `i < GROUP_MAP_READY_COUNT_OFFSET <
+            // CHUNK_GROUP_MAP_HEADER_SIZE`, and `AtomicU8` has alignment 1 and
+            // identical layout to `u8`.
+            let byte = unsafe { &*(map.as_ptr().add(i) as *const AtomicU8) };
+            *dst = byte.load(Ordering::Relaxed);
+        }
+        header
     }
 
     /// Validates the magic, incompatible feature bits, and chunk group count
@@ -321,16 +330,13 @@ impl ChunkGroupMap {
         chunk_group_count: usize,
     ) -> io::Result<()> {
         let _lock = FileLockGuard::exclusive(file, "chunk group map recovery lock")?;
-        let err = match Self::validate_header(path, Self::header_prefix(map), chunk_group_count) {
+        let err = match Self::validate_header(path, &Self::header_prefix(map), chunk_group_count) {
             Ok(()) => return Ok(()),
             Err(err) => err,
         };
 
-        // SAFETY: `map` is at least `CHUNK_GROUP_MAP_HEADER_SIZE` bytes and
-        // `_lock` serializes legacy header recovery before any opener observes
-        // a valid magic and accesses mutable header fields.
-        let header =
-            unsafe { std::slice::from_raw_parts(map.as_ptr(), CHUNK_GROUP_MAP_HEADER_SIZE) };
+        let mut header = [0u8; CHUNK_GROUP_MAP_HEADER_SIZE];
+        file.read_exact_at(&mut header, 0)?;
         if header.iter().all(|byte| *byte == 0) {
             file.write_all_at(&header_bytes(chunk_group_count), 0)?;
             return Ok(());
@@ -381,7 +387,7 @@ impl ChunkGroupMap {
             ));
         }
 
-        if Self::validate_header(path, Self::header_prefix(&map), chunk_group_count).is_err() {
+        if Self::validate_header(path, &Self::header_prefix(&map), chunk_group_count).is_err() {
             Self::recover_header(path, &file, &map, chunk_group_count)?;
         }
 
@@ -404,6 +410,7 @@ impl ChunkGroupMap {
     /// Atomic view of the byte holding the ready bit for `index`.
     fn bit_byte(&self, index: usize) -> &AtomicU8 {
         let offset = CHUNK_GROUP_MAP_HEADER_SIZE + index / 8;
+        debug_assert!(index < self.chunk_group_count && offset < self.map.len());
         // Safety: `offset` is within the mapping (checked against the file
         // size derived from `chunk_group_count` in `open`), and `AtomicU8` has the
         // same layout as `u8` with no alignment requirement beyond 1.
@@ -531,7 +538,7 @@ impl ChunkGroupMap {
             let count = self
                 .header_u32(GROUP_MAP_READY_COUNT_OFFSET)
                 .fetch_add(1, Ordering::AcqRel)
-                + 1;
+                .saturating_add(1);
             if count as usize >= self.chunk_group_count {
                 self.mark_all_ready();
             }
@@ -1174,5 +1181,17 @@ mod tests {
             .unwrap();
         assert_eq!(map.boot_tag(), 0x1234_5678);
         opener.join().unwrap();
+    }
+
+    #[test]
+    fn set_ready_saturates_corrupted_ready_count() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("saturated.group.map");
+        let map = ChunkGroupMap::open(&path, 4).unwrap();
+        map.header_u32(GROUP_MAP_READY_COUNT_OFFSET)
+            .store(u32::MAX, Ordering::Release);
+
+        map.set_ready(0).unwrap();
+        assert!(map.is_ready(0).unwrap());
     }
 }

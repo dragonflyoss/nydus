@@ -533,7 +533,7 @@ impl LocalBlobCache {
     /// for the fill in flight that covers it.
     fn fill_window(&self, first: usize) -> io::Result<()> {
         let (flight, window) = {
-            let mut inflight = self.inflight.lock().unwrap();
+            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(flight) = inflight.get(&first).cloned() {
                 drop(inflight);
                 return flight.wait();
@@ -865,7 +865,10 @@ impl LocalBlobCache {
                         let result = super::check_prefetch(now.elapsed(), timeout, interrupt)
                             .and_then(|()| job(batch));
                         if let Err(err) = result {
-                            failure.lock().unwrap().get_or_insert(err);
+                            failure
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_or_insert(err);
                             next.store(batches.len(), Ordering::Relaxed);
                             break;
                         }
@@ -888,14 +891,20 @@ impl LocalBlobCache {
                     let result = super::check_prefetch(now.elapsed(), timeout, interrupt)
                         .and_then(|()| job(batch));
                     if let Err(err) = result {
-                        failure.lock().unwrap().get_or_insert(err);
+                        failure
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_or_insert(err);
                         break;
                     }
                 }
             }
         });
 
-        failure.into_inner().unwrap().map_or(Ok(()), Err)
+        failure
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .map_or(Ok(()), Err)
     }
 
     /// Writes the validated `payload` of `group` at its chunks' offsets in the
@@ -1365,7 +1374,7 @@ impl Flight {
 
     /// Sets the result and wakes every waiter; only the first call counts.
     fn complete(&self, result: &io::Result<()>) {
-        let mut slot = self.result.lock().unwrap();
+        let mut slot = self.result.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(result.as_ref().copied().map_err(FlightError::new));
             self.done.notify_all();
@@ -1376,8 +1385,11 @@ impl Flight {
     fn wait(&self) -> io::Result<()> {
         let result = self
             .done
-            .wait_while(self.result.lock().unwrap(), |result| result.is_none())
-            .unwrap();
+            .wait_while(
+                self.result.lock().unwrap_or_else(|e| e.into_inner()),
+                |result| result.is_none(),
+            )
+            .unwrap_or_else(|e| e.into_inner());
         result
             .as_ref()
             .expect("a completed fill has a result")
@@ -1408,7 +1420,7 @@ impl Drop for LeaderGuard<'_> {
         self.flight.complete(&Err(io::Error::other(
             "chunk group leader panicked or was abandoned",
         )));
-        let mut inflight = self.inflight.lock().unwrap();
+        let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
         for index in self.groups.clone() {
             inflight.remove(&index);
         }

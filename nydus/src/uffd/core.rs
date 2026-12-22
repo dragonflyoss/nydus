@@ -281,28 +281,41 @@ fn uffdio_copy_from_fd(
     len: u64,
 ) -> Result<()> {
     let mut buf = vec![0u8; usize::try_from(len).map_err(|err| Error::Overflow(err.to_string()))?];
-    let source_offset = libc::off_t::try_from(offset).map_err(|err| {
-        Error::Overflow(format!(
-            "uffd backing file offset exceeds the platform off_t range: {err}"
-        ))
-    })?;
-    let read = unsafe {
-        libc::pread(
-            source_fd,
-            buf.as_mut_ptr() as *mut libc::c_void,
-            buf.len(),
-            source_offset,
-        )
-    };
-    if read < 0 {
-        return Err(io::Error::last_os_error()).context("failed to read file for UFFDIO_COPY");
-    }
-    if read as usize != buf.len() {
-        return Err(Error::Runtime(format!(
-            "short read from uffd backing file: expected {}, got {}",
-            buf.len(),
-            read
-        )));
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let source_offset = offset
+            .checked_add(filled as u64)
+            .and_then(|pos| libc::off_t::try_from(pos).ok())
+            .ok_or_else(|| {
+                Error::Overflow(
+                    "uffd backing file offset exceeds the platform off_t range".to_string(),
+                )
+            })?;
+        // SAFETY: `buf[filled..]` is exclusively borrowed and writable for its
+        // full remaining length during this `pread` call.
+        let read = unsafe {
+            libc::pread(
+                source_fd,
+                buf[filled..].as_mut_ptr() as *mut libc::c_void,
+                buf.len() - filled,
+                source_offset,
+            )
+        };
+        if read < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err).context("failed to read file for UFFDIO_COPY");
+        }
+        if read == 0 {
+            return Err(Error::Runtime(format!(
+                "short read from uffd backing file: expected {}, got {}",
+                buf.len(),
+                filled
+            )));
+        }
+        filled += read as usize;
     }
 
     let source = buf.as_ptr() as u64;

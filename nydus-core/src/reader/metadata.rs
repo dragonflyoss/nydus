@@ -276,6 +276,27 @@ impl ErofsReader {
         Ok(None)
     }
 
+    pub(crate) fn checked_block_offset(startblk: u64, offset: u64) -> io::Result<usize> {
+        startblk
+            .checked_mul(EROFS_BLOCK_SIZE as u64)
+            .and_then(|base| base.checked_add(offset))
+            .and_then(|pos| usize::try_from(pos).ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "flat block offset overflow"))
+    }
+
+    pub(crate) fn checked_inline_offset(
+        inode_offset: usize,
+        header_size: usize,
+        extra: usize,
+    ) -> io::Result<usize> {
+        inode_offset
+            .checked_add(header_size)
+            .and_then(|base| base.checked_add(extra))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "inode inline offset overflow")
+            })
+    }
+
     /// Read flat data (FLAT_PLAIN / FLAT_INLINE) as an mmap slice.
     /// NOTE: For FLAT_INLINE data that spans blocks+inline, use read_flat_data_vec() instead.
     pub(crate) fn read_flat_data<'a>(
@@ -288,31 +309,43 @@ impl ErofsReader {
         let layout = inode.data_layout();
         match layout {
             EROFS_INODE_FLAT_PLAIN => {
-                let startblk = inode.startblk();
-                let data_offset = (startblk * EROFS_BLOCK_SIZE as u64 + offset) as usize;
+                let data_offset = Self::checked_block_offset(inode.startblk(), offset)?;
                 self.mmap_slice(data_offset, size)
             }
             EROFS_INODE_FLAT_INLINE => {
                 let blocks_size = Self::block_region_size(inode);
+                let offset_usize = usize::try_from(offset).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "flat inline offset overflow")
+                })?;
+                let read_end = offset_usize.checked_add(size).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "flat inline read range overflow",
+                    )
+                })?;
 
                 if blocks_size == 0 {
                     // All data is inline (small file/dir)
                     let inode_offset = self.nid_to_offset(nid)?;
-                    let header_size = inode.header_size() + inode.xattr_size();
-                    let data_offset = inode_offset + header_size + offset as usize;
+                    let data_offset = Self::checked_inline_offset(
+                        inode_offset,
+                        inode.header_size() + inode.xattr_size(),
+                        offset_usize,
+                    )?;
                     self.mmap_slice(data_offset, size)
-                } else if (offset as usize) < blocks_size && (offset as usize + size) <= blocks_size
-                {
+                } else if offset_usize < blocks_size && read_end <= blocks_size {
                     // All requested data is in the block region
-                    let startblk = inode.startblk();
-                    let data_offset = (startblk * EROFS_BLOCK_SIZE as u64 + offset) as usize;
+                    let data_offset = Self::checked_block_offset(inode.startblk(), offset)?;
                     self.mmap_slice(data_offset, size)
-                } else if (offset as usize) >= blocks_size {
+                } else if offset_usize >= blocks_size {
                     // All requested data is in the inline tail
                     let inode_offset = self.nid_to_offset(nid)?;
-                    let header_size = inode.header_size() + inode.xattr_size();
-                    let inline_offset = offset as usize - blocks_size;
-                    let data_offset = inode_offset + header_size + inline_offset;
+                    let inline_offset = offset_usize - blocks_size;
+                    let data_offset = Self::checked_inline_offset(
+                        inode_offset,
+                        inode.header_size() + inode.xattr_size(),
+                        inline_offset,
+                    )?;
                     self.mmap_slice(data_offset, size)
                 } else {
                     // Data spans blocks+inline boundary — cannot return a single slice
@@ -341,26 +374,35 @@ impl ErofsReader {
         let layout = inode.data_layout();
         if layout == EROFS_INODE_FLAT_INLINE {
             let blocks_size = Self::block_region_size(inode);
+            let offset_usize = usize::try_from(offset).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "flat inline offset overflow")
+            })?;
+            let read_end = offset_usize.checked_add(size).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "flat inline read range overflow",
+                )
+            })?;
 
             // Check if read spans block+inline boundary
-            if blocks_size > 0
-                && (offset as usize) < blocks_size
-                && (offset as usize + size) > blocks_size
-            {
+            if blocks_size > 0 && offset_usize < blocks_size && read_end > blocks_size {
                 let mut result = Vec::with_capacity(size);
 
                 // Read block portion
-                let block_read_size = blocks_size - offset as usize;
-                let startblk = inode.startblk();
-                let block_offset = (startblk * EROFS_BLOCK_SIZE as u64 + offset) as usize;
+                let block_read_size = blocks_size - offset_usize;
+                let block_offset = Self::checked_block_offset(inode.startblk(), offset)?;
                 let block_data = self.mmap_slice(block_offset, block_read_size)?;
                 result.extend_from_slice(block_data);
 
                 // Read inline tail portion
                 let inline_read_size = size - block_read_size;
                 let inode_offset = self.nid_to_offset(nid)?;
-                let header_size = inode.header_size() + inode.xattr_size();
-                let inline_data = self.mmap_slice(inode_offset + header_size, inline_read_size)?;
+                let inline_offset = Self::checked_inline_offset(
+                    inode_offset,
+                    inode.header_size() + inode.xattr_size(),
+                    0,
+                )?;
+                let inline_data = self.mmap_slice(inline_offset, inline_read_size)?;
                 result.extend_from_slice(inline_data);
 
                 return Ok(result);
@@ -393,7 +435,7 @@ impl ErofsReader {
         }
 
         let inode_offset = self.nid_to_offset(nid)?;
-        let xattr_offset = inode_offset + inode.header_size();
+        let xattr_offset = Self::checked_inline_offset(inode_offset, inode.header_size(), 0)?;
         let xattr_data = self.mmap_slice(xattr_offset, xattr_size)?;
 
         // Each shared-xattr reference after the ibody header is one u32 id.

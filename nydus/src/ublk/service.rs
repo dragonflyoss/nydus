@@ -4,7 +4,6 @@
 //! block reads, which are served from the bootstrap mapping and the blob caches
 //! (fetched from the backend on demand). Write-side operations are rejected.
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
@@ -173,18 +172,7 @@ fn init_target(dev: &mut UblkDev, device_size: u64) -> std::result::Result<(), U
 
 /// Serve one hardware queue. Runs on its own thread until the queue is down.
 fn serve_queue(qid: u16, dev: &UblkDev, core: Arc<UblkCore>) {
-    let bufs_rc = Rc::new(dev.alloc_queue_io_bufs());
-    let bufs = bufs_rc.clone();
-
-    let handler = move |q: &UblkQueue, tag: u16, _io: &UblkIOCtx| {
-        let slice = bufs_rc[tag as usize].as_slice();
-        let res = handle_io(q, tag, slice, &core);
-        if let Err(err) =
-            q.complete_io_cmd_unified(tag, BufDesc::Slice(slice), Ok(UblkIORes::Result(res)))
-        {
-            error!("ublk queue {qid} failed to complete tag {tag}: {err}");
-        }
-    };
+    let mut bufs = dev.alloc_queue_io_bufs();
 
     let queue = match UblkQueue::new(qid, dev)
         .and_then(|q| q.submit_fetch_commands_unified(BufDescList::Slices(Some(&bufs))))
@@ -196,28 +184,41 @@ fn serve_queue(qid: u16, dev: &UblkDev, core: Arc<UblkCore>) {
         }
     };
 
-    queue.wait_and_handle_io(handler);
+    queue.wait_and_handle_io(|q: &UblkQueue, tag: u16, _io: &UblkIOCtx| {
+        let buf = &mut bufs[tag as usize];
+        let res = handle_io(q, tag, buf.as_mut_slice(), &core);
+        if let Err(err) = q.complete_io_cmd_unified(
+            tag,
+            BufDesc::Slice(buf.as_slice()),
+            Ok(UblkIORes::Result(res)),
+        ) {
+            error!("ublk queue {qid} failed to complete tag {tag}: {err}");
+        }
+    });
 }
 
 /// Handle a single block request, returning the ublk result: transferred bytes
 /// on success, a negative errno on failure.
-fn handle_io(q: &UblkQueue, tag: u16, buf: &[u8], core: &UblkCore) -> i32 {
+fn handle_io(q: &UblkQueue, tag: u16, buf: &mut [u8], core: &UblkCore) -> i32 {
     let iod = q.get_iod(tag);
     let op = iod.op_flags & 0xff;
-    let offset = iod.start_sector << 9;
-    let bytes = (iod.nr_sectors as usize) << 9;
+    let Some(offset) = iod.start_sector.checked_mul(512) else {
+        return -libc::EINVAL;
+    };
+    let Some(bytes) = (iod.nr_sectors as usize).checked_mul(512) else {
+        return -libc::EINVAL;
+    };
 
     match op {
         libublk::sys::UBLK_IO_OP_READ => {
             if bytes > buf.len() {
                 return -libc::EINVAL;
             }
-            // SAFETY: `buf` is this queue's I/O buffer for `tag`. The buffer is
-            // owned by the queue and only ever touched by the handler serving
-            // that tag, so no other reference to it is live here.
-            let dst = unsafe { std::slice::from_raw_parts_mut(buf.as_ptr() as *mut u8, bytes) };
-            match core.read_at(offset, dst) {
-                Ok(()) => bytes as i32,
+            let Ok(transferred) = i32::try_from(bytes) else {
+                return -libc::EINVAL;
+            };
+            match core.read_at(offset, &mut buf[..bytes]) {
+                Ok(()) => transferred,
                 Err(err) => {
                     error!("ublk read at {offset} ({bytes} bytes) failed: {err}");
                     -err.raw_os_error().unwrap_or(libc::EIO)
