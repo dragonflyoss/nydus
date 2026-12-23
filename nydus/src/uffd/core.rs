@@ -281,28 +281,42 @@ fn uffdio_copy_from_fd(
     len: u64,
 ) -> Result<()> {
     let mut buf = vec![0u8; usize::try_from(len).map_err(|err| Error::Overflow(err.to_string()))?];
-    let source_offset = libc::off_t::try_from(offset).map_err(|err| {
-        Error::Overflow(format!(
-            "uffd backing file offset exceeds the platform off_t range: {err}"
-        ))
-    })?;
-    let read = unsafe {
-        libc::pread(
-            source_fd,
-            buf.as_mut_ptr() as *mut libc::c_void,
-            buf.len(),
-            source_offset,
-        )
-    };
-    if read < 0 {
-        return Err(io::Error::last_os_error()).context("failed to read file for UFFDIO_COPY");
-    }
-    if read as usize != buf.len() {
-        return Err(Error::Runtime(format!(
-            "short read from uffd backing file: expected {}, got {}",
-            buf.len(),
-            read
-        )));
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let source_offset = offset
+            .checked_add(filled as u64)
+            .and_then(|pos| libc::off_t::try_from(pos).ok())
+            .ok_or_else(|| {
+                Error::Overflow(
+                    "uffd backing file offset exceeds the platform off_t range".to_string(),
+                )
+            })?;
+        // SAFETY: `buf[filled..]` is exclusively borrowed and writable for its
+        // remaining length during this `pread` call.
+        let read = unsafe {
+            libc::pread(
+                source_fd,
+                buf[filled..].as_mut_ptr() as *mut libc::c_void,
+                buf.len() - filled,
+                source_offset,
+            )
+        };
+        match read {
+            0 => {
+                return Err(Error::Runtime(format!(
+                    "short read from uffd backing file: expected {}, got {}",
+                    buf.len(),
+                    filled
+                )));
+            }
+            n if n > 0 => filled += n as usize,
+            _ => {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err).context("failed to read file for UFFDIO_COPY");
+                }
+            }
+        }
     }
 
     let source = buf.as_ptr() as u64;
@@ -506,6 +520,18 @@ mod tests {
                 "{filled_pages:?}"
             );
         }
+    }
+
+    #[test]
+    fn uffdio_copy_from_fd_rejects_short_read_and_offset_overflow() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[1u8; 64]).unwrap();
+
+        let err = uffdio_copy_from_fd(-1, 0, file.as_raw_fd(), 0, 128).unwrap_err();
+        assert!(matches!(err, Error::Runtime(_)), "err={err:?}");
+
+        let err = uffdio_copy_from_fd(-1, 0, file.as_raw_fd(), u64::MAX, 64).unwrap_err();
+        assert!(matches!(err, Error::Overflow(_)), "err={err:?}");
     }
 
     #[test]

@@ -71,7 +71,7 @@ const MAX_READ_LEN: usize = 4 * 1024 * 1024;
 fn nbd_ioctl(fd: RawFd, request: u32, arg: u64) -> std::io::Result<i32> {
     // SAFETY: `fd` is a live `/dev/nbdX` descriptor and `request` is one of
     // the NBD _IO codes above.
-    let ret = unsafe { libc::ioctl(fd, request as libc::c_ulong, arg as libc::c_ulong) };
+    let ret = unsafe { libc::ioctl(fd, request as libc::Ioctl, arg as libc::c_ulong) };
     if ret < 0 {
         Err(std::io::Error::last_os_error())
     } else {
@@ -84,7 +84,7 @@ fn query_block_device_size(fd: RawFd) -> std::io::Result<u64> {
     let mut size: u64 = 0;
     // SAFETY: `fd` is a live block-device descriptor and BLKGETSIZE64 writes
     // a single u64 through the pointer.
-    let ret = unsafe { libc::ioctl(fd, BLKGETSIZE64 as libc::c_ulong, &mut size as *mut u64) };
+    let ret = unsafe { libc::ioctl(fd, BLKGETSIZE64 as libc::Ioctl, &mut size as *mut u64) };
     if ret < 0 {
         Err(std::io::Error::last_os_error())
     } else {

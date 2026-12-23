@@ -12,7 +12,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -533,7 +533,7 @@ impl LocalBlobCache {
     /// for the fill in flight that covers it.
     fn fill_window(&self, first: usize) -> io::Result<()> {
         let (flight, window) = {
-            let mut inflight = self.inflight.lock().unwrap();
+            let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(flight) = inflight.get(&first).cloned() {
                 drop(inflight);
                 return flight.wait();
@@ -865,7 +865,10 @@ impl LocalBlobCache {
                         let result = super::check_prefetch(now.elapsed(), timeout, interrupt)
                             .and_then(|()| job(batch));
                         if let Err(err) = result {
-                            failure.lock().unwrap().get_or_insert(err);
+                            failure
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .get_or_insert(err);
                             next.store(batches.len(), Ordering::Relaxed);
                             break;
                         }
@@ -888,14 +891,20 @@ impl LocalBlobCache {
                     let result = super::check_prefetch(now.elapsed(), timeout, interrupt)
                         .and_then(|()| job(batch));
                     if let Err(err) = result {
-                        failure.lock().unwrap().get_or_insert(err);
+                        failure
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .get_or_insert(err);
                         break;
                     }
                 }
             }
         });
 
-        failure.into_inner().unwrap().map_or(Ok(()), Err)
+        failure
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map_or(Ok(()), Err)
     }
 
     /// Writes the validated `payload` of `group` at its chunks' offsets in the
@@ -1365,7 +1374,7 @@ impl Flight {
 
     /// Sets the result and wakes every waiter; only the first call counts.
     fn complete(&self, result: &io::Result<()>) {
-        let mut slot = self.result.lock().unwrap();
+        let mut slot = self.result.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.is_none() {
             *slot = Some(result.as_ref().copied().map_err(FlightError::new));
             self.done.notify_all();
@@ -1376,8 +1385,11 @@ impl Flight {
     fn wait(&self) -> io::Result<()> {
         let result = self
             .done
-            .wait_while(self.result.lock().unwrap(), |result| result.is_none())
-            .unwrap();
+            .wait_while(
+                self.result.lock().unwrap_or_else(PoisonError::into_inner),
+                |result| result.is_none(),
+            )
+            .unwrap_or_else(PoisonError::into_inner);
         result
             .as_ref()
             .expect("a completed fill has a result")
@@ -1408,7 +1420,7 @@ impl Drop for LeaderGuard<'_> {
         self.flight.complete(&Err(io::Error::other(
             "chunk group leader panicked or was abandoned",
         )));
-        let mut inflight = self.inflight.lock().unwrap();
+        let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
         for index in self.groups.clone() {
             inflight.remove(&index);
         }
@@ -3041,5 +3053,28 @@ mod tests {
             leftover_temps.is_empty(),
             "leftover temp files: {leftover_temps:?}"
         );
+    }
+
+    #[test]
+    fn leader_guard_drop_recovers_from_poisoned_inflight_map() {
+        let inflight = Mutex::new(HashMap::new());
+        let flight = Arc::new(Flight::new());
+        inflight.lock().unwrap().insert(0, flight.clone());
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = LeaderGuard {
+                flight: flight.clone(),
+                groups: 0..1,
+                inflight: &inflight,
+            };
+            let _poison = inflight.lock().unwrap();
+            panic!("poison inflight mutex");
+        }));
+        assert!(result.is_err());
+        assert!(inflight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty());
+        assert_eq!(flight.wait().unwrap_err().kind(), io::ErrorKind::Other);
     }
 }

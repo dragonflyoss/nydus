@@ -146,6 +146,28 @@ struct ChunkPatch {
     source: DirtyChunk,
 }
 
+/// A pointer to a caller-owned immutable byte range staged in [DirtyChunk::MemoryRange].
+#[derive(Clone, Copy)]
+struct MemoryRangePtr(NonNull<u8>);
+
+// SAFETY: `IncrementalWriter::write_memory_range` requires the range to remain
+// valid, readable, and immutable until consumed, including across threads.
+unsafe impl Send for MemoryRangePtr {}
+
+/// Implements [MemoryRangePtr].
+impl MemoryRangePtr {
+    /// Returns a slice of `len` bytes starting at this pointer.
+    ///
+    /// # Safety
+    ///
+    /// `self.0..self.0 + len` must remain valid, readable, and immutable for
+    /// the lifetime of the returned slice.
+    unsafe fn as_slice(&self, len: usize) -> &[u8] {
+        // SAFETY: Upheld by the caller's `DirtyChunk::MemoryRange` contract.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr(), len) }
+    }
+}
+
 enum DirtyChunk {
     Owned(Vec<u8>),
     FileRange {
@@ -154,7 +176,7 @@ enum DirtyChunk {
         len: usize,
     },
     MemoryRange {
-        addr: usize,
+        ptr: MemoryRangePtr,
         len: usize,
     },
 }
@@ -174,13 +196,6 @@ impl DirtyChunk {
         }
     }
 
-    unsafe fn memory_range_slice<'a>(addr: usize, len: usize) -> &'a [u8] {
-        // SAFETY: callers only use this for `DirtyChunk::MemoryRange`, whose
-        // public write API requires the memory range to remain valid and
-        // immutable until seal or commit consumes it.
-        unsafe { std::slice::from_raw_parts(addr as *const u8, len) }
-    }
-
     fn read_into(&self, data: &mut [u8]) -> Result<()> {
         if data.len() != self.len() {
             return Err(Error::InvalidParameter(format!(
@@ -193,9 +208,9 @@ impl DirtyChunk {
         match self {
             Self::Owned(source) => data.copy_from_slice(source),
             Self::FileRange { file, offset, .. } => read_exact_from_file_at(file, *offset, data)?,
-            Self::MemoryRange { addr, len } => {
-                // SAFETY: upheld by the `DirtyChunk::MemoryRange` contract.
-                let source = unsafe { Self::memory_range_slice(*addr, *len) };
+            Self::MemoryRange { ptr, len } => {
+                // SAFETY: Upheld by the `DirtyChunk::MemoryRange` contract.
+                let source = unsafe { ptr.as_slice(*len) };
                 data.copy_from_slice(source);
             }
         }
@@ -293,11 +308,12 @@ impl IncrementalWriterFile<'_> {
     ///
     /// # Safety
     ///
-    /// `ptr..ptr+len` must remain readable and stable until `commit` consumes
-    /// the staged range, unless a later full-chunk write clears the whole chunk
-    /// overlay first. A partially overlapping write does not release this
-    /// requirement. The memory must not be mutated concurrently while it is
-    /// consumed.
+    /// `ptr..ptr+len` must belong to a single allocated object and remain
+    /// readable and stable (including across threads if the writer is moved)
+    /// until `commit` consumes the staged range, unless a later full-chunk
+    /// write clears the whole chunk overlay first. A partially overlapping
+    /// write does not release this requirement. The memory must not be mutated
+    /// concurrently while it is consumed.
     pub unsafe fn write_memory_range(
         &mut self,
         dst_offset: u64,
@@ -612,11 +628,12 @@ impl IncrementalWriter {
     ///
     /// # Safety
     ///
-    /// `ptr..ptr+len` must remain readable and stable until `commit` consumes
-    /// the staged range, unless a later full-chunk write clears the whole chunk
-    /// overlay first. A partially overlapping write does not release this
-    /// requirement. The memory must not be mutated concurrently while it is
-    /// consumed.
+    /// `ptr..ptr+len` must belong to a single allocated object and remain
+    /// readable and stable (including across threads if the writer is moved)
+    /// until `commit` consumes the staged range, unless a later full-chunk
+    /// write clears the whole chunk overlay first. A partially overlapping
+    /// write does not release this requirement. The memory must not be mutated
+    /// concurrently while it is consumed.
     pub unsafe fn write_memory_range(
         &mut self,
         path: &Path,
@@ -774,31 +791,39 @@ impl IncrementalWriter {
             return Ok(0);
         };
 
-        let base = ptr.as_ptr() as usize;
-        base.checked_add(actual_len)
-            .ok_or_else(|| Error::Overflow("source memory range overflow".to_string()))?;
+        if isize::try_from(actual_len).is_err()
+            || ptr.addr().get().checked_add(actual_len).is_none()
+        {
+            return Err(Error::Overflow("source memory range overflow".to_string()));
+        }
 
         let mut written = 0usize;
         while written < actual_len {
             let (chunk_index, chunk_off, logical_chunk_len) =
                 self.chunk_write_geometry(inode_index, dst_offset, written)?;
             let step = (actual_len - written).min(logical_chunk_len - chunk_off);
-            let addr = base
-                .checked_add(written)
-                .ok_or_else(|| Error::Overflow("source memory offset overflow".to_string()))?;
+            // SAFETY: `written < actual_len <= isize::MAX` and the caller
+            // guarantees `ptr..ptr + len` lies within a single allocation.
+            let chunk_ptr = MemoryRangePtr(unsafe { ptr.add(written) });
 
             if chunk_off == 0 && step == logical_chunk_len {
                 self.record_chunk_source(
                     inode_index,
                     chunk_index,
-                    DirtyChunk::MemoryRange { addr, len: step },
+                    DirtyChunk::MemoryRange {
+                        ptr: chunk_ptr,
+                        len: step,
+                    },
                 )?;
             } else {
                 self.record_chunk_patch(
                     inode_index,
                     chunk_index,
                     chunk_off,
-                    DirtyChunk::MemoryRange { addr, len: step },
+                    DirtyChunk::MemoryRange {
+                        ptr: chunk_ptr,
+                        len: step,
+                    },
                 )?;
             }
             written += step;
@@ -1338,9 +1363,9 @@ impl IncrementalWriter {
                     read_exact_from_file_at(&file, offset, data)
                 })
             }
-            DirtyChunk::MemoryRange { addr, len } => {
-                // SAFETY: upheld by the `DirtyChunk::MemoryRange` contract.
-                let source = unsafe { DirtyChunk::memory_range_slice(addr, len) };
+            DirtyChunk::MemoryRange { ptr, len } => {
+                // SAFETY: Upheld by the `DirtyChunk::MemoryRange` contract.
+                let source = unsafe { ptr.as_slice(len) };
                 if is_zero(source) {
                     return Ok(ErofsChunkAddr {
                         blkaddr: EROFS_NULL_ADDR,
@@ -2761,5 +2786,41 @@ mod truncate_tests {
             writer.commit().unwrap();
         }
         assert_eq!(contents(&reader(root.path())), expected);
+    }
+
+    #[test]
+    fn write_memory_range_rejects_overflowing_range_and_commits_across_threads() {
+        let root = tempfile::tempdir().unwrap();
+        let data = pattern(8192);
+        let mut writer = IncrementalWriter::create(options(root.path())).unwrap();
+        writer
+            .create_file(
+                Path::new(FILE),
+                data.len() as u64,
+                CreateFileOptions::default(),
+            )
+            .unwrap();
+        let overflowing = NonNull::new(std::ptr::without_provenance_mut(usize::MAX)).unwrap();
+        let err =
+            unsafe { writer.write_memory_range(Path::new(FILE), 0, overflowing, 16) }.unwrap_err();
+        assert!(matches!(err, Error::Overflow(_)), "err={err:?}");
+
+        unsafe {
+            writer
+                .write_memory_range(
+                    Path::new(FILE),
+                    0,
+                    NonNull::new(data.as_ptr() as *mut u8).unwrap(),
+                    data.len(),
+                )
+                .unwrap();
+        }
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || writer.commit().unwrap())
+                .join()
+                .unwrap();
+        });
+        assert_eq!(contents(&reader(root.path())), data);
     }
 }

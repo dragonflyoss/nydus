@@ -897,10 +897,11 @@ func TestSystemd_runJob(t *testing.T) {
 			defer s.Close()
 			sh, err := exec.LookPath("sh")
 			assert.NoError(t, err)
+			ready := filepath.Join(t.TempDir(), "ready")
 			unit := &Unit{
 				Name:        "nydus-test-" + strconv.Itoa(os.Getpid()) + "-" + strconv.Itoa(rand.IntN(1<<30)) + ".service",
 				Slice:       mockUnitsSlice,
-				ExecStart:   []string{sh, "-c", `trap "" TERM; sleep 300`},
+				ExecStart:   []string{sh, "-c", `trap "" TERM; : > "$1"; exec sleep 300`, "_", ready},
 				TimeoutStop: 5 * time.Second,
 			}
 			defer func() {
@@ -909,6 +910,12 @@ func TestSystemd_runJob(t *testing.T) {
 			}()
 
 			if !assert.NoError(t, s.StartTransientUnit(t.Context(), unit)) {
+				t.FailNow()
+			}
+			if !assert.Eventually(t, func() bool {
+				_, err := os.Stat(ready)
+				return err == nil
+			}, 5*time.Second, 10*time.Millisecond) {
 				t.FailNow()
 			}
 			tc.expect(t, s, unit)
