@@ -18,6 +18,7 @@ upstream EROFS feature. The private chunk-table `.blob.meta` format is version
 8. [Metadata Layout](#8-metadata-layout)
 9. [Build Pipeline](#9-build-pipeline)
 10. [Design Decisions](#10-design-decisions)
+11. [Page Cache Sharing](#11-page-cache-sharing)
 
 ## 1. Overview
 
@@ -277,6 +278,48 @@ Sources: [build/mod.rs](../../nydus/src/build/mod.rs),
 - **Integrity:** group CRC32C checks decoded transport payloads; footer/meta
   CRCs detect corruption, while full-blob SHA256 provides content identity.
   CRC32C alone is not cryptographic authentication.
+
+## 11. Page Cache Sharing
+
+Two images mounted with `-o inode_share,domain_id=<id>` share the page cache
+of the files they hold in common, across the images: a file of one image and
+a file of another share their pages when their content is identical, so two
+versions of an image cost the pages of their common files once. The kernel
+finds the common files through a fingerprint each file carries as the
+`trusted.erofs.fingerprint` xattr, the SHA-256 of its plaintext content.
+
+`nydus build --fingerprint` writes that xattr, hashing each file's content as
+the build reads it, and declares it in the superblock: the long xattr name
+prefix table (`xattr_prefixes`, with `plain_xattr_pfx`) naming
+`trusted.erofs.fingerprint` as the `ishare_xattrs` prefix. It works for
+directory and tar sources and for every layout. A regular file that is empty
+shares no data page and carries no fingerprint. A fingerprint that arrives
+with the source is never trusted: a tar entry's own
+`trusted.erofs.fingerprint` is dropped, and with the flag a directory's is
+replaced by the hash of its content.
+
+- `nydus check --fingerprint` fails unless the superblock declares the
+  fingerprint and every regular file of the tree carries one. Given `--blob`
+  it also reads every file and fails when a fingerprint is not the SHA-256 of
+  the file's content; a standalone bootstrap has no data to read, so its
+  fingerprints are checked for presence only, and the report counts them as
+  unverifiable.
+- `nydus merge` keeps the fingerprints when every layer was built with the
+  flag, and refuses to merge a layer built without it: the merged bootstrap
+  has one prefix table for the xattrs of all its layers.
+- The fingerprint is internal. A FUSE mount does not list or return it, and
+  `nydus export` does not write it into the OCI layer.
+
+Requirements and limits:
+
+- Linux 7.4 or newer, built with `CONFIG_EROFS_FS_PAGE_CACHE_SHARE` (marked
+  experimental). Without it the mount option is rejected.
+- `domain_id` is a trust boundary: only images mounted into the same domain
+  share pages, and a file's fingerprint is compared only within one. It is
+  set by whoever mounts the image (the snapshotter's configuration or the
+  daemon's `--erofs-mount-options`), never taken from the image.
+- Under `inode_share` a file cannot be opened with `O_DIRECT`: the open fails
+  with `EINVAL`. The `directio` mount option is unaffected.
 
 ## Validation
 
