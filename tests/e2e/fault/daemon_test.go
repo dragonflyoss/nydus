@@ -2,6 +2,7 @@ package fault
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -148,7 +149,18 @@ func TestExternalUmount(t *testing.T) {
 					defer func() { _ = held.Close() }()
 				}
 
-				if err := unix.Unmount(m.Root, c.flags); !assert.NoError(t, err) {
+				// Retry transient EBUSY right after prime() I/O or a concurrent
+				// test fork, without falling back to MNT_DETACH.
+				var err error
+				for range 50 {
+					err = unix.Unmount(m.Root, c.flags)
+					if !errors.Is(err, unix.EBUSY) {
+						break
+					}
+
+					time.Sleep(100 * time.Millisecond)
+				}
+				if !assert.NoError(t, err) {
 					t.FailNow()
 				}
 

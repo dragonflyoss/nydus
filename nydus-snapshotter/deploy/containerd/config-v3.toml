@@ -1,0 +1,16 @@
+# Merge into /etc/containerd/config.toml (version = 3), then restart containerd.
+# On containerd 2.0, also add disable_snapshot_annotations = false under cri.v1.images.
+
+[proxy_plugins.nydus]
+  type = "snapshot"
+  address = "/run/nydus-snapshotter/nydus-snapshotter.sock"
+  [proxy_plugins.nydus.exports]
+    root = "/var/lib/nydus-snapshotter"
+    enable_remote_snapshot_annotations = "true"
+
+[plugins."io.containerd.cri.v1.images"]
+  snapshotter = "nydus"
+
+[[plugins."io.containerd.transfer.v1.local".unpack_config]]
+  platform = "linux"
+  snapshotter = "nydus"

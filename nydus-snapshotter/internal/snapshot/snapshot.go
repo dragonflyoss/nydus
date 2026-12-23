@@ -704,8 +704,8 @@ func (s *snapshotter) Close() error {
 //	       directly and return ErrAlreadyExists to skip downloading
 //	  "containerd.io/snapshot/nydus-blob": "true"
 //	       Nydus Data Layer marker written by nydusify in image manifest
-//	       annotations and forwarded by containerd (requires
-//	       disable_snapshot_annotations = false)
+//	       annotations and forwarded by containerd (requires remote snapshot
+//	       annotations enabled in containerd's config)
 //
 // Steps:
 //

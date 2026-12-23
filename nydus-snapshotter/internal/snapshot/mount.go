@@ -275,7 +275,7 @@ func (s *snapshotter) mountNydusImage(ctx context.Context, bootstrap layer) (str
 
 	ref := bootstrapLabels[snapshotters.TargetRefLabel]
 	if ref == "" {
-		return "", fmt.Errorf("bootstrap snapshot %s has no %s label, set disable_snapshot_annotations = false in containerd's CRI config and pull the image again: %w", bootstrap.info.Name, snapshotters.TargetRefLabel, errdefs.ErrFailedPrecondition)
+		return "", fmt.Errorf("bootstrap snapshot %s has no %s label, enable remote snapshot annotations in containerd's config and pull the image again: %w", bootstrap.info.Name, snapshotters.TargetRefLabel, errdefs.ErrFailedPrecondition)
 	}
 
 	scope, err := bootstrapLabels.prefetchScope()

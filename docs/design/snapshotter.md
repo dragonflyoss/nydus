@@ -16,7 +16,7 @@ tarfs, stargz, shared daemons, failover policies) carry over.
 | In scope | Not in scope |
 | --- | --- |
 | runc containers, `nydus fuse` mounts | Kata and other microVM runtimes |
-| containerd 1.6 and 2.x, CRI local pull | Transfer-service pull without remote snapshot annotations |
+| containerd 1.6 and 2.x (local and transfer-service pull) | Transfer-service pull without remote snapshot annotations |
 | Nydus v3 images (`nydus-fs-version: "7"`) | Nydus v2 images (rejected until a v2 file system lands) |
 | Plain OCI images (overlay) | FUSE failover and hot upgrade (separate work) |
 | Registry credentials from Kubernetes secrets and docker config | CRI image-service proxy, registry mirrors |
@@ -182,10 +182,13 @@ snapshot, and a key a client names like an unpack key keeps its uid/gid
 mapping.
 
 CRI adds `containerd.io/snapshot/cri.image-ref` (and the other `cri.*` labels)
-only when `disable_snapshot_annotations = false`. The bootstrap snapshot keeps
+via `disable_snapshot_annotations = false` on local pull (`version = 2` and
+containerd 2.0), or via the transfer service on 2.1+
+(`enable_remote_snapshot_annotations = "true"` and `transfer.v1.local`
+`unpack_config`). The bootstrap snapshot keeps
 the labels of its `Prepare`: the unpacker commits with the same label options and
-`storage.CommitActive` stores them. A pull through containerd's API (for example
-a preheat agent) must wrap its image handler with
+`storage.CommitActive` stores them. A pull through containerd's local pull API
+(for example a preheat agent) must wrap its image handler with
 `snapshotters.AppendInfoHandlerWrapper(ref)`, as CRI does, or its images cannot
 run. Labels passed with `snapshots.WithLabels(…)` do not do: the unpacker adds
 the layer annotations after them, so the image's own annotations would win.
@@ -1060,7 +1063,7 @@ authoritative source:
   - A node whose containerd already uses `nydus` as its snapshotter needs the
     unit baked into its image: the installer Pod's own sandbox goes through the
     snapshotter.
-- **A `version = 2` config**, of containerd 1.6 or of a 2.x still reading one:
+- **`version = 2` config** (containerd 1.6+, or 2.x reading v2; `config-v2.toml`):
 
   ```toml
   [proxy_plugins.nydus]
@@ -1074,7 +1077,7 @@ authoritative source:
     disable_snapshot_annotations = false
   ```
 
-- **A `version = 3` config**, containerd 2.x's own format:
+- **`version = 3` or `4` config** (containerd 2.x; `config-v3.toml`, `config-v4.toml`):
 
   ```toml
   [proxy_plugins.nydus]
@@ -1086,15 +1089,18 @@ authoritative source:
 
   [plugins."io.containerd.cri.v1.images"]
     snapshotter = "nydus"
-    disable_snapshot_annotations = false   # also forces local pull on Linux
+
+  [[plugins."io.containerd.transfer.v1.local".unpack_config]]
+    platform = "linux"
+    snapshotter = "nydus"
   ```
 
-  `exports.root` lets CRI `ImageFsInfo` and kubelet imagefs eviction find the
-  snapshotter's filesystem. containerd reads it since 1.6.32 and in every 2.x;
-  older 1.6 releases report containerd's own snapshotter directory instead.
-- **Tested containerd versions**: 1.6.39 and 2.3.x, the e2e matrix of
-  `.github/workflows/e2e-snapshotter.yml`. containerd 2.1.3 with a version 2
-  config, as kind's node image ships, was checked by hand.
+  On containerd 2.0, also set `disable_snapshot_annotations = false` under
+  `io.containerd.cri.v1.images`. `exports.root` lets CRI `ImageFsInfo` and
+  kubelet imagefs eviction find the snapshotter's filesystem (containerd 1.6.32+
+  and all 2.x).
+- **Tested containerd versions**: 1.6.39 (`v2`), 2.2.10 (`v3`), and 2.4.4 (`v4`)
+  in `.github/workflows/e2e-snapshotter.yml`.
 
 ### Node label
 
