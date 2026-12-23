@@ -20,6 +20,8 @@ pub const DEFAULT_QUEUE_DEPTH: u16 = 128;
 pub const DEFAULT_IO_BUF_BYTES: u32 = 512 * 1024;
 /// Upper bound for the queue count picked by [`default_queues`].
 pub const MAX_DEFAULT_QUEUES: u16 = 4;
+/// Size of a Linux block-layer sector in bytes.
+const UBLK_SECTOR_SIZE: u64 = 512;
 
 /// Number of queues to use when the caller does not pick one.
 ///
@@ -170,7 +172,7 @@ fn init_target(dev: &mut UblkDev, device_size: u64) -> std::result::Result<(), U
     Ok(())
 }
 
-/// Serve one hardware queue. Runs on its own thread until the queue is down.
+/// Serves one hardware queue on its own thread until the queue stops.
 fn serve_queue(qid: u16, dev: &UblkDev, core: Arc<UblkCore>) {
     let mut bufs = dev.alloc_queue_io_bufs();
 
@@ -197,20 +199,20 @@ fn serve_queue(qid: u16, dev: &UblkDev, core: Arc<UblkCore>) {
     });
 }
 
-/// Handle a single block request, returning the ublk result: transferred bytes
-/// on success, a negative errno on failure.
+/// Handles a single block request, returning transferred bytes or a negative errno.
 fn handle_io(q: &UblkQueue, tag: u16, buf: &mut [u8], core: &UblkCore) -> i32 {
     let iod = q.get_iod(tag);
-    let op = iod.op_flags & 0xff;
-    let Some(offset) = iod.start_sector.checked_mul(512) else {
-        return -libc::EINVAL;
-    };
-    let Some(bytes) = (iod.nr_sectors as usize).checked_mul(512) else {
-        return -libc::EINVAL;
-    };
-
-    match op {
+    match iod.op_flags & 0xff {
         libublk::sys::UBLK_IO_OP_READ => {
+            let Some(offset) = iod.start_sector.checked_mul(UBLK_SECTOR_SIZE) else {
+                return -libc::EINVAL;
+            };
+            let Some(bytes) = u64::from(iod.nr_sectors)
+                .checked_mul(UBLK_SECTOR_SIZE)
+                .and_then(|n| usize::try_from(n).ok())
+            else {
+                return -libc::EINVAL;
+            };
             if bytes > buf.len() {
                 return -libc::EINVAL;
             }

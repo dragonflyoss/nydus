@@ -292,7 +292,7 @@ fn uffdio_copy_from_fd(
                 )
             })?;
         // SAFETY: `buf[filled..]` is exclusively borrowed and writable for its
-        // full remaining length during this `pread` call.
+        // remaining length during this `pread` call.
         let read = unsafe {
             libc::pread(
                 source_fd,
@@ -301,21 +301,22 @@ fn uffdio_copy_from_fd(
                 source_offset,
             )
         };
-        if read < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
+        match read {
+            0 => {
+                return Err(Error::Runtime(format!(
+                    "short read from uffd backing file: expected {}, got {}",
+                    buf.len(),
+                    filled
+                )));
             }
-            return Err(err).context("failed to read file for UFFDIO_COPY");
+            n if n > 0 => filled += n as usize,
+            _ => {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err).context("failed to read file for UFFDIO_COPY");
+                }
+            }
         }
-        if read == 0 {
-            return Err(Error::Runtime(format!(
-                "short read from uffd backing file: expected {}, got {}",
-                buf.len(),
-                filled
-            )));
-        }
-        filled += read as usize;
     }
 
     let source = buf.as_ptr() as u64;
@@ -519,6 +520,18 @@ mod tests {
                 "{filled_pages:?}"
             );
         }
+    }
+
+    #[test]
+    fn uffdio_copy_from_fd_rejects_short_read_and_offset_overflow() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[1u8; 64]).unwrap();
+
+        let err = uffdio_copy_from_fd(-1, 0, file.as_raw_fd(), 0, 128).unwrap_err();
+        assert!(matches!(err, Error::Runtime(_)), "err={err:?}");
+
+        let err = uffdio_copy_from_fd(-1, 0, file.as_raw_fd(), u64::MAX, 64).unwrap_err();
+        assert!(matches!(err, Error::Overflow(_)), "err={err:?}");
     }
 
     #[test]

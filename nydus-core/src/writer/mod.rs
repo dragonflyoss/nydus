@@ -146,27 +146,24 @@ struct ChunkPatch {
     source: DirtyChunk,
 }
 
-/// Pointer to a caller-owned immutable byte range staged in [`DirtyChunk::MemoryRange`].
-///
-/// Kept as `NonNull<u8>` rather than `usize` so pointer provenance is preserved.
+/// A pointer to a caller-owned immutable byte range staged in [DirtyChunk::MemoryRange].
 #[derive(Clone, Copy)]
 struct MemoryRangePtr(NonNull<u8>);
 
-// SAFETY: `IncrementalWriter::write_memory_range` requires the caller-owned
-// memory range to remain valid, readable, and immutable until consumed, which
-// makes reading it from whichever thread owns the writer sound.
+// SAFETY: `IncrementalWriter::write_memory_range` requires the range to remain
+// valid, readable, and immutable until consumed, including across threads.
 unsafe impl Send for MemoryRangePtr {}
 
+/// Implements [MemoryRangePtr].
 impl MemoryRangePtr {
-    /// View `len` bytes starting at this pointer as a slice whose lifetime is
-    /// tied to `&self`.
+    /// Returns a slice of `len` bytes starting at this pointer.
     ///
     /// # Safety
     ///
-    /// The caller must uphold the `DirtyChunk::MemoryRange` contract that
-    /// `self.0..self.0 + len` is valid, readable, and not concurrently mutated.
+    /// `self.0..self.0 + len` must remain valid, readable, and immutable for
+    /// the lifetime of the returned slice.
     unsafe fn as_slice(&self, len: usize) -> &[u8] {
-        // SAFETY: upheld by the caller's `DirtyChunk::MemoryRange` contract.
+        // SAFETY: Upheld by the caller's `DirtyChunk::MemoryRange` contract.
         unsafe { std::slice::from_raw_parts(self.0.as_ptr(), len) }
     }
 }
@@ -212,7 +209,7 @@ impl DirtyChunk {
             Self::Owned(source) => data.copy_from_slice(source),
             Self::FileRange { file, offset, .. } => read_exact_from_file_at(file, *offset, data)?,
             Self::MemoryRange { ptr, len } => {
-                // SAFETY: upheld by the `DirtyChunk::MemoryRange` contract.
+                // SAFETY: Upheld by the `DirtyChunk::MemoryRange` contract.
                 let source = unsafe { ptr.as_slice(*len) };
                 data.copy_from_slice(source);
             }
@@ -1367,7 +1364,7 @@ impl IncrementalWriter {
                 })
             }
             DirtyChunk::MemoryRange { ptr, len } => {
-                // SAFETY: upheld by the `DirtyChunk::MemoryRange` contract.
+                // SAFETY: Upheld by the `DirtyChunk::MemoryRange` contract.
                 let source = unsafe { ptr.as_slice(len) };
                 if is_zero(source) {
                     return Ok(ErofsChunkAddr {
@@ -2789,5 +2786,41 @@ mod truncate_tests {
             writer.commit().unwrap();
         }
         assert_eq!(contents(&reader(root.path())), expected);
+    }
+
+    #[test]
+    fn write_memory_range_rejects_overflowing_range_and_commits_across_threads() {
+        let root = tempfile::tempdir().unwrap();
+        let data = pattern(8192);
+        let mut writer = IncrementalWriter::create(options(root.path())).unwrap();
+        writer
+            .create_file(
+                Path::new(FILE),
+                data.len() as u64,
+                CreateFileOptions::default(),
+            )
+            .unwrap();
+        let overflowing = NonNull::new(std::ptr::without_provenance_mut(usize::MAX)).unwrap();
+        let err =
+            unsafe { writer.write_memory_range(Path::new(FILE), 0, overflowing, 16) }.unwrap_err();
+        assert!(matches!(err, Error::Overflow(_)), "err={err:?}");
+
+        unsafe {
+            writer
+                .write_memory_range(
+                    Path::new(FILE),
+                    0,
+                    NonNull::new(data.as_ptr() as *mut u8).unwrap(),
+                    data.len(),
+                )
+                .unwrap();
+        }
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || writer.commit().unwrap())
+                .join()
+                .unwrap();
+        });
+        assert_eq!(contents(&reader(root.path())), data);
     }
 }

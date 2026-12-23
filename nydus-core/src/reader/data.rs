@@ -289,41 +289,11 @@ impl ErofsReader {
         size: usize,
         w: &mut dyn Write,
     ) -> io::Result<usize> {
-        let layout = inode.data_layout();
-        if layout == EROFS_INODE_FLAT_INLINE {
-            let blocks_size = Self::block_region_size(inode);
-            let offset_usize = usize::try_from(offset).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "flat inline offset overflow")
-            })?;
-            let read_end = offset_usize.checked_add(size).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "flat inline read range overflow",
-                )
-            })?;
-
-            if blocks_size > 0 && offset_usize < blocks_size && read_end > blocks_size {
-                // Read spans block+inline boundary — two writes
-                let block_read_size = blocks_size - offset_usize;
-                let block_offset = Self::checked_block_offset(inode.startblk(), offset)?;
-                let block_data = self.mmap_slice(block_offset, block_read_size)?;
-                w.write_all(block_data)?;
-
-                let inline_read_size = size - block_read_size;
-                let inode_offset = self.nid_to_offset(nid)?;
-                let inline_offset = Self::checked_inline_offset(
-                    inode_offset,
-                    inode.header_size() + inode.xattr_size(),
-                    0,
-                )?;
-                let inline_data = self.mmap_slice(inline_offset, inline_read_size)?;
-                w.write_all(inline_data)?;
-                return Ok(size);
-            }
+        let (head, tail) = self.read_flat_data_slices(nid, inode, offset, size)?;
+        w.write_all(head)?;
+        if !tail.is_empty() {
+            w.write_all(tail)?;
         }
-        // Non-spanning: single mmap slice → writer
-        let slice = self.read_flat_data(nid, inode, offset, size)?;
-        w.write_all(slice)?;
         Ok(size)
     }
 
@@ -781,8 +751,9 @@ impl ErofsReader {
 mod tests {
     use super::*;
     use nydus_format::erofs::{
-        ErofsInodeCompact, ErofsSuperblock, EROFS_FEATURE_INCOMPAT_FRAGMENTS,
-        EROFS_INODE_COMPACT_SIZE, EROFS_SLOTSIZE, EROFS_SUPER_OFFSET,
+        ErofsInodeCompact, ErofsSuperblock, EROFS_CHUNK_FORMAT_INDEXES,
+        EROFS_FEATURE_INCOMPAT_FRAGMENTS, EROFS_INODE_COMPACT_SIZE, EROFS_SLOTSIZE,
+        EROFS_SUPER_OFFSET,
     };
 
     #[test]
@@ -819,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn overflowing_inode_offsets_return_invalid_data() {
+    fn inode_readers_reject_overflowing_offsets() {
         let block_size = EROFS_BLOCK_SIZE as usize;
         let mut image = vec![0; 2 * block_size];
         let sb = ErofsSuperblock::new(
@@ -841,8 +812,6 @@ mod tests {
         file.write_all(&image).unwrap();
         let reader = ErofsReader::open_metadata_only(file.path()).unwrap();
 
-        // A nid whose slot offset fits in `usize` (`nid * 32 + meta_blkaddr * 4096`)
-        // yet overflows once the inode header size (32 bytes) is added.
         let meta_base = u64::from(reader.superblock().meta_blkaddr()) * block_size as u64;
         let near_max_nid = (u64::MAX - meta_base) / EROFS_SLOTSIZE as u64;
 
@@ -852,16 +821,19 @@ mod tests {
             1,
             block_size as u32,
             0,
-            0x20, // EROFS_CHUNK_FORMAT_INDEXES | 0 (4 KiB chunks)
+            u32::from(EROFS_CHUNK_FORMAT_INDEXES),
             1,
             0,
             0,
         );
         let chunk_inode = ErofsInode::Compact(&chunk_inode_raw);
-        let err = reader
-            .chunk_index_bytes(near_max_nid, &chunk_inode)
-            .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            reader
+                .chunk_index_bytes(near_max_nid, &chunk_inode)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
 
         let inline_inode_raw = ErofsInodeCompact::new(
             EROFS_INODE_FLAT_INLINE,
@@ -875,10 +847,54 @@ mod tests {
             0,
         );
         let inline_inode = ErofsInode::Compact(&inline_inode_raw);
-        let err = reader
-            .read_flat_data(near_max_nid, &inline_inode, 0, 16)
-            .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        for offset in [0, u64::MAX] {
+            let nid = if offset == 0 { near_max_nid } else { 0 };
+            assert_eq!(
+                reader
+                    .read_flat_data(nid, &inline_inode, offset, 16)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData,
+                "offset={offset}"
+            );
+            assert_eq!(
+                reader
+                    .read_flat_data_vec(nid, &inline_inode, offset, 16)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData,
+                "offset={offset}"
+            );
+            let mut out = Vec::new();
+            assert_eq!(
+                reader
+                    .write_flat_data_to(nid, &inline_inode, offset, 16, &mut out)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData,
+                "offset={offset}"
+            );
+        }
+
+        let plain_inode_raw = ErofsInodeCompact::new(
+            EROFS_INODE_FLAT_PLAIN,
+            libc::S_IFREG as u16 | 0o644,
+            1,
+            16,
+            0,
+            1,
+            1,
+            0,
+            0,
+        );
+        let plain_inode = ErofsInode::Compact(&plain_inode_raw);
+        assert_eq!(
+            reader
+                .read_flat_data(0, &plain_inode, u64::MAX, 16)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
 
         let mut xattr_inode_raw = ErofsInodeCompact::new(
             EROFS_INODE_FLAT_PLAIN,
@@ -893,7 +909,12 @@ mod tests {
         );
         xattr_inode_raw.i_xattr_icount = 1u16.to_le_bytes();
         let xattr_inode = ErofsInode::Compact(&xattr_inode_raw);
-        let err = reader.read_xattrs(near_max_nid, &xattr_inode).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            reader
+                .read_xattrs(near_max_nid, &xattr_inode)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

@@ -256,22 +256,16 @@ impl ChunkGroupMap {
     }
 
     /// Reads the immutable header prefix (`magic`, feature words, and
-    /// `chunk_group_count`), excluding the mutable atomic fields that follow.
-    ///
-    /// Loaded byte-by-byte through `AtomicU8` so a lock-free fast-path open
-    /// never forms a non-atomic `&[u8]` racing with legacy header recovery.
+    /// `chunk_group_count`) via atomic byte loads.
     fn header_prefix(map: &MmapRaw) -> [u8; GROUP_MAP_READY_COUNT_OFFSET] {
         debug_assert!(map.len() >= CHUNK_GROUP_MAP_HEADER_SIZE);
-        let mut header = [0u8; GROUP_MAP_READY_COUNT_OFFSET];
-        for (i, dst) in header.iter_mut().enumerate() {
-            // SAFETY: `map` is at least `CHUNK_GROUP_MAP_HEADER_SIZE` bytes
-            // (checked in `open`), `i < GROUP_MAP_READY_COUNT_OFFSET <
-            // CHUNK_GROUP_MAP_HEADER_SIZE`, and `AtomicU8` has alignment 1 and
-            // identical layout to `u8`.
-            let byte = unsafe { &*(map.as_ptr().add(i) as *const AtomicU8) };
-            *dst = byte.load(Ordering::Relaxed);
-        }
-        header
+        std::array::from_fn(|offset| {
+            // SAFETY: `map` is at least `CHUNK_GROUP_MAP_HEADER_SIZE` bytes,
+            // `offset < GROUP_MAP_READY_COUNT_OFFSET`, and `AtomicU8` has the
+            // same layout and alignment as `u8`.
+            let byte = unsafe { &*(map.as_ptr().add(offset) as *const AtomicU8) };
+            byte.load(Ordering::Relaxed)
+        })
     }
 
     /// Validates the magic, incompatible feature bits, and chunk group count
@@ -407,13 +401,12 @@ impl ChunkGroupMap {
         Ok(chunk_group_map)
     }
 
-    /// Atomic view of the byte holding the ready bit for `index`.
+    /// Returns an atomic view of the byte holding the ready bit for `index`.
     fn bit_byte(&self, index: usize) -> &AtomicU8 {
         let offset = CHUNK_GROUP_MAP_HEADER_SIZE + index / 8;
         debug_assert!(index < self.chunk_group_count && offset < self.map.len());
-        // Safety: `offset` is within the mapping (checked against the file
-        // size derived from `chunk_group_count` in `open`), and `AtomicU8` has the
-        // same layout as `u8` with no alignment requirement beyond 1.
+        // SAFETY: `offset` is within the mapping checked in `open`, and
+        // `AtomicU8` has the same layout and alignment as `u8`.
         unsafe { &*(self.map.as_ptr().add(offset) as *const AtomicU8) }
     }
 
@@ -1193,5 +1186,6 @@ mod tests {
 
         map.set_ready(0).unwrap();
         assert!(map.is_ready(0).unwrap());
+        assert!(!map.is_all_ready());
     }
 }

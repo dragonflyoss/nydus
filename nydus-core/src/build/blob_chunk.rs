@@ -782,9 +782,8 @@ fn lz4_compress_dest_size(src: &[u8], dst: &mut [u8]) -> (usize, usize) {
     }
     let mut src_size = src.len().min(c_int::MAX as usize) as c_int;
     let dst_size = dst.len().min(c_int::MAX as usize) as c_int;
-    // SAFETY: both pointers reference live slices of at least `src_size` and
-    // `dst_size` bytes; LZ4_compress_destSize writes at most `dst_size` bytes
-    // and updates `src_size` to the number of source bytes consumed.
+    // SAFETY: Both pointers reference live slices of at least `src_size` and
+    // `dst_size` bytes; `LZ4_compress_destSize` writes at most `dst_size` bytes.
     let written = unsafe {
         LZ4_compress_destSize(
             src.as_ptr() as *const c_char,
