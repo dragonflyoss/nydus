@@ -1,0 +1,15 @@
+# Merge into /etc/containerd/config.toml (version = 4, containerd 2.3+), then restart containerd.
+
+[proxy_plugins.nydus]
+  type = "snapshot"
+  address = "/run/nydus-snapshotter/nydus-snapshotter.sock"
+  [proxy_plugins.nydus.exports]
+    root = "/var/lib/nydus-snapshotter"
+    enable_remote_snapshot_annotations = "true"
+
+[plugins."io.containerd.cri.v1.images"]
+  snapshotter = "nydus"
+
+[[plugins."io.containerd.transfer.v1.local".unpack_config]]
+  platform = "linux"
+  snapshotter = "nydus"

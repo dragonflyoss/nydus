@@ -32,7 +32,7 @@ make docker-build-snapshotter \
 ## Deploy
 
 1. Install the [Helm chart](https://github.com/dragonflyoss/helm-charts/tree/main/charts/nydus-snapshotter) on Kubernetes. The DaemonSet runs `nydus-snapshotter install` on each node to copy binaries, unit file, and `config.yaml` to the host, enable `nydus-snapshotter-v3.service`, and sync `/run/nydus-snapshotter/kubernetes/{token,ca.crt,kubeconfig}` when `keychain.kube_secret.enable` is set.
-2. Merge `deploy/containerd/config-v1.6.toml` into `/etc/containerd/config.toml` (`version = 2`) or `deploy/containerd/config-v2.toml` (`version = 3`), then restart `containerd`.
+2. Merge `deploy/containerd/config-v2.toml` (`version = 2`) or `config-v3.toml` / `config-v4.toml` (`version = 3` / `4`) into `/etc/containerd/config.toml`, then restart `containerd`.
 
 For standalone host installation, node labeling (`d7y.io/nydus-snapshotter=true`), config reload rules, and cleanup steps, see [docs/guides/snapshotter.md](../docs/guides/snapshotter.md).
 

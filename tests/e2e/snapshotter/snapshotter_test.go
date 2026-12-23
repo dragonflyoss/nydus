@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -58,37 +59,39 @@ const (
 	reloadTimeout     = 30 * time.Second
 )
 
-var containerdVersionPattern = regexp.MustCompile(`\sv(\d+)\.\d+\.\d+`)
+var containerdVersionPattern = regexp.MustCompile(`\sv(\d+)\.(\d+)\.\d+`)
 
 type testNode struct {
-	client              *containerd.Client
-	snapshotterConn     *grpc.ClientConn
-	ctx                 context.Context
-	namespace           string
-	runcBin             string
-	nydusSnapshotterBin string
-	snapshotter         *mount.Daemon
-	configPath          string
-	workDir             string
-	rootDir             string
-	runtimeDir          string
-	containerdDir       string
-	snapshotterAddr     string
-	containerdAddr      string
-	certsDir            string
-	cgroupManager       string
-	cgroupParent        string
-	dockerConfigPath    string
-	metricsAddr         string
-	username            string
-	password            string
-	pauseImage          string
-	kubeconfigPath      string
-	secretLabelSelector string
-	memoryHigh          string
-	gcInterval          string
-	blobTTL             string
-	watchdogTimeout     string
+	client                  *containerd.Client
+	snapshotterConn         *grpc.ClientConn
+	ctx                     context.Context
+	namespace               string
+	runcBin                 string
+	nydusSnapshotterBin     string
+	snapshotter             *mount.Daemon
+	containerd              *mount.Daemon
+	containerdConfigVersion int
+	configPath              string
+	workDir                 string
+	rootDir                 string
+	runtimeDir              string
+	containerdDir           string
+	snapshotterAddr         string
+	containerdAddr          string
+	certsDir                string
+	cgroupManager           string
+	cgroupParent            string
+	dockerConfigPath        string
+	metricsAddr             string
+	username                string
+	password                string
+	pauseImage              string
+	kubeconfigPath          string
+	secretLabelSelector     string
+	memoryHigh              string
+	gcInterval              string
+	blobTTL                 string
+	watchdogTimeout         string
 }
 
 type testContainer struct {
@@ -354,12 +357,25 @@ func (n *testNode) startContainerd(t *testing.T, bin string) {
 		t.FailNow()
 	}
 
-	version, snippet := 3, "config-v2.toml"
-	if string(match[1]) == "1" {
-		version, snippet = 2, "config-v1.6.toml"
+	major, err := strconv.Atoi(string(match[1]))
+	if !assert.NoError(t, err) {
+		t.FailNow()
 	}
 
-	t.Logf("%s", bytes.TrimSpace(out))
+	minor, err := strconv.Atoi(string(match[2]))
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
+	version, snippet := 4, "config-v4.toml"
+	switch {
+	case major == 1:
+		version, snippet = 2, "config-v2.toml"
+	case major == 2 && minor < 3:
+		version, snippet = 3, "config-v3.toml"
+	}
+
+	t.Logf("%s (config version %d)", bytes.TrimSpace(out), version)
 	if !assert.NoError(t, os.MkdirAll(n.containerdDir, 0o711)) {
 		t.FailNow()
 	}
@@ -369,15 +385,25 @@ func (n *testNode) startContainerd(t *testing.T, bin string) {
 		disabledPlugins = `"io.containerd.nri.v1.nri"`
 	}
 
+	serverBlock := fmt.Sprintf(`[grpc]
+  address = %q
+`, n.containerdAddr)
+	if version >= 4 {
+		serverBlock = fmt.Sprintf(`[plugins."io.containerd.server.v1.grpc"]
+  address = %q
+
+[plugins."io.containerd.server.v1.ttrpc"]
+  address = %q
+`, n.containerdAddr, n.containerdAddr+".ttrpc")
+	}
+
 	config := fmt.Sprintf(`version = %d
 root = %q
 state = %q
 disabled_plugins = [%s]
 
-[grpc]
-  address = %q
-
-`, version, filepath.Join(n.workDir, "containerd"), filepath.Join(n.containerdDir, "state"), disabledPlugins, n.containerdAddr)
+%s
+`, version, filepath.Join(n.workDir, "containerd"), filepath.Join(n.containerdDir, "state"), disabledPlugins, serverBlock)
 	repoRoot, err := env.RepoRoot()
 	if !assert.NoError(t, err) {
 		t.FailNow()
@@ -420,6 +446,8 @@ disabled_plugins = [%s]
 		_, err := os.Stat(n.containerdAddr)
 		return err == nil
 	})
+	n.containerd = daemon
+	n.containerdConfigVersion = version
 }
 
 func (n *testNode) getMetrics(t *testing.T, path string) string {

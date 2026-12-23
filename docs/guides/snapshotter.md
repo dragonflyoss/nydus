@@ -64,11 +64,11 @@ The Helm chart deploys a DaemonSet installer (`nydus-snapshotter install`) that 
 
 ## Configure containerd
 
-Check the top line of `/etc/containerd/config.toml` (`version = 2` vs `version = 3`). Pick the snippet that matches the file version, not just the containerd binary version.
+Check `version` at the top of `/etc/containerd/config.toml` and merge the matching snippet:
 
-### For `version = 2` config (containerd 1.6, or 2.x reading a v2 config)
+### `version = 2` (containerd 1.6+, or 2.x reading a v2 config)
 
-Merge [`nydus-snapshotter/deploy/containerd/config-v1.6.toml`](../../nydus-snapshotter/deploy/containerd/config-v1.6.toml):
+[`config-v2.toml`](../../nydus-snapshotter/deploy/containerd/config-v2.toml):
 
 ```toml
 [proxy_plugins.nydus]
@@ -82,9 +82,9 @@ Merge [`nydus-snapshotter/deploy/containerd/config-v1.6.toml`](../../nydus-snaps
   disable_snapshot_annotations = false
 ```
 
-### For `version = 3` config (containerd 2.x native format)
+### `version = 3` or `4` (containerd 2.x)
 
-Merge [`nydus-snapshotter/deploy/containerd/config-v2.toml`](../../nydus-snapshotter/deploy/containerd/config-v2.toml):
+[`config-v3.toml`](../../nydus-snapshotter/deploy/containerd/config-v3.toml) / [`config-v4.toml`](../../nydus-snapshotter/deploy/containerd/config-v4.toml):
 
 ```toml
 [proxy_plugins.nydus]
@@ -96,8 +96,13 @@ Merge [`nydus-snapshotter/deploy/containerd/config-v2.toml`](../../nydus-snapsho
 
 [plugins."io.containerd.cri.v1.images"]
   snapshotter = "nydus"
-  disable_snapshot_annotations = false
+
+[[plugins."io.containerd.transfer.v1.local".unpack_config]]
+  platform = "linux"
+  snapshotter = "nydus"
 ```
+
+On containerd 2.0, also add `disable_snapshot_annotations = false` under `[plugins."io.containerd.cri.v1.images"]`. On 2.1+, omit it so CRI uses the transfer service.
 
 Restart containerd and verify the plugin is registered:
 

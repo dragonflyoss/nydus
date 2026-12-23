@@ -166,6 +166,11 @@ func TestCRI(t *testing.T) {
 		assert.Equal(t, node.rootDir, fsInfo.GetImageFilesystems()[0].GetFsId().GetMountpoint())
 	}
 
+	if node.containerdConfigVersion >= 3 {
+		assert.NotContains(t, node.containerd.Log(), "Configuration migrated from version")
+		assert.NotContains(t, node.containerd.Log(), "use_local_image_pull")
+	}
+
 	removePod()
 	node.waitDaemonStopped(t, daemonName, gcTimeout)
 	assert.Empty(t, node.runningDaemons(t))
