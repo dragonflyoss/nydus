@@ -320,6 +320,10 @@ Requirements and limits:
   daemon's `--erofs-mount-options`), never taken from the image.
 - Under `inode_share` a file cannot be opened with `O_DIRECT`: the open fails
   with `EINVAL`. The `directio` mount option is unaffected.
+- An image built without `--fingerprint` still mounts with `inode_share`, but
+  the kernel finds no fingerprint to share by, logs `on-disk ishare xattrs not
+  found. Turning off inode_share.` and mounts it without sharing. So a mount
+  that shares nothing is what an image without fingerprints looks like.
 
 ## Validation
 
