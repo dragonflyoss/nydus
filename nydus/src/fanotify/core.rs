@@ -197,6 +197,12 @@ impl FanotifyCore {
         &self.devices
     }
 
+    /// The shared core, whose metrics registry, on-demand recorder and backend
+    /// the daemon API server exposes.
+    pub fn core(&self) -> &Arc<NydusCore> {
+        &self.core
+    }
+
     /// Find the blob device an event fd refers to, by its file identity.
     /// O(1) HashMap lookup.
     pub fn device_for(&self, identity: FileId) -> Option<&BlobDevice> {

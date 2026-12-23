@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/alecthomas/units"
@@ -252,8 +253,13 @@ type InstallerNodeLabelConfig struct {
 
 // NydusdConfig is the daemon config.
 type NydusdConfig struct {
-	// Driver is the mount driver, only fuse today.
+	// Driver is the mount driver: fuse, fileio or fanotify.
 	Driver string `yaml:"driver"`
+
+	// ErofsMountOptions is the extra EROFS mount option list forwarded to the
+	// fileio and fanotify drivers, e.g. `inode_share,domain_id=example`. It is
+	// ignored by the fuse driver, which mounts through FUSE.
+	ErofsMountOptions string `yaml:"erofs_mount_options"`
 
 	// Binary is the nydus binary; symlinks are resolved when a daemon starts
 	// so an upgrade never changes a running unit.
@@ -522,8 +528,14 @@ func (c *Config) Validate() error {
 		return errors.New("registry.config_path must not be empty with installer.registries.enable, which installs certs.d there")
 	}
 
-	if c.Nydusd.Driver != DriverFUSE {
+	switch c.Nydusd.Driver {
+	case DriverFUSE, DriverFileio, DriverFanotify:
+	default:
 		return fmt.Errorf("unsupported nydusd.driver %q", c.Nydusd.Driver)
+	}
+
+	if err := validateEROFSMountOptions(c.Nydusd.ErofsMountOptions); err != nil {
+		return err
 	}
 
 	if !filepath.IsAbs(c.Nydusd.Binary) {
@@ -749,4 +761,55 @@ func (c *Config) ResolveNydusBinary() (string, error) {
 	}
 
 	return binary, nil
+}
+
+// validateEROFSMountOptions validates the admin-configured EROFS mount
+// options forwarded to the fileio/fanotify drivers. Only page-cache-sharing
+// and explicit direct-I/O options are accepted; reserved or injected options
+// (device=, source=, dax, superblock_share, fsoffset, duplicates, ...) are
+// rejected here as well as by the daemon.
+func validateEROFSMountOptions(input string) error {
+	if input == "" {
+		return nil
+	}
+	inodeShare := false
+	hasDomainID := false
+	directio := ""
+	for _, raw := range strings.Split(input, ",") {
+		if raw == "" || strings.TrimSpace(raw) != raw {
+			return fmt.Errorf("nydusd.erofs_mount_options: invalid option %q", raw)
+		}
+		switch {
+		case raw == "inode_share":
+			if inodeShare {
+				return errors.New("nydusd.erofs_mount_options: duplicate inode_share")
+			}
+			inodeShare = true
+		case raw == "directio" || raw == "nodirectio":
+			if directio != "" && directio != raw {
+				return errors.New("nydusd.erofs_mount_options: conflicting directio/nodirectio")
+			}
+			directio = raw
+		case strings.HasPrefix(raw, "domain_id="):
+			value := strings.TrimPrefix(raw, "domain_id=")
+			if hasDomainID {
+				return errors.New("nydusd.erofs_mount_options: duplicate domain_id")
+			}
+			if value == "" || len(value) > 255 {
+				return errors.New("nydusd.erofs_mount_options: domain_id must be 1..=255 bytes")
+			}
+			for i := 0; i < len(value); i++ {
+				if value[i] == ',' || value[i] < 0x20 || value[i] == 0x7f {
+					return errors.New("nydusd.erofs_mount_options: domain_id contains invalid characters")
+				}
+			}
+			hasDomainID = true
+		default:
+			return fmt.Errorf("nydusd.erofs_mount_options: unsupported or reserved option %q", raw)
+		}
+	}
+	if inodeShare && !hasDomainID {
+		return errors.New("nydusd.erofs_mount_options: inode_share requires domain_id=<id>")
+	}
+	return nil
 }

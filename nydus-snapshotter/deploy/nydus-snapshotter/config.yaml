@@ -86,7 +86,17 @@ installer:
     enable: false
 
 nydusd:
+  # Mount driver: fuse, fileio (the flattened image exported as one file over
+  # FUSE and mounted as file-backed EROFS) or fanotify (multi-device EROFS
+  # served on demand through FAN_PRE_ACCESS pre-content hooks). The last two
+  # mount an in-kernel EROFS and need a supporting kernel: fileio Linux >= 6.12
+  # with CONFIG_EROFS_FS_BACKED_BY_FILE, fanotify Linux >= 6.15.
   driver: fuse
+  # Validated EROFS mount options forwarded by the fileio and fanotify drivers:
+  # inode_share, domain_id=<id>, directio, nodirectio. inode_share requires
+  # domain_id and is a trust boundary (only images sharing a domain share page
+  # cache). Other options are rejected. Ignored by the fuse driver.
+  # erofs_mount_options: inode_share,domain_id=example
   binary: /opt/nydus-snapshotter/bin/current/nydus
   log:
     # Log level of a daemon, one of trace, debug, info, warn or error. A daemon

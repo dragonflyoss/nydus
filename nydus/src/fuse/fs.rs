@@ -205,7 +205,9 @@ impl ErofsFs {
     }
 
     fn should_hide_xattr(ino: u64, entry: &XattrEntry) -> bool {
-        (ino == FUSE_ROOT_ID && entry.is_nydus()) || entry.is_nydus_merge()
+        (ino == FUSE_ROOT_ID && entry.is_nydus())
+            || entry.is_nydus_merge()
+            || entry.is_erofs_fingerprint()
     }
 }
 

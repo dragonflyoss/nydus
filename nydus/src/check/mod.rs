@@ -5,21 +5,24 @@
 
 use memmap2::Mmap;
 use nydus_core::reader::RawBlobInfo;
-use nydus_core::ErofsReader;
+use nydus_core::{CacheOptions, ErofsReader, Metrics};
 use nydus_error::{Context, Error, Result};
 use nydus_format::blob::{BlobFooter, BlobMetadata, BlobMetadataCompressor};
 use nydus_format::erofs::{
     ErofsInode, ErofsSuperblock, ZErofsCompressor, ZErofsLclusterIndex, EROFS_BLOB_ID_SIZE,
-    EROFS_BLOCK_SIZE, EROFS_FT_BLKDEV, EROFS_FT_CHRDEV, EROFS_FT_DIR, EROFS_FT_FIFO,
-    EROFS_FT_REG_FILE, EROFS_FT_SOCK, EROFS_FT_SYMLINK, EROFS_INODE_CHUNK_BASED,
-    EROFS_INODE_COMPRESSED_FULL, EROFS_INODE_FLAT_INLINE, EROFS_INODE_FLAT_PLAIN, EROFS_NULL_ADDR,
-    EROFS_SLOTSIZE, Z_EROFS_ADVISE_FRAGMENT_PCLUSTER, Z_EROFS_LCLUSTER_INDEX_SIZE,
-    Z_EROFS_LCLUSTER_TYPE_HEAD1, Z_EROFS_LCLUSTER_TYPE_NONHEAD, Z_EROFS_MAP_HEADER_SIZE,
+    EROFS_BLOCK_SIZE, EROFS_FEATURE_COMPAT_ISHARE_XATTRS, EROFS_FEATURE_INCOMPAT_XATTR_PREFIXES,
+    EROFS_FT_BLKDEV, EROFS_FT_CHRDEV, EROFS_FT_DIR, EROFS_FT_FIFO, EROFS_FT_REG_FILE,
+    EROFS_FT_SOCK, EROFS_FT_SYMLINK, EROFS_INODE_CHUNK_BASED, EROFS_INODE_COMPRESSED_FULL,
+    EROFS_INODE_FLAT_INLINE, EROFS_INODE_FLAT_PLAIN, EROFS_NULL_ADDR, EROFS_SLOTSIZE,
+    Z_EROFS_ADVISE_FRAGMENT_PCLUSTER, Z_EROFS_LCLUSTER_INDEX_SIZE, Z_EROFS_LCLUSTER_TYPE_HEAD1,
+    Z_EROFS_LCLUSTER_TYPE_NONHEAD, Z_EROFS_MAP_HEADER_SIZE,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// What kind of image file is being inspected.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -45,6 +48,9 @@ pub struct CheckReport {
     /// The most blocks the superblock lets an LZ4 pcluster span, for images
     /// declaring LZ4.
     pub lz4_max_pclusterblks: Option<u16>,
+    /// Name of the ishare fingerprint xattr resolved from the superblock prefix
+    /// table, `None` when the image declares no fingerprint prefix.
+    pub fingerprint_name: Option<Vec<u8>>,
 }
 
 /// Implements the verdict of a check report.
@@ -70,6 +76,15 @@ impl CheckReport {
                 stats.z_pclusters_out_of_range
             )));
         }
+        if self.fingerprint_name.is_some()
+            && stats.fingerprint_files != stats.fingerprint_required_files
+        {
+            return Err(Error::InvalidImage(format!(
+                "{} of {} regular file(s) are missing the ishare fingerprint xattr",
+                stats.fingerprint_required_files - stats.fingerprint_files,
+                stats.fingerprint_required_files
+            )));
+        }
 
         // The kernel reads a limit of 0 as one block.
         let Some(limit) = self
@@ -86,6 +101,17 @@ impl CheckReport {
         }
 
         Ok(())
+    }
+
+    /// Share of the tree's regular files carrying the fingerprint xattr, in
+    /// `0.0..=1.0`; `None` when the image declares no fingerprint prefix.
+    pub fn fingerprint_coverage(&self) -> Option<f64> {
+        self.fingerprint_name.as_ref()?;
+        let required = self.stats.fingerprint_required_files;
+        if required == 0 {
+            return Some(1.0);
+        }
+        Some(self.stats.fingerprint_files as f64 / required as f64)
     }
 }
 
@@ -117,6 +143,12 @@ pub struct ImageStats {
     /// Blocks of the largest LZ4 pcluster.
     pub z_lz4_largest_pcluster_blocks: u64,
     pub xattr_entries: u64,
+    /// Regular files in the directory tree that must carry the fingerprint.
+    pub fingerprint_required_files: u64,
+    /// Regular files carrying a well-formed fingerprint xattr.
+    pub fingerprint_files: u64,
+    /// Regular files whose content could not be read to recompute it.
+    pub fingerprint_unverifiable: u64,
     pub hardlink_inodes: u64,
     pub hardlink_paths: u64,
     pub total_chunks: u64,
@@ -295,17 +327,21 @@ pub fn check_image(kind: ImageKind, path: &Path, blob_dir: Option<&Path>) -> Res
         sb.root_nid(),
         epoch,
         0,
+        true,
         &mut visited,
         &mut stats,
         &mut blobs,
     )?;
-    // The packed inode hangs off the superblock, not the tree.
+    // The packed inode hangs off the superblock, not the tree: it is a
+    // synthetic fragment container, not a user file, so it must not count
+    // towards the fingerprint requirement.
     if let Some(packed_nid) = sb.packed_nid() {
         walk_inode(
             &reader,
             packed_nid,
             epoch,
             0,
+            false,
             &mut visited,
             &mut stats,
             &mut blobs,
@@ -319,7 +355,21 @@ pub fn check_image(kind: ImageKind, path: &Path, blob_dir: Option<&Path>) -> Res
         stats,
         blobs,
         lz4_max_pclusterblks: z_cfgs.and_then(|cfgs| cfgs.lz4_max_pclusterblks),
+        fingerprint_name: fingerprint_name(&reader, sb)?,
     })
+}
+
+/// Resolves the ishare fingerprint xattr name from the superblock prefix table,
+/// `None` when the superblock declares no ishare prefix.
+fn fingerprint_name(reader: &ErofsReader, sb: &ErofsSuperblock) -> Result<Option<Vec<u8>>> {
+    if sb.feature_compat() & EROFS_FEATURE_COMPAT_ISHARE_XATTRS == 0 {
+        return Ok(None);
+    }
+
+    let prefixes = reader
+        .read_xattr_prefixes()
+        .context("failed to read the long xattr prefix table")?;
+    Ok(prefixes.get(sb.ishare_xattr_prefix_id() as usize).cloned())
 }
 
 /// Report an inode whose tail-packed inline data would cross its metadata
@@ -361,11 +411,13 @@ fn check_inline_fit(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_inode(
     reader: &ErofsReader,
     nid: u64,
     epoch: u64,
     depth: u32,
+    in_tree: bool,
     visited: &mut HashSet<u64>,
     stats: &mut ImageStats,
     blobs: &mut BTreeMap<u16, BlobSummary>,
@@ -381,7 +433,19 @@ fn walk_inode(
 
     stats.visited_inodes += 1;
     stats.max_depth = stats.max_depth.max(depth);
-    stats.xattr_entries += reader.read_xattrs(nid, &inode)?.len() as u64;
+    let xattrs = reader.read_xattrs(nid, &inode)?;
+    stats.xattr_entries += xattrs.len() as u64;
+    // Empty files share no data pages, so they carry no fingerprint and are
+    // not required to.
+    if in_tree && file_type == EROFS_FT_REG_FILE && inode.size() > 0 {
+        stats.fingerprint_required_files += 1;
+        if xattrs
+            .iter()
+            .any(|entry| entry.fingerprint_digest().is_some())
+        {
+            stats.fingerprint_files += 1;
+        }
+    }
     if file_type != EROFS_FT_DIR && inode.nlink() > 1 {
         stats.hardlink_inodes += 1;
         stats.hardlink_paths += inode.nlink() as u64;
@@ -398,7 +462,16 @@ fn walk_inode(
                     continue;
                 }
                 stats.directory_entries += 1;
-                walk_inode(reader, entry.nid, epoch, depth + 1, visited, stats, blobs)?;
+                walk_inode(
+                    reader,
+                    entry.nid,
+                    epoch,
+                    depth + 1,
+                    in_tree,
+                    visited,
+                    stats,
+                    blobs,
+                )?;
             }
         }
         EROFS_FT_REG_FILE => {
@@ -748,6 +821,178 @@ fn blob_metadata_summary_from_bytes(data: &[u8]) -> Result<BlobMetadataSummary> 
             0
         },
     })
+}
+
+/// SHA-256 sink streaming file data through `write_file_data_to`.
+struct Sha256Writer(Sha256);
+
+impl Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Verifies the ishare fingerprint contract of `report`: the superblock
+/// declares the prefix table and the ishare prefix id, and every regular file
+/// of the tree carries a 32-byte fingerprint xattr. For a full blob the
+/// fingerprint is also recomputed from the file's plaintext data and compared;
+/// a standalone bootstrap carries no data, so its files are counted as
+/// unverifiable instead.
+pub fn verify_fingerprints(kind: ImageKind, path: &Path, report: &mut CheckReport) -> Result<()> {
+    let sb = &report.superblock;
+    if sb.feature_compat() & EROFS_FEATURE_COMPAT_ISHARE_XATTRS == 0 {
+        return Err(Error::InvalidImage(
+            "superblock does not declare the ishare fingerprint xattr prefix (COMPAT_ISHARE_XATTRS)"
+                .to_string(),
+        ));
+    }
+    if sb.feature_incompat() & EROFS_FEATURE_INCOMPAT_XATTR_PREFIXES == 0 {
+        return Err(Error::InvalidImage(
+            "superblock does not declare the long xattr prefix table (INCOMPAT_XATTR_PREFIXES)"
+                .to_string(),
+        ));
+    }
+    if sb.xattr_prefix_count() == 0 {
+        return Err(Error::InvalidImage(
+            "superblock has no long xattr prefix table entries".to_string(),
+        ));
+    }
+    if sb.ishare_xattr_prefix_id() >= sb.xattr_prefix_count() {
+        return Err(Error::InvalidImage(format!(
+            "ishare xattr prefix id {} is out of range (prefix count {})",
+            sb.ishare_xattr_prefix_id(),
+            sb.xattr_prefix_count()
+        )));
+    }
+
+    let stats = &report.stats;
+    if stats.fingerprint_files != stats.fingerprint_required_files {
+        return Err(Error::InvalidImage(format!(
+            "{} of {} regular file(s) are missing the ishare fingerprint xattr",
+            stats.fingerprint_required_files - stats.fingerprint_files,
+            stats.fingerprint_required_files
+        )));
+    }
+
+    if kind == ImageKind::Bootstrap {
+        report.stats.fingerprint_unverifiable = stats.fingerprint_required_files;
+        return Ok(());
+    }
+
+    verify_blob_fingerprints(path)
+}
+
+/// Recomputes the SHA-256 of every regular file of a self-contained full blob
+/// and compares it with the stored fingerprint xattr.
+fn verify_blob_fingerprints(path: &Path) -> Result<()> {
+    let reader = ErofsReader::open_blob(
+        path,
+        None,
+        None,
+        Arc::new(Metrics::new()),
+        CacheOptions::default(),
+    )
+    .with_context(|| format!("failed to open nydus blob: {}", path.display()))?;
+
+    let mut components: Vec<Vec<u8>> = Vec::new();
+    let mut visited = HashSet::new();
+    verify_blob_inode(
+        &reader,
+        reader.superblock().root_nid(),
+        &mut components,
+        &mut visited,
+    )
+}
+
+/// Recursively verifies the fingerprints of the regular files under `nid`.
+fn verify_blob_inode(
+    reader: &ErofsReader,
+    nid: u64,
+    components: &mut Vec<Vec<u8>>,
+    visited: &mut HashSet<u64>,
+) -> Result<()> {
+    if !visited.insert(nid) {
+        return Ok(());
+    }
+
+    let inode = reader
+        .inode(nid)
+        .with_context(|| format!("failed to read inode: {nid}"))?;
+    let display_path = || {
+        components
+            .iter()
+            .map(|component| String::from_utf8_lossy(component).into_owned())
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+
+    match inode.file_type() {
+        EROFS_FT_DIR => {
+            for entry in reader
+                .read_dir(nid, &inode)
+                .with_context(|| format!("failed to read directory inode: {nid}"))?
+            {
+                if entry.name == b"." || entry.name == b".." {
+                    continue;
+                }
+                components.push(entry.name);
+                verify_blob_inode(reader, entry.nid, components, visited)?;
+                components.pop();
+            }
+        }
+        EROFS_FT_REG_FILE if inode.size() == 0 => {}
+        EROFS_FT_REG_FILE => {
+            let xattrs = reader
+                .read_xattrs(nid, &inode)
+                .with_context(|| format!("failed to read xattrs of nid {nid}"))?;
+            let fingerprint = xattrs
+                .iter()
+                .find_map(|entry| entry.fingerprint_digest())
+                .ok_or_else(|| {
+                    Error::InvalidImage(format!(
+                        "file {} (nid {nid}) is missing the fingerprint xattr",
+                        display_path()
+                    ))
+                })?;
+
+            let size = inode.size();
+            let mut writer = Sha256Writer(Sha256::new());
+            let mut offset = 0u64;
+            while offset < size {
+                let len = (size - offset).min(1 << 20) as u32;
+                let read = reader
+                    .write_file_data_to(nid, &inode, offset, len, &mut writer)
+                    .with_context(|| {
+                        format!(
+                            "failed to read data of file {} (nid {nid}) at offset {offset}",
+                            display_path()
+                        )
+                    })?;
+                if read == 0 {
+                    return Err(Error::InvalidImage(format!(
+                        "short read of file {} (nid {nid}) at offset {offset}",
+                        display_path()
+                    )));
+                }
+                offset += read as u64;
+            }
+
+            if writer.0.finalize().as_slice() != fingerprint {
+                return Err(Error::InvalidImage(format!(
+                    "fingerprint mismatch for file {} (nid {nid})",
+                    display_path()
+                )));
+            }
+        }
+        _ => {}
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,7 +1,8 @@
 use clap::Parser;
 use nydus::error::{Context, Error, Result};
 use nydus::fanotify::{deny_queued_events, mount_erofs, FanotifyCore, FanotifyService, FetchPool};
-use nydus::mount::unmount;
+use nydus::mount::{unmount, ErofsMountOptions};
+use nydus::sdnotify;
 use nydus::signal;
 use nydus_config::{BackendConfig, Config};
 use nydus_telemetry::logging::init_tracing;
@@ -47,6 +48,29 @@ pub struct FanotifyCommand {
     fetch_concurrency: NonZeroUsize,
 
     #[arg(
+        long,
+        default_value_t = false,
+        env = "NYDUS_FANOTIFY_DIRECT_IO",
+        help = "Opt in to mounting the EROFS bootstrap with 'directio' so the blob cache files' page cache stays empty; off by default because it trades cold-read latency for memory. Can also be set with --erofs-mount-options directio/nodirectio",
+        action = clap::ArgAction::Set
+    )]
+    direct_io: bool,
+
+    #[arg(
+        long,
+        env = "NYDUS_FANOTIFY_EROFS_MOUNT_OPTIONS",
+        help = "Comma-separated EROFS mount options validated and forwarded to the kernel: inode_share, domain_id=<id>, directio, nodirectio. inode_share requires domain_id. All other options are rejected"
+    )]
+    erofs_mount_options: Option<String>,
+
+    #[arg(
+        long,
+        env = "NYDUS_FANOTIFY_APISERVER",
+        help = "Specify the address to serve the daemon API over a Unix socket, e.g. `unix:///run/nydus/api.sock` (`/healthy`, `/metrics`, `/trace`, `/api/v1/*`)"
+    )]
+    apiserver: Option<String>,
+
+    #[arg(
         short = 'l',
         long,
         default_value = "info",
@@ -75,6 +99,9 @@ pub struct FanotifyCommand {
         long,
         hide = true,
         default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true",
         env = "NYDUS_FANOTIFY_CONSOLE",
         help = "Specify whether to print log"
     )]
@@ -147,6 +174,11 @@ impl FanotifyCommand {
     /// again on shutdown before releasing the fanotify group fd.
     fn run(&self, signals: signal::Signals, config: Config) -> Result<()> {
         raise_nofile_limit();
+        let erofs_options = ErofsMountOptions::parse(self.erofs_mount_options.as_deref())?;
+        let mut sdnotify = sdnotify::Client::from_env();
+        if let Some(client) = &mut sdnotify {
+            client.start()?;
+        }
 
         // Build the tokio runtime a registry backend runs on, after the signals are registered.
         let runtime = match &config.backend {
@@ -164,6 +196,22 @@ impl FanotifyCommand {
 
         let service = FanotifyService::new(core.clone())?;
         let device_count = core.devices().len();
+
+        // Bind the API socket before mounting so an invalid or unwritable path
+        // fails without leaving a mount behind; start serving once the mount is
+        // live so `/healthy` never answers early.
+        let mut api_server = match self.apiserver.as_deref() {
+            Some(address) => Some(
+                crate::api_server::ApiServer::new(
+                    address,
+                    core.core().metrics().clone(),
+                    core.core().ondemand_recorder().clone(),
+                    Some(core.core().backend().clone()),
+                )
+                .context("failed to bind apiserver")?,
+            ),
+            None => None,
+        };
 
         // Thread pool for fetch jobs, bounded by --fetch-concurrency.
         let pool = Arc::new(FetchPool::new(self.fetch_concurrency.get())?);
@@ -203,7 +251,13 @@ impl FanotifyCommand {
         );
 
         // Mount the EROFS bootstrap now that the fanotify group is ready.
-        match mount_erofs(&bootstrap, core.devices(), &mountpoint) {
+        match mount_erofs(
+            &bootstrap,
+            core.devices(),
+            &mountpoint,
+            self.direct_io,
+            &erofs_options,
+        ) {
             Ok(()) => info!("mounted file-backed EROFS at {}", mountpoint.display()),
             Err(err) => {
                 warn!("failed to mount file-backed EROFS: {}", err.report());
@@ -216,6 +270,12 @@ impl FanotifyCommand {
                 return Err(err);
             }
         }
+        if let Some(server) = &mut api_server {
+            server.serve().context("failed to start apiserver")?;
+        }
+        if let Some(client) = &sdnotify {
+            client.notify_ready();
+        }
 
         // Wait for the event loop to exit (clean stop or fatal error). It hands back
         // the group fd in both cases, having already denied outstanding events so the
@@ -223,6 +283,10 @@ impl FanotifyCommand {
         let (fan_fd, outcome) = loop_handle
             .join()
             .map_err(|_| Error::Runtime("fanotify event loop thread panicked".to_string()))?;
+
+        if let Some(client) = &sdnotify {
+            client.notify_stopping();
+        }
 
         // Unmount BEFORE dropping the fd: `fanotify_release` fail-opens any residue,
         // and unmounting first ensures those ALLOWs cannot reach a live filesystem.
@@ -247,6 +311,9 @@ impl FanotifyCommand {
             );
         }
         drop(fan_fd);
+        if let Some(server) = api_server {
+            server.shutdown();
+        }
 
         signal_thread.shutdown()?;
 

@@ -1,5 +1,7 @@
 use clap::Parser;
-use nydus::check::{check_image, BlobSummary, CheckReport, ImageKind, ImageStats};
+use nydus::check::{
+    check_image, verify_fingerprints, BlobSummary, CheckReport, ImageKind, ImageStats,
+};
 use nydus::error::{Error, Result};
 use nydus_config::{BackendConfig, Config};
 use nydus_format::erofs::{
@@ -55,6 +57,13 @@ pub struct CheckCommand {
         help = "Output format: table or json"
     )]
     output: String,
+
+    #[arg(
+        long,
+        env = "NYDUS_CHECK_FINGERPRINT",
+        help = "Verify the ishare fingerprint contract: the superblock declares the long xattr prefix table and the ishare prefix id, every regular file carries a 32-byte fingerprint xattr, and, for a full blob, the fingerprint matches the SHA-256 of the file's plaintext content"
+    )]
+    fingerprint: bool,
 }
 
 /// Implement the execute for CheckCommand.
@@ -118,7 +127,11 @@ impl CheckCommand {
     /// Runs the inspection: checks the image, prints the report, and fails
     /// on structural errors or a blob that fails requested verification.
     fn run(&self, kind: ImageKind, path: &Path, blob_dir: Option<&Path>) -> Result<()> {
-        let report = check_image(kind, path, blob_dir)?;
+        let mut report = check_image(kind, path, blob_dir)?;
+
+        if self.fingerprint {
+            verify_fingerprints(kind, path, &mut report)?;
+        }
 
         if self.output == "json" {
             print_json_report(kind, path, &report)?;
@@ -126,6 +139,9 @@ impl CheckCommand {
             print_header(kind, path, &report)?;
             print_superblock(&report.superblock)?;
             print_summary(&report.stats, &report.blobs)?;
+            if self.fingerprint {
+                print_fingerprint(&report)?;
+            }
             print_blobs(&report.blobs)?;
             print_inline_across_blocks(&report.stats)?;
         }
@@ -504,6 +520,51 @@ fn print_summary(stats: &ImageStats, blobs: &BTreeMap<u16, BlobSummary>) -> Resu
     table.with(Style::blank());
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "Summary")?;
+    writeln!(stdout, "{table}")?;
+    writeln!(stdout)?;
+    Ok(())
+}
+
+/// Prints the ishare fingerprint verdict of `--fingerprint`: the xattr name
+/// resolved from the superblock, the coverage over the tree's regular files,
+/// and how many of them could not be recomputed (a standalone bootstrap).
+fn print_fingerprint(report: &CheckReport) -> Result<()> {
+    #[derive(Debug, Tabled)]
+    #[tabled(rename_all = "UPPERCASE")]
+    struct FingerprintRow {
+        #[tabled(rename = "FINGERPRINT XATTR")]
+        name: String,
+        #[tabled(rename = "FILES WITH FINGERPRINT")]
+        files: String,
+        #[tabled(rename = "FINGERPRINT COVERAGE")]
+        coverage: String,
+        #[tabled(rename = "UNVERIFIABLE FILES")]
+        unverifiable: String,
+    }
+
+    let stats = &report.stats;
+    let name = report
+        .fingerprint_name
+        .as_deref()
+        .map_or_else(|| "(none)".to_string(), printable_bytes);
+    let coverage = report.fingerprint_coverage().map_or_else(
+        || "n/a".to_string(),
+        |ratio| format!("{:.2}%", ratio * 100.0),
+    );
+    let row = FingerprintRow {
+        name,
+        files: format!(
+            "{} / {}",
+            stats.fingerprint_files, stats.fingerprint_required_files
+        ),
+        coverage,
+        unverifiable: stats.fingerprint_unverifiable.to_string(),
+    };
+
+    let mut table = Table::kv(vec![row]);
+    table.with(Style::blank());
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "Fingerprint")?;
     writeln!(stdout, "{table}")?;
     writeln!(stdout)?;
     Ok(())

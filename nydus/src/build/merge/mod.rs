@@ -24,7 +24,10 @@ use nydus_core::build::inode::{
 use nydus_core::{BlobId, ErofsReader};
 use nydus_error::{Context, Error, Result};
 use nydus_format::blob::{BlobFooter, BlobMetadata, BlobMetadataChunkGroupDigest};
-use nydus_format::erofs::{ErofsChunkAddr, ErofsDeviceSlot, EROFS_BLOB_ID_SIZE, EROFS_BLOCK_SIZE};
+use nydus_format::erofs::{
+    ErofsChunkAddr, ErofsDeviceSlot, EROFS_BLOB_ID_SIZE, EROFS_BLOCK_SIZE,
+    EROFS_FEATURE_COMPAT_ISHARE_XATTRS,
+};
 
 use self::layer::MergeLayer;
 use self::tree::MergedNode;
@@ -171,8 +174,10 @@ pub fn merge_image(
         readers.push(reader);
     }
 
+    let ishare_prefix = merged_ishare_prefix(&readers)?;
+
     if is_z {
-        z_erofs::merge_z_image(sources, readers, whiteout_spec, writer)?;
+        z_erofs::merge_z_image(sources, readers, whiteout_spec, ishare_prefix, writer)?;
         return Ok(ChunkDedupStats::default());
     }
 
@@ -242,8 +247,31 @@ pub fn merge_image(
         .epoch(epoch)
         .device_slots(device_table.slots())
         .flattened()
+        .ishare_prefix(ishare_prefix)
         .write_to(writer)?;
     Ok(deduplicator.stats)
+}
+
+/// Whether the merged image keeps the ishare fingerprint prefix table. Every
+/// layer must agree: the merged bootstrap carries a single prefix table for the
+/// xattrs copied from all of them, so a fingerprint layer merged with a plain
+/// one cannot be described by one superblock.
+fn merged_ishare_prefix(readers: &[ErofsReader]) -> Result<bool> {
+    let mut merged: Option<bool> = None;
+    for reader in readers {
+        let declared =
+            reader.superblock().feature_compat() & EROFS_FEATURE_COMPAT_ISHARE_XATTRS != 0;
+        match merged {
+            Some(previous) if previous != declared => {
+                return Err(Error::Unsupported(
+                    "cannot merge layers that disagree on the ishare fingerprint prefix: build them all with --fingerprint, or none".to_string(),
+                ));
+            }
+            _ => merged = Some(declared),
+        }
+    }
+
+    Ok(merged.unwrap_or(false))
 }
 
 /// Rewrites an existing merged bootstrap for `nydus optimize`: appends an
@@ -277,6 +305,10 @@ pub(crate) fn rewrite_bootstrap_with_ondemand_blob(
         .map(|info| (info.blob_index, info.blob_index))
         .collect();
     let z_cfgs = reader.z_compr_cfgs()?;
+    // The rewrite copies the parent's xattrs verbatim, so its ishare prefix
+    // table must be re-declared in the new superblock.
+    let ishare_prefix =
+        reader.superblock().feature_compat() & EROFS_FEATURE_COMPAT_ISHARE_XATTRS != 0;
     let layers = [MergeLayer::new(
         0,
         reader,
@@ -356,12 +388,13 @@ pub(crate) fn rewrite_bootstrap_with_ondemand_blob(
             .ok_or_else(|| Error::Overflow("z device byte range overflow".to_string()))?;
 
         place_z_device_slots(&mut device_slots[blob_infos.len()..], end_bytes)?;
-        fit_z_devices_past_bootstrap(&mut inodes, epoch, &mut device_slots)?;
+        fit_z_devices_past_bootstrap(&mut inodes, epoch, &mut device_slots, ishare_prefix)?;
 
         return BootstrapBuilder::new(&mut inodes)
             .epoch(epoch)
             .device_slots(&device_slots)
             .z_erofs(cfgs, packed_index)
+            .ishare_prefix(ishare_prefix)
             .build();
     }
 
@@ -369,6 +402,7 @@ pub(crate) fn rewrite_bootstrap_with_ondemand_blob(
         .epoch(epoch)
         .device_slots(&device_slots)
         .flattened()
+        .ishare_prefix(ishare_prefix)
         .build()
 }
 

@@ -1,6 +1,8 @@
 use clap::Parser;
 use nydus::error::{Context, Result};
 use nydus::fileio::{image_path, mount_image_file, warm_bootstrap, FileioService, FlatImageFs};
+use nydus::mount::ErofsMountOptions;
+use nydus::sdnotify;
 use nydus::signal;
 use nydus_config::{BackendConfig, Config};
 use nydus_core::flat::{FlatImage, BLOCK_SIZE};
@@ -78,6 +80,14 @@ pub struct FileioCommand {
         help = "Specify the address to serve Prometheus metrics over a Unix socket, e.g. `unix:///run/nydus/api.sock`. The metrics are exposed at `/metrics`"
     )]
     apiserver: Option<String>,
+
+    #[arg(
+        long,
+        env = "NYDUS_FILEIO_EROFS_MOUNT_OPTIONS",
+        help = "Comma-separated EROFS mount options validated and forwarded to the kernel: inode_share, domain_id=<id>, directio, nodirectio. inode_share requires domain_id. All other options are rejected"
+    )]
+    erofs_mount_options: Option<String>,
+
     #[arg(
         short = 'l',
         long,
@@ -107,6 +117,9 @@ pub struct FileioCommand {
         long,
         hide = true,
         default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true",
         env = "NYDUS_FILEIO_CONSOLE",
         help = "Specify whether to print log"
     )]
@@ -139,6 +152,12 @@ impl FileioCommand {
     }
 
     fn run(&self, signals: signal::Signals, config: Config) -> Result<()> {
+        let erofs_options = ErofsMountOptions::parse(self.erofs_mount_options.as_deref())?;
+        let mut sdnotify = sdnotify::Client::from_env();
+        if let Some(client) = &mut sdnotify {
+            client.start()?;
+        }
+
         // Build the tokio runtime a registry backend runs on, after the signals are registered.
         let runtime = match &config.backend {
             BackendConfig::Registry(_) => Some(Runtime::new()?),
@@ -204,7 +223,7 @@ impl FileioCommand {
         }
 
         if let Some(mountpoint) = &self.mountpoint {
-            if let Err(err) = mount_image_file(&image, mountpoint, self.direct_io) {
+            if let Err(err) = mount_image_file(&image, mountpoint, self.direct_io, &erofs_options) {
                 // Nothing is mounted on top, so ending the session here leaves
                 // no stale EROFS mount behind.
                 service.shutdown();
@@ -235,6 +254,10 @@ impl FileioCommand {
             None => None,
         };
 
+        if let Some(client) = &sdnotify {
+            client.notify_ready();
+        }
+
         // The export is served on background threads, so the daemon parks
         // here until the signal thread reports a termination signal.
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
@@ -243,6 +266,9 @@ impl FileioCommand {
         })?;
         let _ = shutdown_rx.recv();
 
+        if let Some(client) = &sdnotify {
+            client.notify_stopping();
+        }
         service.shutdown();
         if let Some(server) = api_server {
             server.shutdown();

@@ -41,6 +41,10 @@ pub struct BootstrapBuilder<'a> {
 
     /// Layout mode determining device placement and optional z_erofs metadata.
     layout: BootstrapLayout<'a>,
+
+    /// Whether to append the long xattr prefix table naming the ishare
+    /// fingerprint xattr, so regular files may carry `trusted.erofs.fingerprint`.
+    ishare_prefix: bool,
 }
 
 /// Layout mode selecting how [`BootstrapBuilder`] places device slots and
@@ -78,7 +82,15 @@ impl<'a> BootstrapBuilder<'a> {
             epoch: 0,
             device_slots: &[],
             layout: BootstrapLayout::Standard { device_ids: None },
+            ishare_prefix: false,
         }
+    }
+
+    /// Appends the long xattr prefix table naming the ishare fingerprint
+    /// xattr, which the fingerprint build writes on every regular file.
+    pub fn ishare_prefix(mut self, enabled: bool) -> Self {
+        self.ishare_prefix = enabled;
+        self
     }
 
     /// Sets the superblock epoch timestamp.
@@ -178,7 +190,14 @@ impl<'a> BootstrapBuilder<'a> {
             head_size,
             metadata_len,
             data_entries,
-        } = size_bootstrap(self.inodes, self.epoch, self.device_slots.len(), z_erofs)?;
+            prefix_table,
+        } = size_bootstrap(
+            self.inodes,
+            self.epoch,
+            self.device_slots.len(),
+            z_erofs,
+            self.ishare_prefix,
+        )?;
         let bootstrap_size = (head_size + metadata_len) as u64;
 
         // z device slots arrive pre-placed (their addresses are baked into the
@@ -193,6 +212,11 @@ impl<'a> BootstrapBuilder<'a> {
             return Err(Error::Overflow("root nid exceeds 16-bit range".to_string()));
         }
         let packed_nid = packed_index.map(|index| self.inodes[index].nid);
+        // The prefix table sits at the tail of the metadata region, so its
+        // superblock offset is head-relative plus metadata-relative.
+        let ishare_prefix = prefix_table
+            .as_ref()
+            .map(|(offset, _)| (head_size + offset) as u64);
         let mut head = vec![0u8; head_size];
         fill_image_head(
             &mut head,
@@ -204,6 +228,7 @@ impl<'a> BootstrapBuilder<'a> {
             &[0u8; EROFS_UUID_SIZE],
             compr_configs,
             packed_nid,
+            ishare_prefix,
         )?;
 
         let mut inode_order: Vec<usize> = (0..self.inodes.len()).collect();
@@ -214,6 +239,7 @@ impl<'a> BootstrapBuilder<'a> {
             metadata_len,
             inode_order,
             data_entries,
+            prefix_table,
         })
     }
 }
@@ -235,11 +261,12 @@ pub fn fit_z_devices_past_bootstrap(
     inodes: &mut [InodeInfo],
     epoch: u64,
     device_slots: &mut [ErofsDeviceSlot],
+    ishare_prefix: bool,
 ) -> Result<u64> {
     let Some(first) = device_slots.first() else {
         return Ok(0);
     };
-    let sizing = size_bootstrap(inodes, epoch, device_slots.len(), true)?;
+    let sizing = size_bootstrap(inodes, epoch, device_slots.len(), true, ishare_prefix)?;
     let bootstrap_size = (sizing.head_size + sizing.metadata_len) as u64;
     let needed =
         bootstrap_size.next_multiple_of(FLATTENED_BLOB_ALIGNMENT) / EROFS_BLOCK_SIZE as u64;
@@ -360,6 +387,9 @@ struct Sizing {
     /// Data-region entries in allocation (= write) order, as (inode index,
     /// byte offset in the metadata region).
     data_entries: Vec<(usize, usize)>,
+
+    /// Plain long xattr prefix table: its metadata-relative offset and bytes.
+    prefix_table: Option<(usize, Vec<u8>)>,
 }
 
 /// Lays out the bootstrap without writing it: identical allocation order to
@@ -369,6 +399,7 @@ fn size_bootstrap(
     epoch: u64,
     device_count: usize,
     z_erofs: bool,
+    ishare_prefix: bool,
 ) -> Result<Sizing> {
     if inodes.is_empty() {
         return Err(Error::InvalidParameter(
@@ -415,11 +446,22 @@ fn size_bootstrap(
         data_entries.push((index, data_offset));
     }
 
-    let metadata_len = layout.pad_to_block();
+    let mut metadata_len = layout.pad_to_block();
+    // The plain long xattr prefix table is a single tiny record appended to the
+    // metadata region; the metadata region stays block padded.
+    let prefix_table = if ishare_prefix {
+        let table = nydus_format::erofs::fingerprint_prefix_record();
+        let offset = metadata_len;
+        metadata_len = (metadata_len + table.len()).next_multiple_of(EROFS_BLOCK_SIZE as usize);
+        Some((offset, table))
+    } else {
+        None
+    };
     Ok(Sizing {
         head_size,
         metadata_len,
         data_entries,
+        prefix_table,
     })
 }
 
@@ -436,6 +478,9 @@ struct PreparedBootstrap {
 
     /// Data-region entries in write order as `(inode_index, metadata_offset)`.
     data_entries: Vec<(usize, usize)>,
+
+    /// Plain long xattr prefix table: metadata-relative offset and bytes.
+    prefix_table: Option<(usize, Vec<u8>)>,
 }
 
 /// Implements metadata serialization for a prepared bootstrap.
@@ -481,6 +526,15 @@ impl PreparedBootstrap {
                 }
                 _ => unreachable!("data_entries only holds directories and long symlinks"),
             }
+        }
+
+        if let Some((offset, table)) = &self.prefix_table {
+            debug_assert!(*offset >= cursor);
+            write_zeros(writer, *offset - cursor)?;
+            writer
+                .write_all(table)
+                .context("failed to write the xattr prefix table")?;
+            cursor = *offset + table.len();
         }
 
         debug_assert!(self.metadata_len >= cursor);
@@ -734,8 +788,10 @@ mod tests {
     };
     use crate::ErofsReader;
     use nydus_format::erofs::{
-        ErofsInode, XattrEntry, EROFS_FT_SYMLINK, EROFS_INODE_COMPACT_SIZE,
-        EROFS_INODE_EXTENDED_SIZE, EROFS_INODE_FLAT_INLINE, EROFS_INODE_FLAT_PLAIN, EROFS_SLOTSIZE,
+        ErofsInode, ErofsSuperblock, XattrEntry, EROFS_FEATURE_COMPAT_ISHARE_XATTRS,
+        EROFS_FEATURE_COMPAT_PLAIN_XATTR_PFX, EROFS_FEATURE_INCOMPAT_XATTR_PREFIXES,
+        EROFS_FT_SYMLINK, EROFS_INODE_COMPACT_SIZE, EROFS_INODE_EXTENDED_SIZE,
+        EROFS_INODE_FLAT_INLINE, EROFS_INODE_FLAT_PLAIN, EROFS_SLOTSIZE, EROFS_SUPER_OFFSET,
         EROFS_XATTR_INDEX_USER,
     };
     use std::collections::HashSet;
@@ -850,6 +906,46 @@ mod tests {
             reader.read_symlink(inodes[1].nid, &parsed).unwrap(),
             *target
         );
+    }
+
+    #[test]
+    fn ishare_prefix_appends_the_prefix_table_and_superblock_fields() {
+        let mut inodes = symlink_tree(8, false, 0, Vec::new());
+        let with_prefix = BootstrapBuilder::new(&mut inodes)
+            .ishare_prefix(true)
+            .build()
+            .unwrap();
+        let sb = ErofsSuperblock::from_bytes(&with_prefix[EROFS_SUPER_OFFSET as usize..]).unwrap();
+        assert_ne!(sb.feature_compat() & EROFS_FEATURE_COMPAT_ISHARE_XATTRS, 0);
+        assert_ne!(
+            sb.feature_compat() & EROFS_FEATURE_COMPAT_PLAIN_XATTR_PFX,
+            0
+        );
+        assert_ne!(
+            sb.feature_incompat() & EROFS_FEATURE_INCOMPAT_XATTR_PREFIXES,
+            0
+        );
+        assert_eq!(sb.xattr_prefix_count(), 1);
+        assert_eq!(
+            sb.ishare_xattr_prefix_id(),
+            nydus_format::erofs::EROFS_FINGERPRINT_XATTR_PREFIX_ID
+        );
+        let table = nydus_format::erofs::fingerprint_prefix_record();
+        let start = sb.xattr_prefix_start() as usize;
+        assert_eq!(&with_prefix[start..start + table.len()], table.as_slice());
+
+        // Without the flag nothing about the prefix table is declared, and the
+        // bootstrap stays one metadata block shorter.
+        let mut plain_inodes = symlink_tree(8, false, 0, Vec::new());
+        let plain = BootstrapBuilder::new(&mut plain_inodes).build().unwrap();
+        let sb = ErofsSuperblock::from_bytes(&plain[EROFS_SUPER_OFFSET as usize..]).unwrap();
+        assert_eq!(sb.feature_compat() & EROFS_FEATURE_COMPAT_ISHARE_XATTRS, 0);
+        assert_eq!(
+            sb.feature_incompat() & EROFS_FEATURE_INCOMPAT_XATTR_PREFIXES,
+            0
+        );
+        assert_eq!(sb.xattr_prefix_count(), 0);
+        assert_eq!(with_prefix.len(), plain.len() + EROFS_BLOCK_SIZE as usize);
     }
 
     #[test]

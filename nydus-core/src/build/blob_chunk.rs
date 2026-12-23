@@ -167,6 +167,13 @@ pub struct BlobWriter<W> {
     z_packed: Option<ZPackedStream>,
     // Worker count of the compression pools; `None` keeps each pool's default.
     threads: Option<NonZeroUsize>,
+    // Whether the plaintext of every file written is SHA-256 hashed, so the
+    // build can attach the EROFS ishare fingerprint xattr.
+    fingerprinting: bool,
+    // Hasher of the file being written right now (see `begin_fingerprint`).
+    fingerprint_hasher: Option<Sha256>,
+    // Digest of the last file written, taken by `take_last_fingerprint`.
+    last_fingerprint: Option<[u8; 32]>,
 }
 
 /// A chunk group under construction: the chunks packed so far, their
@@ -1109,6 +1116,9 @@ impl<W: Write> BlobWriter<W> {
             z_frag_threshold: 0,
             z_packed: None,
             threads: None,
+            fingerprinting: false,
+            fingerprint_hasher: None,
+            last_fingerprint: None,
         };
         match layout {
             BlobLayout::ChunkGroups {
@@ -1220,6 +1230,8 @@ impl<W: Write> BlobWriter<W> {
     /// segment that results) and returns its inode tail: just the 8-byte
     /// fragment header (offset | flag), no lcluster indexes.
     fn write_reader_fragment(&mut self, reader: &mut dyn Read, file_size: u64) -> Result<ZFileRef> {
+        // The hasher is moved out so the packed stream can be borrowed mutably.
+        let mut hasher = self.fingerprint_hasher.take();
         let packed = self
             .z_packed
             .as_mut()
@@ -1234,9 +1246,15 @@ impl<W: Write> BlobWriter<W> {
         packed.buf.resize(start + file_size as usize, 0);
         if let Err(error) = reader.read_exact(&mut packed.buf[start..]) {
             packed.buf.truncate(start);
+            self.fingerprint_hasher = hasher;
             return Err(error).context("failed to read source data");
         }
+        if let Some(hasher) = &mut hasher {
+            hasher.update(&packed.buf[start..start + file_size as usize]);
+        }
         packed.size += file_size;
+        self.fingerprint_hasher = hasher;
+        self.finish_fingerprint();
         // Committing may land packed segments, so the stream stays in place
         // while full segments are submitted.
         loop {
@@ -1309,6 +1327,7 @@ impl<W: Write> BlobWriter<W> {
     /// once the blob is finished. Files up to the fragment threshold are
     /// packed instead (see [`Self::write_reader_fragment`]).
     pub fn write_reader_z(&mut self, reader: &mut dyn Read, file_size: u64) -> Result<ZFileRef> {
+        self.begin_fingerprint();
         if self.z_frag_threshold != 0 && file_size > 0 && file_size <= self.z_frag_threshold {
             return self.write_reader_fragment(reader, file_size);
         }
@@ -1340,6 +1359,7 @@ impl<W: Write> BlobWriter<W> {
             reader
                 .read_exact(&mut src)
                 .context("failed to read source data")?;
+            self.hash_fingerprint(&src);
             left -= len as u64;
             self.z_submit(
                 src,
@@ -1349,6 +1369,7 @@ impl<W: Write> BlobWriter<W> {
             )?;
             first = false;
         }
+        self.finish_fingerprint();
         Ok(handle)
     }
 
@@ -1755,6 +1776,43 @@ impl<W: Write> BlobWriter<W> {
             .with_context(|| format!("failed to chunk source file: {}", path.display()))
     }
 
+    /// Enables per-file SHA-256 hashing of the plaintext written through this
+    /// writer, so a build can attach the EROFS ishare fingerprint xattr
+    /// (`trusted.erofs.fingerprint`). The digest covers exactly the bytes read
+    /// for the file, whether they end up chunked, compressed into pclusters or
+    /// packed as a fragment.
+    pub fn enable_fingerprinting(&mut self, enabled: bool) {
+        self.fingerprinting = enabled;
+    }
+
+    /// Takes the SHA-256 of the last file written, `None` when fingerprinting
+    /// is disabled or that file was empty (an empty file shares no data pages
+    /// and carries no fingerprint).
+    pub fn take_last_fingerprint(&mut self) -> Option<[u8; 32]> {
+        self.last_fingerprint.take()
+    }
+
+    /// Starts the per-file fingerprint hasher, clearing the previous digest.
+    fn begin_fingerprint(&mut self) {
+        self.last_fingerprint = None;
+        self.fingerprint_hasher = self.fingerprinting.then(Sha256::new);
+    }
+
+    /// Feeds one file's plaintext bytes to the fingerprint hasher.
+    fn hash_fingerprint(&mut self, data: &[u8]) {
+        if let Some(hasher) = &mut self.fingerprint_hasher {
+            hasher.update(data);
+        }
+    }
+
+    /// Publishes the digest of the file just written.
+    fn finish_fingerprint(&mut self) {
+        self.last_fingerprint = self
+            .fingerprint_hasher
+            .take()
+            .map(|hasher| hasher.finalize().into());
+    }
+
     /// Process exactly `file_size` bytes from `reader` (e.g. a tar entry) in
     /// chunk-sized chunks and append every chunk to the blob device. In
     /// chunk mode the returned block addresses are placeholders until
@@ -1768,6 +1826,7 @@ impl<W: Write> BlobWriter<W> {
             return Ok(Vec::new());
         }
 
+        self.begin_fingerprint();
         let chunk_size = self.file_chunk_size as u64;
         let chunk_count = file_size.div_ceil(chunk_size);
         let mut indexes = Vec::with_capacity(chunk_count.min(1024) as usize);
@@ -1791,6 +1850,7 @@ impl<W: Write> BlobWriter<W> {
                 self.chunk_buf = chunk_buf;
                 return Err(err);
             }
+            self.hash_fingerprint(&chunk_buf[..to_read]);
 
             // A fully-zero chunk (a real filesystem hole reads back as zeros,
             // and so does zero-filled data) is not stored at all: it gets a
@@ -1821,6 +1881,7 @@ impl<W: Write> BlobWriter<W> {
             });
         }
         self.chunk_buf = chunk_buf;
+        self.finish_fingerprint();
 
         Ok(indexes)
     }

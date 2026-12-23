@@ -459,6 +459,11 @@ fn convert_erofs_xattrs(xattrs: Xattrs, mode: u16) -> Vec<XattrEntry> {
         }
 
         if let Ok(entry) = XattrEntry::new(&name, value) {
+            // The fingerprint is recomputed from the layer data, so a value
+            // carried by the input layer is dropped instead of trusted.
+            if entry.is_erofs_fingerprint() {
+                continue;
+            }
             entries.push(entry);
         }
     }
@@ -604,14 +609,18 @@ struct TarLayerState {
     root: TarNode,
     groups: LinkGroups,
     orders: TarOrderTracker,
+    /// Whether to hash every regular file's plaintext content into the ishare
+    /// fingerprint xattr while the tar stream is consumed.
+    fingerprint: bool,
 }
 
 impl TarLayerState {
-    fn new() -> Self {
+    fn new(fingerprint: bool) -> Self {
         Self {
             root: TarNode::root_dir(),
             groups: LinkGroups::default(),
             orders: TarOrderTracker::default(),
+            fingerprint,
         }
     }
 
@@ -706,6 +715,15 @@ impl TarLayerState {
                         chunk_size_bits,
                     }))
                 };
+                // The digest covers exactly the plaintext the blob writer
+                // consumed; an empty file shares no data pages and carries none.
+                if self.fingerprint {
+                    if let Some(digest) = blob_writer.take_last_fingerprint() {
+                        xattrs.retain(|entry| !entry.is_erofs_fingerprint());
+                        xattrs.push(XattrEntry::new_fingerprint(digest));
+                        XattrEntry::sort(&mut xattrs);
+                    }
+                }
 
                 TarNode {
                     mode: 0o100000 | (mode & 0o7777),
@@ -1162,8 +1180,21 @@ pub fn build_tar_layer_tree<W: Write>(
     blob_writer: &mut BlobWriter<W>,
     chunk_size: u32,
 ) -> Result<Vec<InodeInfo>> {
+    build_tar_layer_tree_with_fingerprint(layer, blob_writer, chunk_size, false)
+}
+
+/// Same as [`build_tar_layer_tree`], optionally adding the ishare fingerprint
+/// xattr (`trusted.erofs.fingerprint`) with the SHA-256 of each regular file's
+/// plaintext content while the tar stream is consumed.
+pub fn build_tar_layer_tree_with_fingerprint<W: Write>(
+    layer: &Path,
+    blob_writer: &mut BlobWriter<W>,
+    chunk_size: u32,
+    fingerprint: bool,
+) -> Result<Vec<InodeInfo>> {
     let chunk_size_bits = chunk_size.trailing_zeros();
-    let mut state = TarLayerState::new();
+    blob_writer.enable_fingerprinting(fingerprint);
+    let mut state = TarLayerState::new(fingerprint);
     let reader = open_layer(layer)?;
     tar_normalize::normalize(reader, |member, data| {
         state.apply_member(member, data, blob_writer, chunk_size_bits)
