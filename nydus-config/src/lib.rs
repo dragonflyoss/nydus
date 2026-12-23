@@ -162,6 +162,13 @@ fn default_storage_skip_verify_checksums() -> bool {
     false
 }
 
+/// Returns the default for reading and writing the cache data file with
+/// `O_DIRECT`: off, the cache data file is read and written buffered.
+#[inline]
+fn default_storage_cache_direct_io() -> bool {
+    false
+}
+
 /// Returns the default compressed bytes one on-demand backend read covers,
 /// 2 MiB.
 #[inline]
@@ -589,6 +596,13 @@ pub struct StorageConfig {
     #[serde(default = "default_storage_skip_verify_checksums")]
     pub skip_verify_checksums: bool,
 
+    /// Read and write the cache data file with `O_DIRECT`, `false` by
+    /// default. When enabled, the raw cache bytes are not held a second time
+    /// in the page cache; filesystems without `O_DIRECT` support (e.g. tmpfs)
+    /// fall back to buffered I/O.
+    #[serde(default = "default_storage_cache_direct_io")]
+    pub cache_direct_io: bool,
+
     /// Compressed bytes one on-demand backend read covers: the chunk groups
     /// whose compressed ranges overlap the fetch-size-aligned cell holding the
     /// missed group, trimmed at groups already cached or being fetched.
@@ -605,6 +619,7 @@ impl Default for StorageConfig {
         Self {
             dir: None,
             skip_verify_checksums: default_storage_skip_verify_checksums(),
+            cache_direct_io: default_storage_cache_direct_io(),
             fetch_size: default_storage_fetch_size(),
         }
     }
@@ -1100,6 +1115,16 @@ config:
         let storage: StorageConfig =
             serde_yaml::from_str("dir: /cache\nskip_verify_checksums: true\n").unwrap();
         assert!(storage.skip_verify_checksums);
+    }
+
+    #[test]
+    fn cache_direct_io_defaults_to_off_and_can_be_enabled() {
+        let storage: StorageConfig = serde_yaml::from_str("dir: /cache\n").unwrap();
+        assert!(!storage.cache_direct_io);
+
+        let storage: StorageConfig =
+            serde_yaml::from_str("dir: /cache\ncache_direct_io: true\n").unwrap();
+        assert!(storage.cache_direct_io);
     }
 
     #[test]

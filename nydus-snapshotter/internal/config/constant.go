@@ -118,6 +118,10 @@ const (
 	// on-demand read covers, 2 MiB.
 	DefaultNydusdStorageFetchSize = 2 << 20
 
+	// DefaultNydusdStorageCacheDirectIO is nydus's default for O_DIRECT cache
+	// data file I/O, off.
+	DefaultNydusdStorageCacheDirectIO = false
+
 	// DefaultNydusdPrefetchConcurrentBlobCount is nydus's default number of
 	// blobs prefetched at once.
 	DefaultNydusdPrefetchConcurrentBlobCount = 4
