@@ -680,6 +680,8 @@ root_dir: /var/lib/nydus-snapshotter
 # Transient data on tmpfs: daemon API sockets and rendered configs, which
 # carry credentials.
 runtime_dir: /run/nydus-snapshotter
+# How often the snapshotter and the installer poll the config file for changes.
+watch_interval: 10s
 
 grpc:
   # Unix socket containerd connects to, which also answers gRPC health checks.
@@ -749,8 +751,7 @@ preheat:
 installer:
   # Where the Pod mounts its service account token and CA.
   service_account_path: /var/run/secrets/kubernetes.io/serviceaccount
-  # How often the token and the config are copied to the host and the node
-  # label is checked.
+  # How often the token is copied to the host and the node label is checked.
   sync_interval: 1m
   registries:
     # Install the certs.d of the ConfigMap to registry.config_path on the
