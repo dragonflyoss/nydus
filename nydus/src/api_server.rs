@@ -748,12 +748,12 @@ mod tests {
             ("DELETE", " 405 "),
         ] {
             let mut stream = StdUnixStream::connect(&socket_path).unwrap();
-            write!(
-                stream,
+            // Send in one write: a 405 closes the connection without reading the body.
+            let request = format!(
                 "{method} /api/v1/backend/auth/basic HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
-            )
-            .unwrap();
+            );
+            stream.write_all(request.as_bytes()).unwrap();
             let mut response = String::new();
             stream.read_to_string(&mut response).unwrap();
             assert!(
