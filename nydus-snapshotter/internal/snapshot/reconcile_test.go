@@ -179,6 +179,7 @@ func TestSnapshotter_listImages(t *testing.T) {
 			ctl := gomock.NewController(t)
 			defer ctl.Finish()
 			fileSystem := mocks.NewMockFileSystem(ctl)
+			fileSystem.EXPECT().FetchToken(gomock.Any(), mockImageRef).AnyTimes()
 			tc.mock(fileSystem.EXPECT())
 
 			sn, err := New(t.TempDir(), fileSystem)

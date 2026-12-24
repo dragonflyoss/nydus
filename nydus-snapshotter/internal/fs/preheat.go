@@ -75,14 +75,13 @@ type PreheatCredential struct {
 	BearerToken string
 }
 
-// apply sets the credential on a nydus config.
-func (p *PreheatCredential) apply(cfg *config.NydusConfig) {
+// option returns the nydus config option that sets the credential.
+func (p *PreheatCredential) option() config.NydusConfigOption {
 	if p.BearerToken != "" {
-		cfg.Backend.Config.RegistryToken = p.BearerToken
-		return
+		return config.WithRegistryToken(p.BearerToken)
 	}
 
-	cfg.Backend.Config.Auth = base64.StdEncoding.EncodeToString([]byte(p.Username + ":" + p.Password))
+	return config.WithAuth(base64.StdEncoding.EncodeToString([]byte(p.Username + ":" + p.Password)))
 }
 
 // PreheatBlob is a blob of the image of a preheat.
@@ -377,8 +376,7 @@ func (p *preheater) startJob(ctx context.Context, cfg *config.Config, id daemonI
 	}
 
 	// The credential lives in the saved config from here on.
-	nydusConfig := cfg.NewNydusConfig(endpoint.Addr, ref.Repository, endpoint.SkipVerify, endpoint.CACerts)
-	credential.apply(nydusConfig)
+	nydusConfig := cfg.NewNydusConfig(endpoint.Addr, ref.Repository, endpoint.SkipVerify, endpoint.CACerts, credential.option())
 	if err := nydusConfig.Save(filepath.Join(runtimeDir, "config.yaml")); err != nil {
 		return err
 	}

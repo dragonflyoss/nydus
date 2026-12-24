@@ -95,6 +95,11 @@ type FileSystem interface {
 	// mountpoint.
 	MountImage(ctx context.Context, image *Image) (string, error)
 
+	// FetchToken fetches the registry token of an image being pulled, so its
+	// daemon starts with one. A failure is only logged, as a daemon without a
+	// token fetches its own.
+	FetchToken(ctx context.Context, imageRef string)
+
 	// ReconcileDaemons stops every daemon whose image is no longer used,
 	// cleans up directories of stopped daemons, records daemons that exited
 	// while in use, stops hung daemons past watchdog_timeout, probes active
@@ -132,6 +137,9 @@ type FileSystem interface {
 // exports daemon metrics without a separate state database.
 //
 // # Callers & Entrypoints
+//
+//	snapshotter ──▶ FetchToken(imageRef)
+//	                  └─ resolve registry endpoint + credential ─▶ tokenCache.Fetch
 //
 //	snapshotter ──▶ MountImage(image)
 //	                  ├─ lock(chainID)
@@ -240,6 +248,9 @@ type fileSystem struct {
 	// checks while still synchronized by daemonLocker.
 	mountpointCache *cache.Expiring
 
+	// tokenCache keeps the registry tokens daemons start with.
+	tokenCache *registry.TokenCache
+
 	// imageRefs maps chainID to imageRef for Prometheus metric labelling,
 	// populated on MountImage and refreshed/pruned on ReconcileDaemons.
 	imageRefs sync.Map
@@ -294,6 +305,7 @@ func New(ctx context.Context, cfg *config.Config, cg cgroup.Cgroup, keychain key
 		newDaemonClient: nydusd.New,
 		daemonLocker:    kmutex.New(),
 		mountpointCache: cache.NewExpiring(),
+		tokenCache:      registry.NewTokenCache(),
 	}
 	fs.cfg.Store(cfg)
 	fs.preheater = newPreheater(&fs.cfg, cg)

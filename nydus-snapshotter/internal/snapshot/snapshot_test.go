@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"testing/fstest"
+	"testing/synctest"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/core/snapshots/testsuite"
@@ -26,8 +28,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
+	"go.uber.org/mock/gomock"
 
 	nydusfs "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs/mocks"
 	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
 )
 
@@ -370,6 +374,61 @@ func TestSnapshotter_Prepare(t *testing.T) {
 			defer func() { assert.NoError(t, sn.Close()) }()
 
 			tc.expect(t, sn)
+		})
+	}
+}
+
+func TestSnapshotter_PrepareFetchToken(t *testing.T) {
+	tests := []struct {
+		name   string
+		key    string
+		labels map[string]string
+		mock   func(m *mocks.MockFileSystemMockRecorder)
+	}{
+		{
+			name:   "nydus bootstrap layer",
+			key:    mockBootstrapExtractKey,
+			labels: mockBootstrapLabels,
+			mock: func(m *mocks.MockFileSystemMockRecorder) {
+				m.FetchToken(gomock.Any(), mockImageRef).Do(func(ctx context.Context, _ string) {
+					<-time.After(time.Second)
+					assert.NoError(t, ctx.Err())
+				}).Times(1)
+			},
+		},
+		{
+			name:   "oci layer",
+			key:    "k8s.io/1/extract-1 " + mockBlobChainID,
+			labels: map[string]string{labelSnapshotRef: mockBlobChainID, snapshotters.TargetRefLabel: mockImageRef},
+			mock:   func(m *mocks.MockFileSystemMockRecorder) {},
+		},
+		{
+			name:   "container with the labels of a bootstrap",
+			key:    "k8s.io/1/container",
+			labels: mockBootstrapLabels,
+			mock:   func(m *mocks.MockFileSystemMockRecorder) {},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctl := gomock.NewController(t)
+				fileSystem := mocks.NewMockFileSystem(ctl)
+				tc.mock(fileSystem.EXPECT())
+
+				sn, err := New(t.TempDir(), fileSystem)
+				if !assert.NoError(t, err) {
+					t.FailNow()
+				}
+				defer func() { assert.NoError(t, sn.Close()) }()
+
+				ctx, cancel := context.WithCancel(t.Context())
+				_, err = sn.Prepare(ctx, tc.key, "", snapshots.WithLabels(tc.labels))
+				assert.NoError(t, err)
+				cancel()
+				time.Sleep(2 * time.Second)
+			})
 		})
 	}
 }
@@ -917,7 +976,12 @@ func TestSnapshotter_BootstrapPullMetrics(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			sn, err := New(t.TempDir(), nil)
+			ctl := gomock.NewController(t)
+			defer ctl.Finish()
+			fileSystem := mocks.NewMockFileSystem(ctl)
+			fileSystem.EXPECT().FetchToken(gomock.Any(), mockImageRef).AnyTimes()
+
+			sn, err := New(t.TempDir(), fileSystem)
 			if !assert.NoError(t, err) {
 				t.FailNow()
 			}

@@ -182,11 +182,34 @@ type NydusFallbackConfig struct {
 	RateLimit int `yaml:"rate_limit"`
 }
 
+// NydusConfigOption is a functional option for configuring NydusConfig.
+type NydusConfigOption func(n *NydusConfig)
+
+// WithAuth sets the base64 username:password of the registry.
+func WithAuth(auth string) NydusConfigOption {
+	return func(n *NydusConfig) {
+		n.Backend.Config.Auth = auth
+	}
+}
+
+// WithRegistryToken sets the bearer token of the registry.
+func WithRegistryToken(token string) NydusConfigOption {
+	return func(n *NydusConfig) {
+		n.Backend.Config.RegistryToken = token
+	}
+}
+
+// WithPrefetchScope overrides the configured prefetch scope.
+func WithPrefetchScope(scope string) NydusConfigOption {
+	return func(n *NydusConfig) {
+		n.Prefetch.Scope = scope
+	}
+}
+
 // NewNydusConfig returns the nydus config of an image repository at a
-// registry address, with the TLS settings of that address, seeded from the
-// shared snapshotter config. Callers set the credential and the prefetch scope
-// before calling Save.
-func (c *Config) NewNydusConfig(addr, repository string, skipVerify bool, caCerts []string) *NydusConfig {
+// registry address, with the TLS settings of that address and options applied,
+// seeded from the shared snapshotter config.
+func (c *Config) NewNydusConfig(addr, repository string, skipVerify bool, caCerts []string, options ...NydusConfigOption) *NydusConfig {
 	nydus := c.Nydusd.Config
 	nydus.Backend.Type = "registry"
 	nydus.Backend.Config.Addr = addr
@@ -204,6 +227,10 @@ func (c *Config) NewNydusConfig(addr, repository string, skipVerify bool, caCert
 
 	nydus.Storage.Dir = c.CacheDir()
 
+	for _, option := range options {
+		option(&nydus)
+	}
+
 	return &nydus
 }
 
@@ -215,12 +242,12 @@ func (c *Config) NewNydusConfig(addr, repository string, skipVerify bool, caCert
 //	config.yaml nydusd.config ─▶ Parse ─▶ Validate ─▶ validate   (start and reload)
 //	        │
 //	        ▼ NewNydusConfig: copy the template, backend.type = registry, and fill
-//	        ▼ in addr, repository, http.tls; the daemon or preheat adds auth:
+//	        ▼ in addr, repository, http.tls and the options of the daemon or preheat:
 //	                           ghcr.io/team/a         registry.local/b/c
 //	            addr           https://ghcr.io        https://mirror.local, its certs.d server
 //	            repository     team/a                 b/c
 //	            auth           keychain for ghcr.io   keychain for mirror.local
-//	            registry_token set by a preheat with a bearer token only
+//	            registry_token fetched when the image is pulled, or a preheat's bearer token
 //	            http.tls       unset                  ca of certs.d/registry.local/hosts.toml
 //	        │
 //	        ├─▶ <runtime_dir>/nydusd/<chainID>/config.yaml    read by nydusd, not validated

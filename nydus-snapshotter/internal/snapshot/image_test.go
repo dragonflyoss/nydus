@@ -14,8 +14,10 @@ import (
 	"github.com/containerd/containerd/v2/pkg/snapshotters"
 	"github.com/containerd/errdefs"
 	"github.com/stretchr/testify/assert"
+	"go.uber.org/mock/gomock"
 
 	nydusfs "github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs"
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/fs/mocks"
 )
 
 func TestSnapshotter_FindNydusImage(t *testing.T) {
@@ -80,7 +82,12 @@ func TestSnapshotter_FindNydusImage(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			sn, err := New(t.TempDir(), nil)
+			ctl := gomock.NewController(t)
+			defer ctl.Finish()
+			fileSystem := mocks.NewMockFileSystem(ctl)
+			fileSystem.EXPECT().FetchToken(gomock.Any(), mockImageRef).AnyTimes()
+
+			sn, err := New(t.TempDir(), fileSystem)
 			if !assert.NoError(t, err) {
 				t.FailNow()
 			}

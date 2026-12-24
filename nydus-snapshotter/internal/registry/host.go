@@ -7,9 +7,12 @@
 package registry
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -76,6 +79,27 @@ func (e *Endpoint) Host() string {
 	}
 
 	return parsedURL.Host
+}
+
+// httpClient returns an HTTP client with the TLS settings of the endpoint.
+func (e *Endpoint) httpClient() (*http.Client, error) {
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		return nil, fmt.Errorf("load system roots: %w", err)
+	}
+
+	for _, ca := range e.CACerts {
+		data, err := os.ReadFile(ca)
+		if err != nil {
+			return nil, fmt.Errorf("read ca: %w", err)
+		}
+
+		roots.AppendCertsFromPEM(data)
+	}
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{RootCAs: roots, InsecureSkipVerify: e.SkipVerify}
+	return &http.Client{Transport: transport}, nil
 }
 
 // Apply applies the content of a hosts.toml of the host directory dir, and
