@@ -415,17 +415,10 @@ Behaviour:
   an error. An empty entry, as `docker login`
   with a credential store writes, means anonymous access, as containerd's
   `ParseAuth` reads it.
-- When containerd prepares a Nydus Bootstrap Layer, the snapshotter fetches the
-  pull token of the image's repository in the background. A daemon started with
-  that token gets it as `registry_token`, so its first read needs neither the
-  `401` nor the token request, and the daemons of one repository share it. The
-  token stays in memory until 20 s before it expires, the leeway `nydusd` keeps
-  for a token it fetched, keyed by registry address, repository and credential,
-  so no daemon starts with an expired one or one of a rotated credential. A
-  token whose server omits `expires_in` is not kept.
-  Nothing waits for the fetch: a daemon started without a token fetches its own,
-  as it does once the registry refuses the one it was given. The fetch does not
-  go through `nydusd.config.backend.config.http.proxy`.
+- While an image is pulled, the snapshotter fetches its registry token in the
+  background and caches it until 20 s before it expires. Daemons of the same
+  repository start with it as `registry_token`; without one a daemon fetches its
+  own. The fetch does not use `nydusd.config.backend.config.http.proxy`.
 - Until the informer has synced, `Prepare`, `View` and `Mounts` that need a new
   daemon return `errdefs.ErrUnavailable` (fail fast). After the first sync the
   cache survives API-server outages.
@@ -1292,7 +1285,7 @@ nydus-snapshotter/                  module github.com/dragonflyoss/nydus/nydus-s
 │   ├── systemd/                    systemd D-Bus client (systemd.go, unit.go, dbus.go)
 │   ├── nydusd/                     nydus daemon API client
 │   ├── keychain/                   Keychain (keychain.go), keyring, kube_secret and docker config providers
-│   ├── registry/                   image reference, host.go (hosts.toml), token_cache.go (pull tokens)
+│   ├── registry/                   image reference, host.go (hosts.toml), token_cache.go
 │   ├── gc/                         blob cache GC (.gc.lock flock + mtime)
 │   ├── installer/                  host install: installer.go, file.go, kubeconfig.go, version.go, label.go
 │   ├── uninstaller/                the post-delete hook: removes the node label from every node

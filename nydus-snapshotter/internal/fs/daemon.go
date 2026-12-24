@@ -350,7 +350,7 @@ func (f *fileSystem) waitForDaemonReady(ctx context.Context, cfg *config.Config,
 //
 //	certs.d/<host>/hosts.toml ─▶ endpoint (Addr, SkipVerify, CACerts)
 //	keychain                  ─▶ credential
-//	tokenCache                ─▶ token, or none and the daemon fetches its own
+//	tokenCache                ─▶ token, if cached
 //	                                 │
 //	                                 ▼ (written on tmpfs)
 //	<runtime_dir>/nydusd/<chainID>/config.yaml
@@ -366,7 +366,7 @@ func (f *fileSystem) writeDaemonConfig(ctx context.Context, cfg *config.Config, 
 		options = append(options, config.WithPrefetchScope(prefetchScope))
 	}
 
-	// Without a kept token the daemon fetches its own.
+	// Without a cached token the daemon fetches its own.
 	if token, ok := f.tokenCache.Load(endpoint, ref.Repository, credential); ok {
 		options = append(options, config.WithRegistryToken(token))
 	}
@@ -406,9 +406,8 @@ func (f *fileSystem) resolveRegistry(ctx context.Context, cfg *config.Config, re
 	return endpoint, credential, nil
 }
 
-// FetchToken fetches the registry token of an image being pulled, so its
-// daemon starts with one. A failure is only logged, as a daemon without a
-// token fetches its own.
+// FetchToken fetches the registry token of imageRef for its daemon. A failure
+// is only logged, as the daemon then fetches its own.
 func (f *fileSystem) FetchToken(ctx context.Context, imageRef string) {
 	ctx, cancel := context.WithTimeout(ctx, fetchTokenTimeout)
 	defer cancel()

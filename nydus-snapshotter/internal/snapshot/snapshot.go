@@ -384,9 +384,8 @@ func (s *snapshotter) Prepare(ctx context.Context, key, parent string, opts ...s
 		return nil, nil
 	}
 
-	// Fetch the registry token while containerd downloads the Nydus Bootstrap
-	// Layer, which it starts once Prepare returns, so the daemon of the first
-	// container starts with one.
+	// Fetch the registry token in the background, as containerd downloads the
+	// bootstrap only after Prepare returns.
 	if labels(info.Labels).isUnpackKey(key) && labels(info.Labels).isNydusBootstrap() {
 		go s.fileSystem.FetchToken(context.WithoutCancel(ctx), info.Labels[snapshotters.TargetRefLabel])
 	}

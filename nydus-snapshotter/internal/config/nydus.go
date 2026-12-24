@@ -182,7 +182,7 @@ type NydusFallbackConfig struct {
 	RateLimit int `yaml:"rate_limit"`
 }
 
-// NydusConfigOption is a functional option for configuring NydusConfig.
+// NydusConfigOption configures a NydusConfig.
 type NydusConfigOption func(n *NydusConfig)
 
 // WithAuth sets the base64 username:password of the registry.
@@ -247,7 +247,7 @@ func (c *Config) NewNydusConfig(addr, repository string, skipVerify bool, caCert
 //	            addr           https://ghcr.io        https://mirror.local, its certs.d server
 //	            repository     team/a                 b/c
 //	            auth           keychain for ghcr.io   keychain for mirror.local
-//	            registry_token fetched when the image is pulled, or a preheat's bearer token
+//	            registry_token fetched at image pull, or set by a preheat
 //	            http.tls       unset                  ca of certs.d/registry.local/hosts.toml
 //	        │
 //	        ├─▶ <runtime_dir>/nydusd/<chainID>/config.yaml    read by nydusd, not validated

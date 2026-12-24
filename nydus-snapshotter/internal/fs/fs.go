@@ -95,9 +95,8 @@ type FileSystem interface {
 	// mountpoint.
 	MountImage(ctx context.Context, image *Image) (string, error)
 
-	// FetchToken fetches the registry token of an image being pulled, so its
-	// daemon starts with one. A failure is only logged, as a daemon without a
-	// token fetches its own.
+	// FetchToken fetches the registry token of imageRef for its daemon. A failure
+	// is only logged, as the daemon then fetches its own.
 	FetchToken(ctx context.Context, imageRef string)
 
 	// ReconcileDaemons stops every daemon whose image is no longer used,
@@ -248,7 +247,7 @@ type fileSystem struct {
 	// checks while still synchronized by daemonLocker.
 	mountpointCache *cache.Expiring
 
-	// tokenCache keeps the registry tokens daemons start with.
+	// tokenCache caches the registry tokens of daemons.
 	tokenCache *registry.TokenCache
 
 	// imageRefs maps chainID to imageRef for Prometheus metric labelling,

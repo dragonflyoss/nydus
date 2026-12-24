@@ -17,29 +17,22 @@ import (
 	"k8s.io/apimachinery/pkg/util/cache"
 )
 
-// tokenExpiryLeeway is the margin before expiry within which a token counts as
-// expired.
+// tokenExpiryLeeway is how long before expiry a token is dropped.
 const tokenExpiryLeeway = 20 * time.Second
 
-// tokenKey identifies a token by what it was fetched with, so a rotated
-// credential never finds the token of the last.
+// tokenKey identifies a cached token.
 type tokenKey struct {
 	// addr is the registry address.
 	addr string
 
-	// repository is the repository the token pulls from.
+	// repository is the repository to pull.
 	repository string
 
-	// credential is the base64 username:password, "" for anonymous access.
+	// credential is the base64 username:password, empty for anonymous access.
 	credential string
 }
 
-// TokenCache keeps the bearer tokens that pull from registries, so the daemons
-// of one repository share a token.
-//
-//	Fetch ─▶ kept and valid ─▶ nothing to do
-//	      └▶ fetchToken ─▶ keep until the leeway before it expires
-//	Load  ─▶ the kept token, or none
+// TokenCache caches registry tokens, shared by the daemons of a repository.
 type TokenCache struct {
 	// tokens maps tokenKey to its bearer token.
 	tokens *cache.Expiring
@@ -50,8 +43,7 @@ func NewTokenCache() *TokenCache {
 	return &TokenCache{tokens: cache.NewExpiring()}
 }
 
-// Load returns the valid token that pulls repository from endpoint with
-// credential.
+// Load returns the cached token of repository.
 func (t *TokenCache) Load(endpoint *Endpoint, repository, credential string) (string, bool) {
 	token, ok := t.tokens.Get(tokenKey{addr: endpoint.Addr, repository: repository, credential: credential})
 	if !ok {
@@ -61,8 +53,7 @@ func (t *TokenCache) Load(endpoint *Endpoint, repository, credential string) (st
 	return token.(string), true
 }
 
-// Fetch fetches the token that pulls repository from endpoint with credential,
-// unless a valid one is kept.
+// Fetch fetches and caches the token of repository, unless one is cached.
 func (t *TokenCache) Fetch(ctx context.Context, endpoint *Endpoint, repository, credential string) error {
 	if _, ok := t.Load(endpoint, repository, credential); ok {
 		return nil
@@ -77,14 +68,8 @@ func (t *TokenCache) Fetch(ctx context.Context, endpoint *Endpoint, repository, 
 	return nil
 }
 
-// fetchToken returns a bearer token that pulls repository from endpoint with
-// credential, the base64 username:password or "" for anonymous access, and how
-// long it is valid: until the leeway before it expires, at most half its
-// lifetime, as nydusd does with a token it fetched. A token whose server omits
-// expires_in counts as expired.
-//
-//	GET <addr>/v2/ ─▶ 401 WWW-Authenticate: Bearer realm="...",service="..."
-//	GET <realm>?service=...&scope=repository:<repository>:pull ─▶ token
+// fetchToken returns the token of repository and how long to cache it, zero or
+// less when the server omits expires_in.
 func (t *TokenCache) fetchToken(ctx context.Context, endpoint *Endpoint, repository, credential string) (string, time.Duration, error) {
 	client, err := endpoint.httpClient()
 	if err != nil {
@@ -125,8 +110,7 @@ func (t *TokenCache) fetchToken(ctx context.Context, endpoint *Endpoint, reposit
 		return "", 0, err
 	}
 
-	// Count from the issue time, as a server may answer with a token it issued
-	// earlier.
+	// The server may return a token it issued earlier.
 	issuedAt := token.IssuedAt
 	if issuedAt.IsZero() {
 		issuedAt = time.Now()
