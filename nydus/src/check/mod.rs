@@ -1229,4 +1229,190 @@ mod tests {
             .save_in(dir);
         (full_blob_id, Sha256::digest(data).into())
     }
+
+    /// Builds a chunked, uncompressed image with fingerprints from a small
+    /// tree: a file, a file in a subdirectory, an empty file and a symlink.
+    fn fingerprinted_image(dir: &Path) -> (Vec<u8>, PathBuf) {
+        use crate::build::{build_image, BuildImageOptions, NativeLayout};
+
+        let source = dir.join("source");
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::write(source.join("file"), b"fingerprint me\n").unwrap();
+        fs::write(source.join("sub").join("nested"), b"nested content\n").unwrap();
+        fs::write(source.join("empty"), b"").unwrap();
+        std::os::unix::fs::symlink("file", source.join("link")).unwrap();
+
+        let options = BuildImageOptions::new(
+            source,
+            EROFS_BLOCK_SIZE,
+            BlobMetadataCompressor::None,
+            HashSet::new(),
+            true,
+        )
+        .unwrap()
+        .with_native(NativeLayout::Plain, 0)
+        .unwrap()
+        .with_fingerprint(true);
+        let mut blob = Vec::new();
+        let layer = build_image(&options, &mut blob).unwrap();
+        let blob_path = dir.join(hex::encode(layer.full_blob_digest));
+        fs::write(&blob_path, &blob).unwrap();
+        (layer.standalone_bootstrap.unwrap(), blob_path)
+    }
+
+    #[test]
+    fn fingerprint_check_reports_the_contract_and_verifies_a_bootstrap() {
+        use nydus_format::erofs::EROFS_FINGERPRINT_XATTR_NAME;
+
+        let dir = tempdir().unwrap();
+        let (bootstrap, _blob) = fingerprinted_image(dir.path());
+        let path = dir.path().join("image.boot");
+        fs::write(&path, &bootstrap).unwrap();
+
+        let mut report = check_image(ImageKind::Bootstrap, &path, None).unwrap();
+        assert_eq!(
+            report.fingerprint_name.as_deref(),
+            Some(EROFS_FINGERPRINT_XATTR_NAME)
+        );
+        // The empty file and the symlink carry none and are not required to.
+        assert_eq!(report.stats.fingerprint_required_files, 2);
+        assert_eq!(report.stats.fingerprint_files, 2);
+        assert_eq!(report.fingerprint_coverage(), Some(1.0));
+        assert!(report.validate().is_ok());
+
+        verify_fingerprints(ImageKind::Bootstrap, &path, &mut report).unwrap();
+        assert_eq!(report.stats.fingerprint_unverifiable, 2);
+    }
+
+    #[test]
+    fn fingerprint_check_verifies_a_full_blob_and_rejects_tampered_data() {
+        let dir = tempdir().unwrap();
+        let (_bootstrap, blob_path) = fingerprinted_image(dir.path());
+
+        let mut report = check_image(ImageKind::Blob, &blob_path, None).unwrap();
+        verify_fingerprints(ImageKind::Blob, &blob_path, &mut report).unwrap();
+        assert_eq!(report.stats.fingerprint_unverifiable, 0);
+
+        // Tampered file data no longer verifies: the blob itself fails to
+        // open, or the recomputed digest differs from the stored one.
+        let mut blob = fs::read(&blob_path).unwrap();
+        let at = blob
+            .windows(b"fingerprint me".len())
+            .position(|window| window == b"fingerprint me")
+            .expect("file data in the blob");
+        blob[at] ^= 1;
+        fs::write(&blob_path, blob).unwrap();
+
+        let mut report = check_image(ImageKind::Blob, &blob_path, None).unwrap();
+        let err = verify_fingerprints(ImageKind::Blob, &blob_path, &mut report)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("fingerprint mismatch") || err.contains("failed to open nydus blob"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn fingerprint_verification_rejects_a_missing_contract() {
+        use crate::build::{build_image, BuildImageOptions};
+        use nydus_format::erofs::{
+            EROFS_FEATURE_COMPAT_ISHARE_XATTRS, EROFS_FEATURE_INCOMPAT_XATTR_PREFIXES,
+        };
+
+        let dir = tempdir().unwrap();
+        let (bootstrap, _blob) = fingerprinted_image(dir.path());
+        let path = dir.path().join("image.boot");
+        fs::write(&path, &bootstrap).unwrap();
+
+        // An image built without fingerprints has no name or coverage to
+        // report and fails the contract at the superblock.
+        let plain = dir.path().join("plain");
+        fs::create_dir(&plain).unwrap();
+        fs::write(plain.join("file"), b"plain").unwrap();
+        let options = BuildImageOptions::new(
+            plain,
+            1 << 20,
+            BlobMetadataCompressor::None,
+            HashSet::new(),
+            true,
+        )
+        .unwrap();
+        let mut blob = Vec::new();
+        let layer = build_image(&options, &mut blob).unwrap();
+        let plain_boot = dir.path().join("plain.boot");
+        fs::write(&plain_boot, layer.standalone_bootstrap.unwrap()).unwrap();
+        let mut report = check_image(ImageKind::Bootstrap, &plain_boot, None).unwrap();
+        assert!(report.fingerprint_name.is_none());
+        assert_eq!(report.fingerprint_coverage(), None);
+        assert!(report.validate().is_ok());
+        let err = verify_fingerprints(ImageKind::Bootstrap, &plain_boot, &mut report)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("COMPAT_ISHARE_XATTRS"), "{err}");
+
+        // The remaining superblock rules, on a fingerprinted report.
+        let check = |mutate: &dyn Fn(&mut ErofsSuperblock)| {
+            let mut report = check_image(ImageKind::Bootstrap, &path, None).unwrap();
+            mutate(&mut report.superblock);
+            verify_fingerprints(ImageKind::Bootstrap, &path, &mut report)
+                .unwrap_err()
+                .to_string()
+        };
+        let err = check(&|sb| {
+            sb.feature_incompat =
+                (sb.feature_incompat() & !EROFS_FEATURE_INCOMPAT_XATTR_PREFIXES).to_le_bytes();
+        });
+        assert!(err.contains("INCOMPAT_XATTR_PREFIXES"), "{err}");
+        let err = check(&|sb| sb.xattr_prefix_count = 0);
+        assert!(err.contains("no long xattr prefix table entries"), "{err}");
+        let err = check(&|sb| sb.ishare_xattr_prefix_id = 9);
+        assert!(err.contains("out of range"), "{err}");
+        let err = check(&|sb| {
+            sb.feature_compat =
+                (sb.feature_compat() & !EROFS_FEATURE_COMPAT_ISHARE_XATTRS).to_le_bytes();
+        });
+        assert!(err.contains("COMPAT_ISHARE_XATTRS"), "{err}");
+    }
+
+    #[test]
+    fn fingerprint_contract_counts_missing_files() {
+        use nydus_format::erofs::EROFS_FINGERPRINT_XATTR_NAME;
+
+        let dir = tempdir().unwrap();
+        let (bootstrap, _blob) = fingerprinted_image(dir.path());
+        let path = dir.path().join("image.boot");
+        fs::write(&path, &bootstrap).unwrap();
+
+        let mut report = check_image(ImageKind::Bootstrap, &path, None).unwrap();
+        report.stats.fingerprint_files -= 1;
+        assert_eq!(report.fingerprint_coverage(), Some(0.5));
+        let err = report.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("missing the ishare fingerprint xattr"),
+            "{err}"
+        );
+        let err = verify_fingerprints(ImageKind::Bootstrap, &path, &mut report)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1 of 2 regular file(s) are missing"), "{err}");
+
+        // An image without the prefix is not held to the requirement.
+        report.fingerprint_name = None;
+        assert!(report.validate().is_ok());
+        report.fingerprint_name = Some(EROFS_FINGERPRINT_XATTR_NAME.to_vec());
+        report.stats.fingerprint_required_files = 0;
+        report.stats.fingerprint_files = 0;
+        assert_eq!(report.fingerprint_coverage(), Some(1.0));
+    }
+
+    #[test]
+    fn sha256_writer_streams_into_the_digest() {
+        let mut writer = Sha256Writer(Sha256::new());
+        writer.write_all(b"ab").unwrap();
+        writer.flush().unwrap();
+        writer.write_all(b"c").unwrap();
+        let got = writer.0.finalize();
+        assert_eq!(got.as_slice(), Sha256::digest(b"abc").as_slice());
+    }
 }
