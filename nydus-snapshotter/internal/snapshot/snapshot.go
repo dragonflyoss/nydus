@@ -28,6 +28,7 @@ import (
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/core/snapshots/storage"
+	"github.com/containerd/containerd/v2/pkg/snapshotters"
 	"github.com/containerd/containerd/v2/plugins/snapshots/overlay/overlayutils"
 	"github.com/containerd/continuity/fs"
 	"github.com/containerd/errdefs"
@@ -381,6 +382,12 @@ func (s *snapshotter) Prepare(ctx context.Context, key, parent string, opts ...s
 
 		metrics.SnapshotOperationDuration.WithLabelValues(metrics.SnapshotOperationPrepare).Observe(float64(time.Since(start).Milliseconds()))
 		return nil, nil
+	}
+
+	// Fetch the registry token in the background, as containerd downloads the
+	// bootstrap only after Prepare returns.
+	if labels(info.Labels).isUnpackKey(key) && labels(info.Labels).isNydusBootstrap() {
+		go s.fileSystem.FetchToken(context.WithoutCancel(ctx), info.Labels[snapshotters.TargetRefLabel])
 	}
 
 	snap, createdInfo, err := s.createSnapshot(ctx, snapshots.KindActive, key, parent, opts)

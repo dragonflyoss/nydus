@@ -106,7 +106,7 @@ func newTestPreheatFS(t *testing.T, cg cgroup.Cgroup) (*fileSystem, *Image) {
 	return f, image
 }
 
-func TestPreheatCredential_apply(t *testing.T) {
+func TestPreheatCredential_option(t *testing.T) {
 	tests := []struct {
 		name       string
 		credential *PreheatCredential
@@ -134,9 +134,7 @@ func TestPreheatCredential_apply(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := &config.NydusConfig{}
-			tc.credential.apply(cfg)
-			tc.expect(t, cfg)
+			tc.expect(t, config.New().NewNydusConfig("https://registry.example.com", "team/app", false, nil, tc.credential.option()))
 		})
 	}
 }

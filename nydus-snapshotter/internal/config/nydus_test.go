@@ -70,10 +70,7 @@ func TestNydusConfig_Save(t *testing.T) {
 					},
 				}
 
-				nydusConfig := cfg.NewNydusConfig(mockRegistryAddr, mockRegistryRepository, true, []string{"/etc/nydus-snapshotter/certs.d/registry.example.com/ca.crt"})
-				nydusConfig.Backend.Config.Auth = "dXNlcjpwYXNz"
-				nydusConfig.Prefetch.Scope = "none"
-				return nydusConfig
+				return cfg.NewNydusConfig(mockRegistryAddr, mockRegistryRepository, true, []string{"/etc/nydus-snapshotter/certs.d/registry.example.com/ca.crt"}, WithAuth("dXNlcjpwYXNz"), WithPrefetchScope("none"))
 			},
 			expect: func(t *testing.T, dir string, written map[string]any, err error) {
 				assert := assert.New(t)
@@ -147,9 +144,7 @@ func TestNydusConfig_Save(t *testing.T) {
 			name: "write bearer token without basic credential",
 			prepare: func(t *testing.T, dir string) *NydusConfig {
 				cfg := New()
-				nydusConfig := cfg.NewNydusConfig(mockRegistryAddr, mockRegistryRepository, false, nil)
-				nydusConfig.Backend.Config.RegistryToken = "token"
-				return nydusConfig
+				return cfg.NewNydusConfig(mockRegistryAddr, mockRegistryRepository, false, nil, WithRegistryToken("token"))
 			},
 			expect: func(t *testing.T, dir string, written map[string]any, err error) {
 				assert := assert.New(t)
@@ -220,8 +215,7 @@ func TestNydusConfig_Load(t *testing.T) {
 			name: "round trip saved config with 0600 mode",
 			setup: func(t *testing.T, dir string) (string, *NydusConfig) {
 				cfg := New()
-				nydusConfig := cfg.NewNydusConfig(mockRegistryAddr, mockRegistryRepository, true, []string{"/etc/ssl/ca.crt"})
-				nydusConfig.Backend.Config.Auth = "YWRtaW46c2VjcmV0"
+				nydusConfig := cfg.NewNydusConfig(mockRegistryAddr, mockRegistryRepository, true, []string{"/etc/ssl/ca.crt"}, WithAuth("YWRtaW46c2VjcmV0"))
 				path := filepath.Join(dir, "config.yaml")
 				if !assert.NoError(t, nydusConfig.Save(path)) {
 					t.FailNow()

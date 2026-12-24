@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -920,6 +922,7 @@ func TestFileSystem_MountImage(t *testing.T) {
 				newDaemonClient: func(string) nydusd.Client { return client },
 				daemonLocker:    kmutex.New(),
 				mountpointCache: cache.NewExpiring(),
+				tokenCache:      registry.NewTokenCache(),
 			}
 			f.cfg.Store(cfg)
 			f.preheater = newPreheater(&f.cfg, f.cgroup)
@@ -1491,6 +1494,7 @@ func TestFileSystem_MountImageReconcileDaemons(t *testing.T) {
 				newDaemonClient: func(string) nydusd.Client { return client },
 				daemonLocker:    kmutex.New(),
 				mountpointCache: cache.NewExpiring(),
+				tokenCache:      registry.NewTokenCache(),
 			}
 			f.cfg.Store(cfg)
 			f.preheater = newPreheater(&f.cfg, f.cgroup)
@@ -1731,8 +1735,9 @@ func TestFileSystem_writeDaemonConfig(t *testing.T) {
 			}
 
 			f := &fileSystem{
-				keychain: keychain,
-				driver:   drivermocks.NewMockDriver(ctl),
+				keychain:   keychain,
+				driver:     drivermocks.NewMockDriver(ctl),
+				tokenCache: registry.NewTokenCache(),
 			}
 
 			ref, err := registry.ParseReference(mockImageRef)
@@ -1754,6 +1759,91 @@ func TestFileSystem_writeDaemonConfig(t *testing.T) {
 			}
 
 			tc.expect(t, d, written, err)
+		})
+	}
+}
+
+func TestFileSystem_FetchToken(t *testing.T) {
+	tests := []struct {
+		name      string
+		challenge string
+		mock      func(m *keychainmocks.MockKeychainMockRecorder)
+		expect    func(t *testing.T, f *fileSystem, repository string, render func(imageRef string) *config.NydusConfig, challenges *atomic.Int32)
+	}{
+		{
+			name:      "daemons of one repository start with one token",
+			challenge: `Bearer realm="%s/token"`,
+			mock: func(m *keychainmocks.MockKeychainMockRecorder) {
+				m.Resolve(gomock.Any(), gomock.Any()).Return(mockCredential, nil).AnyTimes()
+			},
+			expect: func(t *testing.T, f *fileSystem, repository string, render func(imageRef string) *config.NydusConfig, challenges *atomic.Int32) {
+				assert := assert.New(t)
+				f.FetchToken(t.Context(), repository+":v1")
+				f.FetchToken(t.Context(), repository+":v2")
+				assert.Equal(int32(1), challenges.Load())
+
+				assert.Equal("token", render(repository+":v1").Backend.Config.RegistryToken)
+				nydusConfig := render(repository + ":v2")
+				assert.Equal("token", nydusConfig.Backend.Config.RegistryToken)
+				assert.Equal(mockCredential, nydusConfig.Backend.Config.Auth)
+				assert.Empty(render(repository + "/other:v1").Backend.Config.RegistryToken)
+			},
+		},
+		{
+			name:      "registry with basic auth",
+			challenge: `Basic realm="%s"`,
+			mock: func(m *keychainmocks.MockKeychainMockRecorder) {
+				m.Resolve(gomock.Any(), gomock.Any()).Return(mockCredential, nil).Times(2)
+			},
+			expect: func(t *testing.T, f *fileSystem, repository string, render func(imageRef string) *config.NydusConfig, challenges *atomic.Int32) {
+				assert := assert.New(t)
+				f.FetchToken(t.Context(), repository+":v1")
+				assert.Equal(int32(1), challenges.Load())
+				nydusConfig := render(repository + ":v1")
+				assert.Empty(nydusConfig.Backend.Config.RegistryToken)
+				assert.Equal(mockCredential, nydusConfig.Backend.Config.Auth)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctl := gomock.NewController(t)
+			defer ctl.Finish()
+			keychain := keychainmocks.NewMockKeychain(ctl)
+			tc.mock(keychain.EXPECT())
+
+			var challenges atomic.Int32
+			mux := http.NewServeMux()
+			server := httptest.NewServer(mux)
+			defer server.Close()
+			mux.HandleFunc("/v2/", func(w http.ResponseWriter, r *http.Request) {
+				challenges.Add(1)
+				w.Header().Set("WWW-Authenticate", fmt.Sprintf(tc.challenge, server.URL))
+				w.WriteHeader(http.StatusUnauthorized)
+			})
+			mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`{"token":"token","expires_in":7200}`))
+			})
+
+			cfg := config.New()
+			f := &fileSystem{
+				keychain:   keychain,
+				tokenCache: registry.NewTokenCache(),
+			}
+			f.cfg.Store(cfg)
+
+			render := func(imageRef string) *config.NydusConfig {
+				ref, err := registry.ParseReference(imageRef)
+				assert.NoError(t, err)
+				d := &daemon{configPath: filepath.Join(t.TempDir(), "config.yaml")}
+				assert.NoError(t, f.writeDaemonConfig(t.Context(), cfg, d, ref, ""))
+				var nydusConfig config.NydusConfig
+				assert.NoError(t, nydusConfig.Load(d.configPath))
+				return &nydusConfig
+			}
+
+			tc.expect(t, f, server.Listener.Addr().String()+"/team/app", render, &challenges)
 		})
 	}
 }

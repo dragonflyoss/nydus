@@ -195,6 +195,7 @@ func TestSnapshotter_Mounts(t *testing.T) {
 			}
 			defer func() { assert.NoError(t, sn.Close()) }()
 			if tc.labels != nil {
+				fileSystem.EXPECT().FetchToken(gomock.Any(), mockImageRef).AnyTimes()
 				_, err := sn.Prepare(t.Context(), mockBlobExtractKey, "", snapshots.WithLabels(mockBlobLabels))
 				assert.ErrorIs(t, err, errdefs.ErrAlreadyExists)
 				_, err = sn.Prepare(t.Context(), mockBootstrapExtractKey, mockBlobChainID, snapshots.WithLabels(mockBootstrapLabels))

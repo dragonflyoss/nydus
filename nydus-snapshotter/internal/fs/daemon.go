@@ -34,6 +34,9 @@ const (
 	// before MountImage re-checks systemd, mountinfo and /healthy.
 	mountpointCacheTTL = 30 * time.Second
 
+	// fetchTokenTimeout bounds fetching the registry token of an image.
+	fetchTokenTimeout = 10 * time.Second
+
 	// oomScoreAdjust keeps daemons away from the OOM killer, as
 	// containerd.service does.
 	oomScoreAdjust = -999
@@ -347,14 +350,44 @@ func (f *fileSystem) waitForDaemonReady(ctx context.Context, cfg *config.Config,
 //
 //	certs.d/<host>/hosts.toml ─▶ endpoint (Addr, SkipVerify, CACerts)
 //	keychain                  ─▶ credential
+//	tokenCache                ─▶ token, if cached
 //	                                 │
 //	                                 ▼ (written on tmpfs)
 //	<runtime_dir>/nydusd/<chainID>/config.yaml
-//	  ◀─ rendered NydusConfig (Addr, Repository, Auth, TLS, Prefetch)
+//	  ◀─ rendered NydusConfig (Addr, Repository, Auth, RegistryToken, TLS, Prefetch)
 func (f *fileSystem) writeDaemonConfig(ctx context.Context, cfg *config.Config, d *daemon, ref *registry.Reference, prefetchScope string) error {
-	endpoint, err := registry.NewHosts(cfg.Registry.ConfigPath).Resolve(ref.Registry)
+	endpoint, credential, err := f.resolveRegistry(ctx, cfg, ref)
 	if err != nil {
 		return err
+	}
+
+	options := []config.NydusConfigOption{config.WithAuth(credential)}
+	if prefetchScope != "" {
+		options = append(options, config.WithPrefetchScope(prefetchScope))
+	}
+
+	// Without a cached token the daemon fetches its own.
+	if token, ok := f.tokenCache.Load(endpoint, ref.Repository, credential); ok {
+		options = append(options, config.WithRegistryToken(token))
+	}
+
+	nydusConfig := cfg.NewNydusConfig(endpoint.Addr, ref.Repository, endpoint.SkipVerify, endpoint.CACerts, options...)
+	if err := nydusConfig.Save(d.configPath); err != nil {
+		return err
+	}
+
+	if f.credentialSyncer != nil {
+		f.credentialSyncer.storeDaemonReference(d.id, endpoint.Host(), ref.Repository)
+	}
+
+	return nil
+}
+
+// resolveRegistry returns the registry endpoint of ref and the credential for it.
+func (f *fileSystem) resolveRegistry(ctx context.Context, cfg *config.Config, ref *registry.Reference) (*registry.Endpoint, string, error) {
+	endpoint, err := registry.NewHosts(cfg.Registry.ConfigPath).Resolve(ref.Registry)
+	if err != nil {
+		return nil, "", err
 	}
 
 	// Resolve credentials against the endpoint host rather than the original
@@ -367,24 +400,34 @@ func (f *fileSystem) writeDaemonConfig(ctx context.Context, cfg *config.Config, 
 		Repository: ref.Repository,
 	})
 	if err != nil {
-		return fmt.Errorf("resolve credential of %s: %w", ref.Name, err)
+		return nil, "", fmt.Errorf("resolve credential of %s: %w", ref.Name, err)
 	}
 
-	nydusConfig := cfg.NewNydusConfig(endpoint.Addr, ref.Repository, endpoint.SkipVerify, endpoint.CACerts)
-	nydusConfig.Backend.Config.Auth = credential
-	if prefetchScope != "" {
-		nydusConfig.Prefetch.Scope = prefetchScope
+	return endpoint, credential, nil
+}
+
+// FetchToken fetches the registry token of imageRef for its daemon. A failure
+// is only logged, as the daemon then fetches its own.
+func (f *fileSystem) FetchToken(ctx context.Context, imageRef string) {
+	ctx, cancel := context.WithTimeout(ctx, fetchTokenTimeout)
+	defer cancel()
+
+	logger := log.G(ctx).WithField("image", imageRef)
+	ref, err := registry.ParseReference(imageRef)
+	if err != nil {
+		logger.WithError(err).Info("parse image reference")
+		return
 	}
 
-	if err := nydusConfig.Save(d.configPath); err != nil {
-		return err
+	endpoint, credential, err := f.resolveRegistry(ctx, f.cfg.Load(), ref)
+	if err != nil {
+		logger.WithError(err).Info("resolve registry")
+		return
 	}
 
-	if f.credentialSyncer != nil {
-		f.credentialSyncer.storeDaemonReference(d.id, endpoint.Host(), ref.Repository)
+	if err := f.tokenCache.Fetch(ctx, endpoint, ref.Repository, credential); err != nil {
+		logger.WithError(err).Info("fetch registry token")
 	}
-
-	return nil
 }
 
 // newDaemonProcess returns the cgroup.Process spec for starting a daemon.

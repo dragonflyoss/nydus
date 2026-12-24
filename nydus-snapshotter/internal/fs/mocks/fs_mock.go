@@ -43,6 +43,20 @@ func (m *MockFileSystem) EXPECT() *MockFileSystemMockRecorder {
 	return m.recorder
 }
 
+// ApplyConfig mocks base method.
+func (m *MockFileSystem) ApplyConfig(ctx context.Context, cfg *config.Config) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ApplyConfig", ctx, cfg)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ApplyConfig indicates an expected call of ApplyConfig.
+func (mr *MockFileSystemMockRecorder) ApplyConfig(ctx, cfg any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ApplyConfig", reflect.TypeOf((*MockFileSystem)(nil).ApplyConfig), ctx, cfg)
+}
+
 // Close mocks base method.
 func (m *MockFileSystem) Close() {
 	m.ctrl.T.Helper()
@@ -53,6 +67,18 @@ func (m *MockFileSystem) Close() {
 func (mr *MockFileSystemMockRecorder) Close() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Close", reflect.TypeOf((*MockFileSystem)(nil).Close))
+}
+
+// FetchToken mocks base method.
+func (m *MockFileSystem) FetchToken(ctx context.Context, imageRef string) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "FetchToken", ctx, imageRef)
+}
+
+// FetchToken indicates an expected call of FetchToken.
+func (mr *MockFileSystemMockRecorder) FetchToken(ctx, imageRef any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FetchToken", reflect.TypeOf((*MockFileSystem)(nil).FetchToken), ctx, imageRef)
 }
 
 // Gather mocks base method.
@@ -126,20 +152,6 @@ func (m *MockFileSystem) ReconcileDaemons(ctx context.Context, listImages fs.Lis
 func (mr *MockFileSystemMockRecorder) ReconcileDaemons(ctx, listImages any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReconcileDaemons", reflect.TypeOf((*MockFileSystem)(nil).ReconcileDaemons), ctx, listImages)
-}
-
-// ApplyConfig mocks base method.
-func (m *MockFileSystem) ApplyConfig(ctx context.Context, cfg *config.Config) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ApplyConfig", ctx, cfg)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// ApplyConfig indicates an expected call of ApplyConfig.
-func (mr *MockFileSystemMockRecorder) ApplyConfig(ctx, cfg any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ApplyConfig", reflect.TypeOf((*MockFileSystem)(nil).ApplyConfig), ctx, cfg)
 }
 
 // Run mocks base method.
