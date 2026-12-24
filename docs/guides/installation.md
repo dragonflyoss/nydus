@@ -9,7 +9,7 @@ Release tarballs include `nydus` (built with `cli,uffd,fanotify,fileio,dragonfly
 1. Pick a release tag from [GitHub Releases](https://github.com/dragonflyoss/nydus/releases) (or download from the [npmmirror](https://registry.npmmirror.com/binary.html?path=nydus/) mirror) and set your architecture:
 
    ```bash
-   VERSION=v3.0.0
+   VERSION=v3.0.1
    ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
    ```
 
