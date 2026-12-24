@@ -806,6 +806,12 @@ pub fn create_vfs_backend(
         FsBackendType::Rafs => {
             // rafs can be readonly and skip open
             opts.no_open = true;
+            // RAFS is read-only, so the kernel has no writes to cache. With the writeback cache
+            // on, every close() marks the inode's block count stale (fuse_flush), and the next
+            // stat() is a GETATTR round trip instead of a cached reply. A writable overlay over
+            // RAFS (the `overlay` config with `--writable`) still works, with its writes sent to
+            // nydusd as they're made.
+            opts.no_writeback = true;
         }
     };
 
@@ -822,6 +828,17 @@ pub fn create_vfs_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_rafs_vfs_disables_the_writeback_cache() {
+        let rafs = create_vfs_backend(FsBackendType::Rafs, true, false).unwrap();
+        assert!(rafs.options().no_writeback);
+        assert!(rafs.options().no_open);
+        assert!(rafs.options().no_opendir);
+        let passthrough = create_vfs_backend(FsBackendType::PassthroughFs, true, false).unwrap();
+        assert!(!passthrough.options().no_writeback);
+    }
 
     #[test]
     fn test_get_possible_base_paths_returns_two_paths() {
