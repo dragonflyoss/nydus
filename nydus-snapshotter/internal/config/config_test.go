@@ -77,6 +77,7 @@ func TestConfig_Load(t *testing.T) {
 			expect: func(t *testing.T, cfg *Config, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)
+				assert.Equal(5*time.Second, cfg.WatchInterval)
 				assert.Equal("debug", cfg.Log.Level)
 				assert.True(cfg.Keychain.KubeSecret.Enable)
 				assert.Equal("app=cr-credential", cfg.Keychain.KubeSecret.LabelSelector)
@@ -400,6 +401,14 @@ func TestConfig_Validate(t *testing.T) {
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
 				assert.ErrorContains(err, "registry.config_path must be an absolute path")
+			},
+		},
+		{
+			name:   "non-positive watch interval",
+			mutate: func(cfg *Config) { cfg.WatchInterval = 0 },
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, "watch_interval must be positive")
 			},
 		},
 		{
@@ -988,6 +997,16 @@ func TestConfig_NeedsRestart(t *testing.T) {
 			},
 		},
 		{
+			name: "watch interval requires restart",
+			mutate: func(cfg *Config) {
+				cfg.WatchInterval = 5 * time.Second
+			},
+			expect: func(t *testing.T, needsRestart bool) {
+				assert := assert.New(t)
+				assert.True(needsRestart)
+			},
+		},
+		{
 			name: "log level requires restart",
 			mutate: func(cfg *Config) {
 				cfg.Log.Level = "debug"
@@ -1175,6 +1194,33 @@ func TestConfig_Watch(t *testing.T) {
 
 			assert.NoError(os.WriteFile(path, []byte("cgroup:\n  memory_max: \"4GiB\"\n"), 0o644))
 			time.Sleep(15 * time.Second)
+			synctest.Wait()
+			cancel()
+			synctest.Wait()
+
+			if assert.Len(reloaded, 1) {
+				assert.Equal(4*units.GiB, reloaded[0].Cgroup.MemoryMax)
+			}
+		})
+	})
+
+	t.Run("poll on configured watch_interval", func(t *testing.T) {
+		assert := assert.New(t)
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		assert.NoError(os.WriteFile(path, []byte("watch_interval: 3s\ncgroup:\n  memory_max: \"2GiB\"\n"), 0o644))
+		cfg := New()
+		assert.NoError(cfg.Load(path))
+		assert.NoError(os.WriteFile(path, []byte("watch_interval: 3s\ncgroup:\n  memory_max: \"4GiB\"\n"), 0o644))
+
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			var reloaded []*Config
+			go cfg.Watch(ctx, func(_ context.Context, cfg *Config) error {
+				reloaded = append(reloaded, cfg)
+				return nil
+			})
+
+			time.Sleep(4 * time.Second)
 			synctest.Wait()
 			cancel()
 			synctest.Wait()

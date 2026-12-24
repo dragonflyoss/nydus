@@ -1,5 +1,6 @@
 root_dir: /var/lib/nydus-snapshotter
 runtime_dir: /run/nydus-snapshotter
+watch_interval: 5s
 grpc:
   addr: /run/nydus-snapshotter/nydus-snapshotter.sock
 log:

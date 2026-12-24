@@ -31,11 +31,6 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 )
 
-const (
-	// watchInterval is how often Watch polls the config file for changes.
-	watchInterval = 10 * time.Second
-)
-
 // systemdSlicePattern matches valid systemd slice unit names.
 var systemdSlicePattern = regexp.MustCompile(`^[A-Za-z0-9:_.\\]+(-[A-Za-z0-9:_.\\]+)*\.slice$`)
 
@@ -51,6 +46,10 @@ type Config struct {
 	// RuntimeDir is the directory of transient data on tmpfs: daemon API
 	// sockets and rendered configs, named as nydus-config names its own.
 	RuntimeDir string `yaml:"runtime_dir"`
+
+	// WatchInterval is how often the snapshotter and the installer poll the
+	// config file for changes.
+	WatchInterval time.Duration `yaml:"watch_interval"`
 
 	// GRPC is the gRPC server config.
 	GRPC GRPCConfig `yaml:"grpc"`
@@ -225,8 +224,8 @@ type InstallerConfig struct {
 	// and CA.
 	ServiceAccountPath string `yaml:"service_account_path"`
 
-	// SyncInterval is how often the token and the config are copied to the
-	// host and the node label is checked.
+	// SyncInterval is how often the token is copied to the host and the node
+	// label is checked.
 	SyncInterval time.Duration `yaml:"sync_interval"`
 
 	// Registries is the registries config of the installer.
@@ -284,8 +283,9 @@ type NydusdLogConfig struct {
 // New returns a config holding the defaults.
 func New() *Config {
 	return &Config{
-		RootDir:    DefaultRootDir,
-		RuntimeDir: DefaultRuntimeDir,
+		RootDir:       DefaultRootDir,
+		RuntimeDir:    DefaultRuntimeDir,
+		WatchInterval: DefaultWatchInterval,
 		GRPC: GRPCConfig{
 			Addr: DefaultGRPCAddr,
 		},
@@ -409,6 +409,10 @@ func (c *Config) Validate() error {
 
 	if !filepath.IsAbs(c.RuntimeDir) {
 		return fmt.Errorf("runtime_dir must be an absolute path, got %q", c.RuntimeDir)
+	}
+
+	if c.WatchInterval <= 0 {
+		return errors.New("watch_interval must be positive")
 	}
 
 	if !filepath.IsAbs(c.GRPC.Addr) {
@@ -602,7 +606,7 @@ func (c *Config) Watch(ctx context.Context, onChange func(context.Context, *Conf
 		return
 	}
 
-	ticker := time.NewTicker(watchInterval)
+	ticker := time.NewTicker(c.WatchInterval)
 	defer ticker.Stop()
 
 	cfg := c

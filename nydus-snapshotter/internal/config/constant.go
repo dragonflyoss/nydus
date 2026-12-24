@@ -22,6 +22,10 @@ const (
 	// DefaultPath is the default config file path.
 	DefaultPath = "/etc/nydus-snapshotter/config.yaml"
 
+	// DefaultWatchInterval is how often the snapshotter and the installer poll
+	// the config file for changes by default.
+	DefaultWatchInterval = 10 * time.Second
+
 	// DefaultRootDir is the default directory of persistent data: snapshots,
 	// the cache and daemon directories.
 	DefaultRootDir = "/var/lib/nydus-snapshotter"

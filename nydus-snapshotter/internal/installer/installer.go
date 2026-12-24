@@ -155,7 +155,9 @@ func (i *Installer) validate() error {
 //
 //	[4] wait for snapshotter SERVING & containerd plugin ─▶ label node d7y.io/nydus-snapshotter=true
 //
-//	[5] periodic loop (every sync_interval): syncKubeconfig ─▶ syncConfig ─▶ syncNodeLabel
+//	[5] periodic loop:
+//	    every watch_interval: syncConfig
+//	    every sync_interval:  syncKubeconfig ─▶ syncNodeLabel
 func (i *Installer) Run(ctx context.Context) error {
 	// Check the host's systemd before anything is written to the host.
 	if err := i.systemd.Ping(ctx); err != nil {
@@ -189,19 +191,23 @@ func (i *Installer) Run(ctx context.Context) error {
 	}
 
 	log.G(ctx).Info("installed, keeping the config and the credentials in sync")
-	ticker := time.NewTicker(i.cfg.Installer.SyncInterval)
-	defer ticker.Stop()
+	watchTicker := time.NewTicker(i.cfg.WatchInterval)
+	defer watchTicker.Stop()
+
+	syncTicker := time.NewTicker(i.cfg.Installer.SyncInterval)
+	defer syncTicker.Stop()
+
 	for {
 		select {
-		case <-ticker.C:
+		case <-watchTicker.C:
+			if err := i.syncConfig(ctx); err != nil && ctx.Err() == nil {
+				log.G(ctx).WithError(err).Error("sync config")
+			}
+		case <-syncTicker.C:
 			if i.cfg.Keychain.KubeSecret.Enable {
 				if err := i.syncKubeconfig(ctx); err != nil && ctx.Err() == nil {
 					log.G(ctx).WithError(err).Error("sync kubernetes credentials")
 				}
-			}
-
-			if err := i.syncConfig(ctx); err != nil && ctx.Err() == nil {
-				log.G(ctx).WithError(err).Error("sync config")
 			}
 
 			if i.cfg.Installer.NodeLabel.Enable {

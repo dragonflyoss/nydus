@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"testing"
 	"testing/fstest"
+	"testing/synctest"
 	"time"
 
 	"github.com/containerd/errdefs"
@@ -382,6 +383,7 @@ func TestInstaller_Run(t *testing.T) {
 
 			t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
 			t.Setenv("KUBERNETES_SERVICE_PORT", "443")
+			cfg.WatchInterval = 10 * time.Millisecond
 			cfg.Installer.ServiceAccountPath = t.TempDir()
 			cfg.Installer.SyncInterval = 10 * time.Millisecond
 			cfg.Installer.Registries.Enable = true
@@ -403,6 +405,86 @@ func TestInstaller_Run(t *testing.T) {
 			tc.expect(t, i.Run(ctx))
 		})
 	}
+
+	t.Run("sync config on watch interval ahead of sync_interval", func(t *testing.T) {
+		if os.Getuid() != 0 {
+			t.Skip("needs root for a root filesystem of its own")
+		}
+
+		assert := assert.New(t)
+		for _, path := range mockResetPaths {
+			assert.NoError(os.RemoveAll(path))
+		}
+
+		assert.NoError(os.MkdirAll(hostRootMount, 0o755))
+		assert.NoError(os.CopyFS("/", mockImage))
+		assert.NoError(os.CopyFS(unitDir, os.DirFS("../../deploy/systemd")))
+		assert.NoError(os.CopyFS(filepath.Dir(config.DefaultPath), os.DirFS("../../deploy/nydus-snapshotter")))
+		cfg := config.New()
+		assert.NoError(cfg.Load(config.DefaultPath))
+		assert.NoError(os.WriteFile(config.DefaultPath, []byte(mockKubeSecretConfig), 0o644))
+
+		t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+		t.Setenv("KUBERNETES_SERVICE_PORT", "443")
+		cfg.WatchInterval = 5 * time.Second
+		cfg.Installer.ServiceAccountPath = t.TempDir()
+		cfg.Installer.SyncInterval = config.DefaultInstallerSyncInterval
+		cfg.Installer.Registries.Enable = true
+		cfg.Keychain.KubeSecret.Enable = true
+		assert.NoError(os.CopyFS(cfg.Installer.ServiceAccountPath, mockServiceAccount))
+
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctl := gomock.NewController(t)
+			defer ctl.Finish()
+			mockSystemd := mocks.NewMockSystemd(ctl)
+			installed := make(chan struct{})
+			gomock.InOrder(
+				mockSystemd.EXPECT().Ping(gomock.Any()).Return(nil).Times(1),
+				mockSystemd.EXPECT().EnableUnitFiles(gomock.Any(), []string{nydusSnapshotterServiceUnit}).Return(nil).Times(1),
+				mockSystemd.EXPECT().RestartUnit(gomock.Any(), nydusSnapshotterServiceUnit).Do(func(context.Context, string) {
+					close(installed)
+				}).Return(nil).Times(1),
+			)
+
+			i, err := New(cfg, mockSystemd)
+			if !assert.NoError(err) {
+				t.FailNow()
+			}
+
+			errCh := make(chan error, 1)
+			go func() { errCh <- i.Run(ctx) }()
+
+			<-installed
+			synctest.Wait()
+
+			updatedConfig := mockKubeSecretConfig + "cgroup:\n  memory_max: \"4GiB\"\n"
+			assert.NoError(os.WriteFile(config.DefaultPath, []byte(updatedConfig), 0o644))
+			assert.NoError(os.WriteFile(filepath.Join(cfg.Installer.ServiceAccountPath, "token"), []byte("rotated"), 0o600))
+
+			time.Sleep(cfg.WatchInterval + time.Second)
+			synctest.Wait()
+
+			gotConfig, err := os.ReadFile(filepath.Join(hostRootMount, config.DefaultPath))
+			assert.NoError(err)
+			assert.Equal(updatedConfig, string(gotConfig))
+			gotToken, err := os.ReadFile(filepath.Join(hostRootMount, mockHostTokenPath))
+			assert.NoError(err)
+			assert.Equal(mockToken, string(gotToken))
+
+			time.Sleep(config.DefaultInstallerSyncInterval)
+			synctest.Wait()
+
+			gotToken, err = os.ReadFile(filepath.Join(hostRootMount, mockHostTokenPath))
+			assert.NoError(err)
+			assert.Equal("rotated", string(gotToken))
+
+			cancel()
+			synctest.Wait()
+			assert.NoError(<-errCh)
+		})
+	})
 }
 
 func TestInstaller_install(t *testing.T) {
