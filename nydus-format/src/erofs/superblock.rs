@@ -3,8 +3,9 @@
 use crate::erofs::{
     EROFS_BLKSZBITS, EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER, EROFS_FEATURE_INCOMPAT_CHUNKED_FILE,
     EROFS_FEATURE_INCOMPAT_COMPR_CFGS, EROFS_FEATURE_INCOMPAT_DEVICE_TABLE,
-    EROFS_FEATURE_INCOMPAT_FRAGMENTS, EROFS_FEATURE_INCOMPAT_ZERO_PADDING, EROFS_SB_BASE_SIZE,
-    EROFS_SB_EXTSLOT_SIZE, EROFS_SUPER_MAGIC_V1, EROFS_UUID_SIZE,
+    EROFS_FEATURE_INCOMPAT_FRAGMENTS, EROFS_FEATURE_INCOMPAT_XATTR_PREFIXES,
+    EROFS_FEATURE_INCOMPAT_ZERO_PADDING, EROFS_SB_BASE_SIZE, EROFS_SB_EXTSLOT_SIZE,
+    EROFS_SUPER_MAGIC_V1, EROFS_UUID_SIZE,
 };
 use crate::error::{Error, Result};
 use crate::utils::bytes::{read_u16, read_u32, read_u64, write_u16, write_u32, write_u64};
@@ -122,8 +123,12 @@ pub struct ErofsSuperblock {
     /// Reserved for the xattr name filter.
     pub xattr_filter_reserved: u8,
 
+    /// Long xattr prefix table index of the ishare fingerprint xattr, valid
+    /// with COMPAT_ISHARE_XATTRS.
+    pub ishare_xattr_prefix_id: u8,
+
     /// Unused.
-    pub reserved2: [u8; 3],
+    pub reserved2: [u8; 2],
 
     /// Build time in seconds, valid with 48BIT.
     pub build_time: [u8; 4],
@@ -151,7 +156,8 @@ impl ErofsSuperblock {
         | EROFS_FEATURE_INCOMPAT_DEVICE_TABLE
         | EROFS_FEATURE_INCOMPAT_ZERO_PADDING
         | EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER
-        | EROFS_FEATURE_INCOMPAT_FRAGMENTS;
+        | EROFS_FEATURE_INCOMPAT_FRAGMENTS
+        | EROFS_FEATURE_INCOMPAT_XATTR_PREFIXES;
 
     /// Creates a validated superblock for a 4 KiB block image of `blocks`
     /// blocks. `blocks` must fit the 32-bit `blocks_lo` field, and
@@ -326,6 +332,43 @@ impl ErofsSuperblock {
         self.incompat()
             .contains(EROFS_FEATURE_INCOMPAT_FRAGMENTS)
             .then(|| read_u64(&self.packed_nid))
+    }
+
+    /// Count of long xattr name prefix records in the prefix table.
+    pub fn xattr_prefix_count(&self) -> u8 {
+        self.xattr_prefix_count
+    }
+
+    /// Byte offset of the long xattr name prefix table in the image, stored in
+    /// 4-byte units.
+    pub fn xattr_prefix_start(&self) -> u32 {
+        read_u32(&self.xattr_prefix_start) << 2
+    }
+
+    /// Index of the ishare fingerprint xattr's long prefix record.
+    pub fn ishare_xattr_prefix_id(&self) -> u8 {
+        self.ishare_xattr_prefix_id
+    }
+
+    /// Records the plain long xattr prefix table and the ishare fingerprint
+    /// prefix id in the superblock fields.
+    pub fn set_xattr_prefixes(&mut self, count: u8, byte_offset: u64) -> Result<()> {
+        if byte_offset % 4 != 0 {
+            return Err(Error::InvalidParameter(
+                "xattr prefix table offset must be 4-byte aligned".to_string(),
+            ));
+        }
+        let units = byte_offset / 4;
+        let units = u32::try_from(units)
+            .map_err(|_| Error::Overflow("xattr prefix table offset exceeds 16 GiB".to_string()))?;
+        self.xattr_prefix_count = count;
+        write_u32(&mut self.xattr_prefix_start, units);
+        Ok(())
+    }
+
+    /// Records the long prefix table index of the ishare fingerprint xattr.
+    pub fn set_ishare_xattr_prefix_id(&mut self, id: u8) {
+        self.ishare_xattr_prefix_id = id;
     }
 }
 

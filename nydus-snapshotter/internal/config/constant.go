@@ -16,6 +16,13 @@ import (
 const (
 	// DriverFUSE is the FUSE mount driver.
 	DriverFUSE = "fuse"
+
+	// DriverFileio is the EROFS file-backed mount driver (nydus fileio).
+	DriverFileio = "fileio"
+
+	// DriverFanotify is the EROFS fanotify pre-content mount driver (nydus
+	// fanotify).
+	DriverFanotify = "fanotify"
 )
 
 const (

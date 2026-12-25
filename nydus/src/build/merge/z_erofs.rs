@@ -236,6 +236,7 @@ pub(super) fn merge_z_image(
     sources: &[PathBuf],
     readers: Vec<ErofsReader>,
     whiteout_spec: WhiteoutSpec,
+    ishare_prefix: bool,
     writer: &mut impl Write,
 ) -> Result<()> {
     let (mut device_slots, layer_slots, z_cfgs) = collect_z_device_slots(sources, &readers)?;
@@ -281,12 +282,13 @@ pub(super) fn merge_z_image(
 
     let epoch = choose_epoch(&inodes);
     let packed_index = packed.finish_into_inodes(&mut inodes, epoch)?;
-    fit_z_devices_past_bootstrap(&mut inodes, epoch, &mut device_slots)?;
+    fit_z_devices_past_bootstrap(&mut inodes, epoch, &mut device_slots, ishare_prefix)?;
 
     BootstrapBuilder::new(&mut inodes)
         .epoch(epoch)
         .device_slots(&device_slots)
         .z_erofs(z_cfgs, packed_index)
+        .ishare_prefix(ishare_prefix)
         .write_to(writer)
         .context("failed to write merged bootstrap")?;
 

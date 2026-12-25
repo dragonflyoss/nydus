@@ -2,10 +2,12 @@ use crc32c::crc32c_append;
 use nydus_error::{Error, Result};
 use nydus_format::erofs::{
     ErofsDeviceSlot, ErofsSuperblock, ZErofsComprCfgs, EROFS_BLOCK_SIZE, EROFS_DEVICESLOT_SIZE,
-    EROFS_FEATURE_COMPAT_MTIME, EROFS_FEATURE_COMPAT_SB_CHKSUM,
+    EROFS_FEATURE_COMPAT_ISHARE_XATTRS, EROFS_FEATURE_COMPAT_MTIME,
+    EROFS_FEATURE_COMPAT_PLAIN_XATTR_PFX, EROFS_FEATURE_COMPAT_SB_CHKSUM,
     EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER, EROFS_FEATURE_INCOMPAT_CHUNKED_FILE,
     EROFS_FEATURE_INCOMPAT_COMPR_CFGS, EROFS_FEATURE_INCOMPAT_DEVICE_TABLE,
-    EROFS_FEATURE_INCOMPAT_FRAGMENTS, EROFS_FEATURE_INCOMPAT_ZERO_PADDING, EROFS_SB_BASE_SIZE,
+    EROFS_FEATURE_INCOMPAT_FRAGMENTS, EROFS_FEATURE_INCOMPAT_XATTR_PREFIXES,
+    EROFS_FEATURE_INCOMPAT_ZERO_PADDING, EROFS_FINGERPRINT_XATTR_PREFIX_ID, EROFS_SB_BASE_SIZE,
     EROFS_SUPER_OFFSET, EROFS_UUID_SIZE,
 };
 use nydus_format::utils::SHA256_DIGEST_SIZE;
@@ -53,6 +55,7 @@ pub(crate) fn write_image(
         uuid,
         ZErofsComprCfgs::default(),
         None,
+        None,
     )?;
     image.write_all(&head)?;
 
@@ -73,7 +76,10 @@ pub(crate) fn write_image(
 /// `metadata_len` is the size of the metadata area that follows the head
 /// (see [`head_layout`]). When `z_cfgs` declares a compressor, the z_erofs
 /// incompat features and compression configs are written. `packed_nid`
-/// declares the FRAGMENTS feature and the packed inode.
+/// declares the FRAGMENTS feature and the packed inode. `ishare_prefix` is the
+/// absolute byte offset of the long xattr prefix table in the image; when
+/// given, the superblock declares the plain prefix table and the ishare
+/// fingerprint prefix id.
 ///
 /// The block count covers the bootstrap alone, as `mkfs.erofs --blobdev`
 /// writes it: the kernel adds the blocks of every device slot for `statfs`.
@@ -88,6 +94,7 @@ pub(crate) fn fill_image_head(
     uuid: &[u8; EROFS_UUID_SIZE],
     z_cfgs: ZErofsComprCfgs,
     packed_nid: Option<u64>,
+    ishare_prefix: Option<u64>,
 ) -> Result<()> {
     let z_erofs = !z_cfgs.is_empty();
     let block_size = EROFS_BLOCK_SIZE as usize;
@@ -97,9 +104,13 @@ pub(crate) fn fill_image_head(
         .checked_add(meta_blocks as u64)
         .ok_or_else(|| Error::Overflow("bootstrap block count overflow".to_string()))?;
 
-    let feature_compat = EROFS_FEATURE_COMPAT_MTIME | EROFS_FEATURE_COMPAT_SB_CHKSUM;
+    let mut feature_compat = EROFS_FEATURE_COMPAT_MTIME | EROFS_FEATURE_COMPAT_SB_CHKSUM;
     let mut feature_incompat =
         EROFS_FEATURE_INCOMPAT_CHUNKED_FILE | EROFS_FEATURE_INCOMPAT_DEVICE_TABLE;
+    if ishare_prefix.is_some() {
+        feature_compat |= EROFS_FEATURE_COMPAT_PLAIN_XATTR_PFX | EROFS_FEATURE_COMPAT_ISHARE_XATTRS;
+        feature_incompat |= EROFS_FEATURE_INCOMPAT_XATTR_PREFIXES;
+    }
     if z_erofs {
         feature_incompat |= EROFS_FEATURE_INCOMPAT_ZERO_PADDING
             | EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER
@@ -138,6 +149,12 @@ pub(crate) fn fill_image_head(
     }
     if let Some(nid) = packed_nid {
         sb.set_packed_nid(nid);
+    }
+    if let Some(offset) = ishare_prefix {
+        // One record in the plain prefix table, naming the ishare fingerprint
+        // xattr; `EROFS_FINGERPRINT_XATTR_PREFIX_ID` is its index.
+        sb.set_xattr_prefixes(1, offset)?;
+        sb.set_ishare_xattr_prefix_id(EROFS_FINGERPRINT_XATTR_PREFIX_ID);
     }
     let sb_offset = EROFS_SUPER_OFFSET as usize;
     image_buf[sb_offset..sb_offset + EROFS_SB_BASE_SIZE].copy_from_slice(sb.as_bytes());
@@ -290,6 +307,7 @@ mod tests {
             &[0; 16],
             ZErofsComprCfgs::default(),
             None,
+            None,
         )
         .unwrap();
         let offset = EROFS_SUPER_OFFSET as usize + 80;
@@ -308,6 +326,7 @@ mod tests {
             &[0; 16],
             ZErofsComprCfgs::default(),
             None,
+            None,
         )
         .unwrap();
         let before = head.clone();
@@ -320,6 +339,7 @@ mod tests {
             &[],
             &[0; 16],
             ZErofsComprCfgs::default(),
+            None,
             None,
         )
         .is_err());
@@ -427,6 +447,7 @@ mod tests {
             &[],
             &[0u8; EROFS_UUID_SIZE],
             ZErofsComprCfgs::default(),
+            None,
             None,
         )
         .unwrap();

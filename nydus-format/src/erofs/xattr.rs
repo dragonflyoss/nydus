@@ -35,6 +35,58 @@ const EROFS_XATTR_PREFIXES: [(u8, &[u8]); 6] = [
 /// (`trusted.nydus.*`).
 pub const NYDUS_XATTR_PREFIX: &[u8] = b"nydus.";
 
+/// High bit of `e_name_index` marking a long xattr name prefix table entry.
+pub const EROFS_XATTR_LONG_PREFIX: u8 = 0x80;
+
+/// Mask of the long xattr prefix table index in `e_name_index`.
+pub const EROFS_XATTR_LONG_PREFIX_MASK: u8 = 0x7f;
+
+/// Long xattr prefix table index assigned to the ishare fingerprint xattr.
+pub const EROFS_FINGERPRINT_XATTR_PREFIX_ID: u8 = 0;
+
+/// Short xattr prefix base index of `trusted.erofs.fingerprint`.
+pub const EROFS_FINGERPRINT_XATTR_BASE_INDEX: u8 = EROFS_XATTR_INDEX_TRUSTED;
+
+/// Infix appended to the short `trusted.` prefix for the fingerprint xattr.
+pub const EROFS_FINGERPRINT_XATTR_INFIX: &[u8] = b"erofs.fingerprint";
+
+/// Full on-disk name of the EROFS ishare fingerprint xattr.
+pub const EROFS_FINGERPRINT_XATTR_NAME: &[u8] = b"trusted.erofs.fingerprint";
+
+/// Size of the SHA-256 fingerprint value.
+pub const EROFS_FINGERPRINT_SIZE: usize = 32;
+
+/// Returns whether `name` is the EROFS ishare fingerprint xattr name.
+pub fn is_fingerprint_name(name: &[u8]) -> bool {
+    name == EROFS_FINGERPRINT_XATTR_NAME
+}
+
+/// Returns the built-in short prefix of `name_index`, empty when unknown.
+pub fn short_prefix(name_index: u8) -> &'static [u8] {
+    EROFS_XATTR_PREFIXES
+        .iter()
+        .find(|(index, _)| *index == name_index)
+        .map_or(&[], |(_, prefix)| *prefix)
+}
+
+/// Serializes the single plain long-prefix record for the ishare fingerprint
+/// xattr, padded to the 4-byte metadata alignment.
+///
+/// Kernel `erofs_read_metadata()` reads the leading `__le16` as the payload
+/// length: the record is `[le16 len][u8 base_index][infix]`, where `len` is
+/// `1 + infix.len()` and excludes both the length field and alignment bytes.
+pub fn fingerprint_prefix_record() -> Vec<u8> {
+    let payload_len = 1 + EROFS_FINGERPRINT_XATTR_INFIX.len();
+    let mut record = Vec::with_capacity(4 + payload_len);
+    record.extend_from_slice(&(payload_len as u16).to_le_bytes());
+    record.push(EROFS_FINGERPRINT_XATTR_BASE_INDEX);
+    record.extend_from_slice(EROFS_FINGERPRINT_XATTR_INFIX);
+    while record.len() % EROFS_XATTR_ALIGNMENT != 0 {
+        record.push(0);
+    }
+    record
+}
+
 /// Root xattr key listing prefetch blob indices
 /// (`trusted.nydus.prefetch.blobs`).
 pub const NYDUS_XATTR_PREFETCH_BLOBS: &[u8] = b"prefetch.blobs";
@@ -189,8 +241,17 @@ impl XattrEntry {
 
     /// Rebuilds the full xattr name from its prefix index and suffix.
     ///
-    /// An unknown prefix index contributes no prefix.
+    /// An unknown prefix index contributes no prefix. A long-prefix entry
+    /// resolves through the long xattr prefix table when it names the ishare
+    /// fingerprint entry, and keeps its suffix otherwise.
     pub fn name(&self) -> Vec<u8> {
+        if self.name_index & EROFS_XATTR_LONG_PREFIX != 0 {
+            if self.name_index & EROFS_XATTR_LONG_PREFIX_MASK == EROFS_FINGERPRINT_XATTR_PREFIX_ID {
+                return EROFS_FINGERPRINT_XATTR_NAME.to_vec();
+            }
+            return self.suffix.clone();
+        }
+
         let prefix = EROFS_XATTR_PREFIXES
             .iter()
             .find(|(name_index, _)| *name_index == self.name_index)
@@ -240,6 +301,81 @@ impl XattrEntry {
     /// Returns whether this entry is `system.posix_acl_default`.
     pub fn is_posix_acl_default(&self) -> bool {
         self.name_index == EROFS_XATTR_INDEX_POSIX_ACL_DEFAULT && self.suffix.is_empty()
+    }
+}
+
+/// Implements the EROFS ishare fingerprint xattr
+/// (`trusted.erofs.fingerprint`).
+impl XattrEntry {
+    /// Creates the ishare fingerprint xattr referencing the long prefix table
+    /// entry at [`EROFS_FINGERPRINT_XATTR_PREFIX_ID`].
+    pub fn new_fingerprint(value: [u8; EROFS_FINGERPRINT_SIZE]) -> Self {
+        Self {
+            name_index: EROFS_XATTR_LONG_PREFIX | EROFS_FINGERPRINT_XATTR_PREFIX_ID,
+            suffix: Vec::new(),
+            value: value.to_vec(),
+        }
+    }
+
+    /// Returns the fingerprint digest of this entry when it is the ishare
+    /// fingerprint xattr, in either its long-prefix or plain encoding.
+    pub fn fingerprint_digest(&self) -> Option<[u8; EROFS_FINGERPRINT_SIZE]> {
+        if !self.is_erofs_fingerprint() || self.value.len() != EROFS_FINGERPRINT_SIZE {
+            return None;
+        }
+
+        let mut digest = [0u8; EROFS_FINGERPRINT_SIZE];
+        digest.copy_from_slice(&self.value);
+        Some(digest)
+    }
+
+    /// Resolves a long-prefix entry through the on-disk prefix table, rewriting
+    /// it into the plain `(base_index, infix)` encoding when the base is one of
+    /// the built-in prefixes. An unknown base keeps the long form with the full
+    /// name as its suffix, so [`Self::name`] still answers it.
+    pub fn resolve_long_prefix(&mut self, prefixes: &[Vec<u8>]) {
+        if self.name_index & EROFS_XATTR_LONG_PREFIX == 0 {
+            return;
+        }
+        let id = usize::from(self.name_index & EROFS_XATTR_LONG_PREFIX_MASK);
+        let Some(full) = prefixes.get(id) else {
+            return;
+        };
+
+        if let Some((base_index, infix)) =
+            EROFS_XATTR_PREFIXES.iter().find_map(|(index, prefix)| {
+                full.strip_prefix(*prefix)
+                    .map(|rest| (*index, rest.to_vec()))
+            })
+        {
+            self.name_index = base_index;
+            self.suffix = infix;
+            return;
+        }
+
+        self.suffix = full.clone();
+    }
+
+    /// Returns whether this entry is the long-prefix fingerprint xattr.
+    pub fn is_fingerprint(&self) -> bool {
+        self.name_index == (EROFS_XATTR_LONG_PREFIX | EROFS_FINGERPRINT_XATTR_PREFIX_ID)
+            && self.suffix.is_empty()
+            && self.value.len() == EROFS_FINGERPRINT_SIZE
+    }
+
+    /// Returns whether this entry is the fingerprint xattr in either its
+    /// long-prefix on-disk encoding or a plain `trusted.erofs.fingerprint`
+    /// entry, as an input image may carry it.
+    pub fn is_erofs_fingerprint(&self) -> bool {
+        self.is_fingerprint()
+            || (self.name_index == EROFS_FINGERPRINT_XATTR_BASE_INDEX
+                && self.suffix == EROFS_FINGERPRINT_XATTR_INFIX)
+    }
+
+    /// Returns whether this entry is internal to Nydus/EROFS and must not be
+    /// exposed through FUSE or an OCI export, nor count as a user xattr.
+    pub fn is_internal(&self) -> bool {
+        self.is_nydus() || self.is_erofs_fingerprint()
     }
 }
 
@@ -371,6 +507,46 @@ mod tests {
     #![allow(clippy::type_complexity)]
 
     use super::*;
+
+    #[test]
+    fn fingerprint_prefix_record_matches_the_kernel_metadata_layout() {
+        let record = fingerprint_prefix_record();
+        let payload_len = usize::from(u16::from_le_bytes([record[0], record[1]]));
+        assert_eq!(payload_len, 1 + EROFS_FINGERPRINT_XATTR_INFIX.len());
+        assert_eq!(record[2], EROFS_FINGERPRINT_XATTR_BASE_INDEX);
+        assert_eq!(
+            &record[3..3 + EROFS_FINGERPRINT_XATTR_INFIX.len()],
+            EROFS_FINGERPRINT_XATTR_INFIX
+        );
+        assert_eq!(record.len() % EROFS_XATTR_ALIGNMENT, 0);
+        assert!(record[3 + EROFS_FINGERPRINT_XATTR_INFIX.len()..]
+            .iter()
+            .all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn fingerprint_entry_round_trips_and_resolves_to_its_name() {
+        let digest = [0x5au8; EROFS_FINGERPRINT_SIZE];
+        let entry = XattrEntry::new_fingerprint(digest);
+        assert!(entry.is_fingerprint());
+        assert!(entry.is_erofs_fingerprint());
+        assert!(entry.is_internal());
+        assert_eq!(entry.fingerprint_digest(), Some(digest));
+        assert_eq!(entry.name(), EROFS_FINGERPRINT_XATTR_NAME);
+
+        // Resolving through the prefix table turns it into the plain
+        // `trusted.erofs.fingerprint` encoding, which stays internal.
+        let mut entry = XattrEntry::new_fingerprint(digest);
+        entry.resolve_long_prefix(&[EROFS_FINGERPRINT_XATTR_NAME.to_vec()]);
+        assert_eq!(entry.name_index, EROFS_FINGERPRINT_XATTR_BASE_INDEX);
+        assert!(entry.is_erofs_fingerprint());
+        assert_eq!(entry.fingerprint_digest(), Some(digest));
+
+        // A plain entry from an input image is recognized and stripped too.
+        let plain = XattrEntry::new(EROFS_FINGERPRINT_XATTR_NAME, vec![0u8; 32]).unwrap();
+        assert!(plain.is_erofs_fingerprint());
+        assert!(plain.is_internal());
+    }
 
     #[test]
     fn new_splits_full_names_on_the_erofs_prefix_table() {

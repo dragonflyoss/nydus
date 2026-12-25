@@ -463,6 +463,18 @@ caller already trusts the content:
 - `sha2` is built with its `asm` feature (SHA2 instructions on aarch64) and
 	gzip layers are inflated by zlib-ng.
 
+#### Page cache sharing fingerprints
+
+`--fingerprint` gives every non-empty regular file the
+`trusted.erofs.fingerprint` xattr, the SHA-256 of its content, and declares
+it in the bootstrap, so images built with it can be mounted with
+`-o inode_share,domain_id=<id>` to share page cache across images. The
+content is hashed as the build reads it, for directory and tar sources
+alike, and a fingerprint that comes with the source is dropped rather than
+trusted. `nydus check --fingerprint` verifies the result, and `nydus merge`
+keeps it when every layer has it. See
+[EROFS: Page Cache Sharing](erofs.md#11-page-cache-sharing).
+
 #### Chunk groups
 
 Chunk groups do not store the padded address space byte for
@@ -845,6 +857,14 @@ Current implementation notes:
 	--blob` on one z full blob verifies its data region like a chunk-based one.
 	`CHUNK REFS` / `UNIQUE CHUNKS` then count the pclusters addressing that
 	device.
+
+- `--fingerprint` additionally verifies the page cache sharing contract of
+	an image built with `nydus build --fingerprint`: the superblock declares
+	the fingerprint xattr and every regular file of the tree carries one. With
+	`--blob` each fingerprint is also recomputed from the file's content; a
+	bootstrap alone is checked for presence. The report prints a `Fingerprint`
+	table with the xattr name, the files carrying one, the coverage and the
+	files that could not be recomputed.
 
 ### Preheat
 

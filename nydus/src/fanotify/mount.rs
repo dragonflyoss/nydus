@@ -11,7 +11,7 @@ use std::path::Path;
 use nydus_error::{Context, Error, Result};
 
 use super::core::BlobDevice;
-use crate::mount::path_cstring;
+use crate::mount::{path_cstring, ErofsMountOptions};
 
 /// The kernel copies `mount(2)` data into a single page (`copy_mount_options`),
 /// so a longer option string is silently truncated — dropping `device=` slots
@@ -22,13 +22,23 @@ use crate::mount::path_cstring;
 const MOUNT_DATA_MAX: usize = 4095;
 
 /// Mount the file-backed EROFS bootstrap with each blob cache file as a
-/// `device=` option. Validates device slot order, option encodability, and
-/// total option length before any syscall.
-pub fn mount_erofs(bootstrap: &Path, devices: &[BlobDevice], mountpoint: &Path) -> Result<()> {
+/// `device=` option. Validates the EROFS options, device slot order, option
+/// encodability, and total option length before any syscall.
+///
+/// `direct_io` sets the default for the `directio` option, and
+/// `erofs_options` is the validated admin-supplied option list, e.g.
+/// `inode_share,domain_id=x`; an explicit `directio`/`nodirectio` there wins.
+pub fn mount_erofs(
+    bootstrap: &Path,
+    devices: &[BlobDevice],
+    mountpoint: &Path,
+    direct_io: bool,
+    erofs_options: &ErofsMountOptions,
+) -> Result<()> {
     let source = path_cstring(bootstrap, "bootstrap")?;
     let target = path_cstring(mountpoint, "mountpoint")?;
     let fs_type = CString::new("erofs").expect("static filesystem type has no NUL");
-    let options = CString::new(mount_options(devices)?)
+    let options = CString::new(mount_options(devices, direct_io, erofs_options)?)
         .expect("mount option builder rejects interior NUL bytes");
 
     let ret = unsafe {
@@ -56,12 +66,21 @@ pub fn mount_erofs(bootstrap: &Path, devices: &[BlobDevice], mountpoint: &Path) 
 /// device path is rejected because the kernel option grammar cannot distinguish
 /// it from the next mount option.
 ///
-/// `directio` is deliberately not passed. Measured on this corpus it cut cold
-/// random reads by 72% and cold sequential reads by half, while saving almost
-/// nothing: the backing files' page cache is what EROFS resolves metadata
-/// from and what absorbs sub-block reads, so it is not a redundant copy here.
-fn mount_options(devices: &[BlobDevice]) -> Result<Vec<u8>> {
+/// `directio` is off by default: measured on this corpus it cut cold random
+/// reads by 72% and cold sequential reads by half, while saving almost
+/// nothing, because the backing files' page cache is what EROFS resolves
+/// metadata from and what absorbs sub-block reads. Callers may still opt in.
+fn mount_options(
+    devices: &[BlobDevice],
+    direct_io: bool,
+    erofs_options: &ErofsMountOptions,
+) -> Result<Vec<u8>> {
     let mut options = b"ro".to_vec();
+    let extra = erofs_options.render(direct_io.then_some(true))?;
+    if !extra.is_empty() {
+        options.push(b',');
+        options.extend_from_slice(&extra);
+    }
     let mut expected_index = 1u16;
     for device in devices {
         if device.index != expected_index {
@@ -125,15 +144,64 @@ mod tests {
             device(2, "/cache/b.blob.data"),
         ];
         assert_eq!(
-            mount_options(&devices).unwrap(),
+            mount_options(&devices, false, &ErofsMountOptions::default()).unwrap(),
             b"ro,device=/cache/a.blob.data,device=/cache/b.blob.data"
         );
     }
 
     #[test]
+    fn options_add_directio_and_admin_options() {
+        let devices = [device(1, "/cache/a.blob.data")];
+        let options = ErofsMountOptions::parse(Some("inode_share,domain_id=example")).unwrap();
+        assert_eq!(
+            mount_options(&devices, true, &options).unwrap(),
+            b"ro,directio,inode_share,domain_id=example,device=/cache/a.blob.data"
+        );
+        assert_eq!(
+            mount_options(&devices, false, &options).unwrap(),
+            b"ro,inode_share,domain_id=example,device=/cache/a.blob.data"
+        );
+    }
+
+    #[test]
+    fn explicit_nodirectio_option_wins_over_the_flag() {
+        let devices = [device(1, "/cache/a.blob.data")];
+        let options = ErofsMountOptions::parse(Some("nodirectio")).unwrap();
+        assert_eq!(
+            mount_options(&devices, true, &options).unwrap(),
+            b"ro,nodirectio,device=/cache/a.blob.data"
+        );
+    }
+
+    #[test]
     fn options_reject_reordered_slots_and_commas() {
-        assert!(mount_options(&[device(2, "/cache/a")]).is_err());
-        assert!(mount_options(&[device(1, "/cache/a,b")]).is_err());
+        let default = ErofsMountOptions::default();
+        assert!(mount_options(&[device(2, "/cache/a")], false, &default).is_err());
+        assert!(mount_options(&[device(1, "/cache/a,b")], false, &default).is_err());
+    }
+
+    #[test]
+    fn options_reject_reserved_and_malformed_options() {
+        for extra in [
+            "device=/tmp/x",
+            "source=/tmp/x",
+            "dax",
+            "superblock_share",
+            "fsoffset=1",
+            "rw",
+            "remount",
+            "inode_share",
+            "inode_share, domain_id=a",
+            "domain_id=a,domain_id=b",
+            "domain_id=a\u{1}b",
+            "inode_share,,domain_id=a",
+        ] {
+            let parsed = ErofsMountOptions::parse(Some(extra));
+            assert!(
+                parsed.is_err(),
+                "options should be rejected at parse time: {extra:?}"
+            );
+        }
     }
 
     #[test]
@@ -142,7 +210,7 @@ mod tests {
         let devices: Vec<BlobDevice> = (1..=30)
             .map(|i| device(i, &format!("{long_dir}/{i}.blob.data")))
             .collect();
-        let err = mount_options(&devices).unwrap_err();
+        let err = mount_options(&devices, false, &ErofsMountOptions::default()).unwrap_err();
         assert!(err.to_string().contains("mount(2) data limit"));
     }
 }

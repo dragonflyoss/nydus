@@ -1231,3 +1231,37 @@ func TestConfig_Watch(t *testing.T) {
 		})
 	})
 }
+
+func TestValidateEROFSMountOptions(t *testing.T) {
+	for _, valid := range []string{
+		"",
+		"inode_share,domain_id=tenant-a",
+		"directio",
+		"nodirectio",
+		"inode_share,domain_id=node-1,directio",
+	} {
+		if err := validateEROFSMountOptions(valid); err != nil {
+			t.Fatalf("expected %q to be valid, got %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{
+		"device=/tmp/x",
+		"source=/tmp/x",
+		"dax",
+		"superblock_share",
+		"fsoffset=1",
+		"ro",
+		"rw",
+		"remount",
+		"inode_share",
+		"domain_id=",
+		"domain_id=a,domain_id=b",
+		"inode_share,inode_share,domain_id=a",
+		"directio,nodirectio",
+		"inode_share, domain_id=a",
+	} {
+		if err := validateEROFSMountOptions(invalid); err == nil {
+			t.Fatalf("expected %q to be rejected", invalid)
+		}
+	}
+}
