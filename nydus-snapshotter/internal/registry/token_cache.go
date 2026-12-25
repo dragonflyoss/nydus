@@ -15,6 +15,8 @@ import (
 	"github.com/containerd/containerd/v2/core/remotes/docker/auth"
 	"github.com/containerd/errdefs"
 	"k8s.io/apimachinery/pkg/util/cache"
+
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
 )
 
 // tokenExpiryLeeway is how long before expiry a token is dropped.
@@ -105,10 +107,14 @@ func (t *TokenCache) fetchToken(ctx context.Context, endpoint *Endpoint, reposit
 		headers.Set("Authorization", "Basic "+credential)
 	}
 
+	start := time.Now()
+	metrics.FetchTokenCount.Inc()
 	token, err := auth.FetchToken(ctx, client, headers, options)
 	if err != nil {
+		metrics.FetchTokenFailureCount.Inc()
 		return "", 0, err
 	}
+	metrics.FetchTokenDuration.Observe(float64(time.Since(start).Milliseconds()))
 
 	// The server may return a token it issued earlier.
 	issuedAt := token.IssuedAt

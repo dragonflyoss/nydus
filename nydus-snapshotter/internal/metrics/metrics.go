@@ -166,6 +166,33 @@ var (
 		Help:      "Counter of the number of failed nydus bootstrap layer pulls.",
 	})
 
+	// FetchTokenDuration observes the duration of succeeded registry token
+	// fetches.
+	FetchTokenDuration = promauto.NewHistogram(prometheus.HistogramOpts{
+		Namespace: namespace,
+		Subsystem: subsystem,
+		Name:      "fetch_token_duration_milliseconds",
+		Help:      "Histogram of the duration of registry token fetches.",
+		Buckets:   prometheus.ExponentialBuckets(1, 2, 15),
+	})
+
+	// FetchTokenCount counts registry token fetches, the denominator of
+	// FetchTokenFailureCount.
+	FetchTokenCount = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: namespace,
+		Subsystem: subsystem,
+		Name:      "fetch_token_total",
+		Help:      "Counter of the number of registry token fetches.",
+	})
+
+	// FetchTokenFailureCount counts failed registry token fetches.
+	FetchTokenFailureCount = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: namespace,
+		Subsystem: subsystem,
+		Name:      "fetch_token_failure_total",
+		Help:      "Counter of the number of failed registry token fetches.",
+	})
+
 	// DaemonStartDuration observes how long a daemon takes to become ready.
 	DaemonStartDuration = promauto.NewHistogram(prometheus.HistogramOpts{
 		Namespace: namespace,
