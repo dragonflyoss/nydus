@@ -62,7 +62,7 @@ func TestOutageRecovery(t *testing.T) {
 
 	step("PrefetchTransportFailure", func(t *testing.T) {
 		failed := c.mount(t, prefetchImage, prefetchOrigin.URL, options{
-			prefetch: &mount.PrefetchConfig{Scope: "all", RetryInterval: "1s"},
+			prefetch: &mount.PrefetchConfig{Scope: "all", RetryInterval: "1s", Delay: "0s"},
 		})
 
 		failed.Daemon.WaitForLog(t, policyTimeout, "failed to prefetch blob")
@@ -204,7 +204,7 @@ func TestOutageRecovery(t *testing.T) {
 
 	step("PrefetchRecovery", func(t *testing.T) {
 		recovered := c.mount(t, prefetchImage, prefetchOrigin.URL, options{
-			prefetch: &mount.PrefetchConfig{Scope: "all", RetryInterval: "1s"},
+			prefetch: &mount.PrefetchConfig{Scope: "all", RetryInterval: "1s", Delay: "0s"},
 		})
 
 		recovered.waitPrefetch(t)
@@ -226,7 +226,7 @@ func TestPrefetchRetry(t *testing.T) {
 			origin := startOrigin(t, img)
 			origin.Faults.Set(registry.Fault{Status: status})
 			o := policyOptions
-			o.prefetch = &mount.PrefetchConfig{Scope: "all", RetryInterval: "1s"}
+			o.prefetch = &mount.PrefetchConfig{Scope: "all", RetryInterval: "1s", Delay: "0s"}
 
 			m := c.mount(t, img, origin.URL, o)
 			if !assert.Eventually(t, func() bool {

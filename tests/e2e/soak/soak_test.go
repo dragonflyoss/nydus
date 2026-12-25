@@ -327,7 +327,7 @@ func TestRemote(t *testing.T) {
 						HTTP: &mount.HTTPConfig{MaxRetries: mount.Ptr(3)},
 					})
 
-					c.Prefetch = &mount.PrefetchConfig{Scope: "all", RetryInterval: "100ms"}
+					c.Prefetch = &mount.PrefetchConfig{Scope: "all", RetryInterval: "100ms", Delay: "0s"}
 				},
 			}
 

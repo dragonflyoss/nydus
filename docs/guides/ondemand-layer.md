@@ -87,6 +87,8 @@ Control background prefetch behavior with `prefetch.scope` in your storage YAML 
 
 Tune concurrency with `prefetch.concurrent_blob_count` (default `4`) and `prefetch.concurrent_request_count` (default `4`).
 
+Prefetch starts `prefetch.delay` (default `10s`, `0s` for no delay) after the mount, so it does not slow down the containers starting on the host. The ondemand layer is never delayed.
+
 ## Preheat all blobs to local cache
 
 `nydus preheat` downloads every blob of an image into `storage.dir` and exits without mounting. Later mounts over the same cache directory serve reads locally.

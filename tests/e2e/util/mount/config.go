@@ -86,6 +86,7 @@ type StorageConfig struct {
 type PrefetchConfig struct {
 	Scope         string `json:"scope,omitempty"`
 	RetryInterval string `json:"retry_interval,omitempty"`
+	Delay         string `json:"delay,omitempty"`
 }
 
 // LocalConfig is the config most tests use: a local backend, a persistent

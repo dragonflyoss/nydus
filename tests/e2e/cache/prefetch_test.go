@@ -21,7 +21,7 @@ func TestPrefetchScope(t *testing.T) {
 		t.Run(scope, func(t *testing.T) {
 			t.Parallel()
 			m := mount.Mount(t, mount.FUSE{}, image, mount.Options{Config: func(c *mount.Config) {
-				c.Prefetch = &mount.PrefetchConfig{Scope: scope}
+				c.Prefetch = &mount.PrefetchConfig{Scope: scope, Delay: "0s"}
 			}})
 
 			if scope == "all" || scope == "auto" {
@@ -55,4 +55,27 @@ func TestPrefetchScope(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPrefetchDelay(t *testing.T) {
+	t.Parallel()
+	w := setup(t)
+	cache := newCache(t)
+	started := time.Now()
+
+	delayed := cache.mount(t, w.lowerImage, func(c *mount.Config) {
+		c.Prefetch = &mount.PrefetchConfig{Scope: "all", Delay: "5s"}
+	})
+	immediate := cache.mount(t, w.lowerImage, prefetchAll)
+	cache.waitAllReady(t, w.lowerBlob, w.sharedBlob)
+
+	assert.Zero(t, delayed.API.Metrics(t).Sum("nydus_storage_prefetch_task_total"))
+	assert.Positive(t, immediate.API.Metrics(t).Sum("nydus_cache_write_total", `type="prefetch"`))
+
+	delayed.Daemon.WaitFor(t, 30*time.Second, "completed prefetch", func() bool {
+		return delayed.API.Metrics(t).Sum("nydus_storage_prefetch_task_total") >= 2
+	})
+
+	assert.GreaterOrEqual(t, time.Since(started), 5*time.Second)
+	assert.Zero(t, delayed.API.Metrics(t).Sum("nydus_cache_write_total", `type="prefetch"`))
 }

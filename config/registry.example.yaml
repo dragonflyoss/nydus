@@ -177,6 +177,10 @@ prefetch:
   # while `http.request_timeout` bounds each backend request within it.
   # Default: 1h.
   request_timeout: 1h
+  # Delay of the prefetch after the mount, so it does not slow down the
+  # containers starting on the host. The "ondemand" blob and on-demand reads
+  # are never delayed. 0s for no delay. Default: 10s.
+  delay: 10s
   # Which blobs to pull: `none` disables prefetch; `ondemand` prefetches
   # only the "ondemand" blob produced by `nydus optimize`, which holds the
   # recorded hot set in access order, without pulling the whole image; `all`

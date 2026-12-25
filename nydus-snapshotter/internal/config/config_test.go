@@ -85,7 +85,7 @@ func TestConfig_Load(t *testing.T) {
 				assert.Equal("/run/nydus-other", cfg.Nydusd.Config.RuntimeDir)
 				assert.Equal(NydusStorageConfig{Dir: "/data/nydus-cache", SkipVerifyChecksums: true, FetchSize: 4 << 20}, cfg.Nydusd.Config.Storage)
 				assert.Equal("/data/nydus-cache", cfg.CacheDir())
-				assert.Equal(NydusPrefetchConfig{ConcurrentBlobCount: 4, ConcurrentRequestCount: 6, RequestTimeout: 2 * time.Hour, RetryInterval: 3 * time.Hour, Scope: "ondemand"}, cfg.Nydusd.Config.Prefetch)
+				assert.Equal(NydusPrefetchConfig{ConcurrentBlobCount: 4, ConcurrentRequestCount: 6, RequestTimeout: 2 * time.Hour, RetryInterval: 3 * time.Hour, Delay: 20 * time.Second, Scope: "ondemand"}, cfg.Nydusd.Config.Prefetch)
 				assert.Equal("debug", cfg.Nydusd.Log.Level)
 				assert.Equal(time.Minute, cfg.Nydusd.WatchdogTimeout)
 				assert.Equal("http://dragonfly-scheduler.dragonfly-system.svc:8002", cfg.Nydusd.Config.Backend.Config.Dragonfly.SchedulerEndpoint)
@@ -505,6 +505,14 @@ func TestConfig_Validate(t *testing.T) {
 			expect: func(t *testing.T, err error) {
 				assert := assert.New(t)
 				assert.ErrorContains(err, "nydusd.config.prefetch.retry_interval must not be negative")
+			},
+		},
+		{
+			name:   "prefetch delay that is negative",
+			mutate: func(cfg *Config) { cfg.Nydusd.Config.Prefetch.Delay = -time.Second },
+			expect: func(t *testing.T, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "nydusd.config.prefetch.delay must not be negative")
 			},
 		},
 		{

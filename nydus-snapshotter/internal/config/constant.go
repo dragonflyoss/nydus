@@ -138,6 +138,10 @@ const (
 	// failed prefetch read is sent once more.
 	DefaultNydusdPrefetchRetryInterval = 6 * time.Hour
 
+	// DefaultNydusdPrefetchDelay is nydus's default delay of the prefetch after
+	// the mount.
+	DefaultNydusdPrefetchDelay = 10 * time.Second
+
 	// DefaultNydusdPrefetchScope is the default prefetch scope of a daemon.
 	DefaultNydusdPrefetchScope = "auto"
 )

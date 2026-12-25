@@ -68,6 +68,10 @@ type NydusPrefetchConfig struct {
 	// more, drawn between it and twice it.
 	RetryInterval time.Duration `yaml:"retry_interval"`
 
+	// Delay is the delay of the prefetch after the mount, 0 for no delay; 0 is
+	// rendered, so it never falls back to nydus's default.
+	Delay time.Duration `yaml:"delay"`
+
 	// Scope is the default prefetch scope, overridden per image by the
 	// nydus-prefetch label.
 	Scope string `yaml:"scope"`
@@ -351,6 +355,10 @@ func (n *NydusConfig) validate() error {
 
 	if n.Prefetch.RetryInterval < 0 {
 		return errors.New("nydusd.config.prefetch.retry_interval must not be negative")
+	}
+
+	if n.Prefetch.Delay < 0 {
+		return errors.New("nydusd.config.prefetch.delay must not be negative")
 	}
 
 	if !slices.Contains(NydusdPrefetchScopes, n.Prefetch.Scope) {

@@ -146,6 +146,7 @@ impl NydusCore {
         let prefetch_concurrent_request_count = config.prefetch.concurrent_request_count;
         let prefetch_scope = config.prefetch.scope;
         let prefetch_timeout = config.prefetch.request_timeout;
+        let prefetch_delay = config.prefetch.delay;
         let cache_options = CacheOptions::from(&config.storage);
         let backend = <dyn Backend>::new(&config, Arc::new(Metrics::new()), runtime)
             .context("failed to build blob backend")?;
@@ -206,13 +207,14 @@ impl NydusCore {
                 prefetch_concurrent_request_count,
                 prefetch_scope,
                 prefetch_timeout,
-            );
+            )
+            .delay(prefetch_delay);
             let interrupt = prefetcher.interrupt();
             match prefetcher.spawn() {
                 Ok(_handle) => {
                     prefetch_interrupt = Some(interrupt);
                     tracing::info!(
-                        "nydus core: background prefetch started (scope={prefetch_scope:?})"
+                        "nydus core: background prefetch started (scope={prefetch_scope:?}, delay={prefetch_delay:?})"
                     );
                 }
                 Err(err) => {

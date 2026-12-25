@@ -66,6 +66,7 @@ func TestNydusConfig_Save(t *testing.T) {
 						ConcurrentRequestCount: 6,
 						RequestTimeout:         2 * time.Hour,
 						RetryInterval:          3 * time.Hour,
+						Delay:                  20 * time.Second,
 						Scope:                  "auto",
 					},
 				}
@@ -117,6 +118,7 @@ func TestNydusConfig_Save(t *testing.T) {
 						"concurrent_request_count": 6,
 						"request_timeout":          "2h0m0s",
 						"retry_interval":           "3h0m0s",
+						"delay":                    "20s",
 						"scope":                    "none",
 					},
 				}, written)
@@ -171,6 +173,19 @@ func TestNydusConfig_Save(t *testing.T) {
 				assert.NoError(err)
 				dragonfly := written["backend"].(map[string]any)["config"].(map[string]any)["dragonfly"].(map[string]any)
 				assert.Equal(0, dragonfly["max_retries"])
+			},
+		},
+		{
+			name: "write zero prefetch delay",
+			prepare: func(t *testing.T, dir string) *NydusConfig {
+				cfg := New()
+				cfg.Nydusd.Config.Prefetch.Delay = 0
+				return cfg.NewNydusConfig(mockRegistryAddr, mockRegistryRepository, false, nil)
+			},
+			expect: func(t *testing.T, dir string, written map[string]any, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.Equal("0s", written["prefetch"].(map[string]any)["delay"])
 			},
 		},
 		{
