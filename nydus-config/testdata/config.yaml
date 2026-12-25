@@ -39,4 +39,5 @@ prefetch:
   concurrent_blob_count: 4
   concurrent_request_count: 6
   request_timeout: 2m
+  delay: 3s
   scope: all

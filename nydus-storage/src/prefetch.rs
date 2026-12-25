@@ -6,7 +6,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 
@@ -25,7 +25,8 @@ use crate::cache::BlobCaches;
 ///    the source blobs' caches so the hot set lands without competing for
 ///    bandwidth and whole-blob pulls skip groups already filled.
 /// 3. When the scope resolves to [`PrefetchScope::All`], prefetch the remaining
-///    blobs concurrently in priority order with a worker pool.
+///    blobs concurrently in priority order with a worker pool, after
+///    [`Self::delay`].
 ///
 /// A blob whose prefetch fails is logged and skipped; the backend itself
 /// retries a read it could not serve once, hours later.
@@ -56,6 +57,9 @@ pub struct BlobPrefetcher {
 
     /// The observer of every blob's prefetch result, refer to [`Self::observer`].
     observer: Option<PrefetchObserver>,
+
+    /// The delay of every blob but the ondemand ones, refer to [`Self::delay`].
+    delay: Duration,
 }
 
 /// The observer of a prefetch: called with the index of a blob and the result
@@ -64,6 +68,9 @@ type PrefetchObserver = Arc<dyn Fn(u16, &io::Result<()>) + Send + Sync>;
 
 /// Implements the blob prefetcher.
 impl BlobPrefetcher {
+    /// The interval between two checks of the interrupt flag during the delay.
+    const INTERRUPT_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
     /// `blob_indexes` is typically the priority-ordered result of
     /// `ErofsReader::prefetch_blob_indexes`, and `caches` the matching cache
     /// set (`ErofsReader::blob_caches`).
@@ -84,6 +91,7 @@ impl BlobPrefetcher {
             timeout,
             interrupt: Arc::new(AtomicBool::new(false)),
             observer: None,
+            delay: Duration::ZERO,
         }
     }
 
@@ -97,6 +105,14 @@ impl BlobPrefetcher {
         observer: impl Fn(u16, &io::Result<()>) + Send + Sync + 'static,
     ) -> Self {
         self.observer = Some(Arc::new(observer));
+        self
+    }
+
+    /// Prefetches every blob but the ondemand ones only once `delay` passed
+    /// since the start of the prefetch: `0s` by default, for no delay.
+    #[must_use]
+    pub fn delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
         self
     }
 
@@ -129,6 +145,7 @@ impl BlobPrefetcher {
 
         // Open caches concurrently alongside the ondemand scan and Phase 1 so
         // metadata round trips overlap; join before Phase 2.
+        let now = Instant::now();
         let next = AtomicUsize::new(0);
         let (scope, regular_blobs) = thread::scope(|scope| {
             self.spawn_blob_workers(
@@ -186,6 +203,15 @@ impl BlobPrefetcher {
             || regular_blobs.is_empty()
         {
             return;
+        }
+
+        // Wait before a worker takes the prefetch lock of its blob.
+        while let Some(remaining) = self.delay.checked_sub(now.elapsed()) {
+            if self.interrupt.load(Ordering::Acquire) {
+                return;
+            }
+
+            thread::sleep(remaining.min(Self::INTERRUPT_POLL_INTERVAL));
         }
 
         let next = AtomicUsize::new(0);
@@ -268,7 +294,7 @@ mod tests {
     use crate::cache::CacheOptions;
     use std::io::BufRead;
     use std::path::Path;
-    use std::sync::Mutex;
+    use std::sync::{mpsc, Mutex};
 
     use nydus_backend::{Backend, Local};
     use nydus_format::blob::{BlobMetadata, BlobMetadataCompressor};
@@ -599,6 +625,56 @@ mod tests {
             );
             assert_eq!(backend.max_in_flight.load(Ordering::SeqCst), max_in_flight);
         }
+    }
+
+    #[test]
+    fn delay_holds_every_blob_but_the_ondemand_ones() {
+        let backend_dir = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let (_backend, caches, _ids) =
+            plain_and_ondemand_blobs(backend_dir.path(), cache_dir.path());
+        let delay = Duration::from_millis(500);
+        let (sender, receiver) = mpsc::channel();
+        let now = Instant::now();
+
+        BlobPrefetcher::new(caches, vec![1, 2], 2, 1, PrefetchScope::All, Duration::ZERO)
+            .observer(move |blob_index, _| sender.send((blob_index, now.elapsed())).unwrap())
+            .delay(delay)
+            .run();
+
+        let (blob_index, elapsed) = receiver.recv().unwrap();
+        assert_eq!(blob_index, 2);
+        assert!(elapsed < delay, "elapsed: {elapsed:?}");
+        let (blob_index, elapsed) = receiver.recv().unwrap();
+        assert_eq!(blob_index, 1);
+        assert!(elapsed >= delay, "elapsed: {elapsed:?}");
+    }
+
+    #[test]
+    fn interrupt_ends_the_delay_without_a_prefetch() {
+        let backend_dir = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        let (payload, meta) = test_payload();
+        let backend = FlakyBackend::new(backend_dir.path(), 0, || io::Error::other("unused"));
+        let prefetcher = prefetcher_over(
+            backend.clone(),
+            backend_dir.path(),
+            cache_dir.path(),
+            &payload,
+            &meta,
+        )
+        .delay(Duration::from_secs(60));
+        let interrupt = prefetcher.interrupt();
+        let now = Instant::now();
+
+        let handle = prefetcher.spawn().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        interrupt.store(true, Ordering::Release);
+        handle.join().unwrap();
+
+        let elapsed = now.elapsed();
+        assert!(elapsed < Duration::from_secs(30), "elapsed: {elapsed:?}");
+        assert_eq!(backend.attempts(), 0);
     }
 
     #[test]

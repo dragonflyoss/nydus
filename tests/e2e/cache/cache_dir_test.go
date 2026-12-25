@@ -60,7 +60,7 @@ func (c cacheDir) mountN(t testing.TB, n int, img fixture.Image, edits ...func(*
 	return mounts
 }
 
-func prefetchAll(c *mount.Config) { c.Prefetch = &mount.PrefetchConfig{Scope: "all"} }
+func prefetchAll(c *mount.Config) { c.Prefetch = &mount.PrefetchConfig{Scope: "all", Delay: "0s"} }
 
 func (c cacheDir) waitAllReady(t testing.TB, blobs ...string) {
 	t.Helper()

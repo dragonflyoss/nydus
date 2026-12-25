@@ -343,16 +343,18 @@ impl FuseCommand {
                 prefetch.concurrent_request_count,
                 prefetch.scope,
                 prefetch.request_timeout,
-            );
+            )
+            .delay(prefetch.delay);
             let interrupt = prefetcher.interrupt();
             match prefetcher.spawn() {
                 Ok(_handle) => {
                     prefetch_interrupt = Some(interrupt);
                     info!(
-                        "started blob prefetch (concurrent_blob_count={}, concurrent_request_count={}, scope={:?})",
+                        "started blob prefetch (concurrent_blob_count={}, concurrent_request_count={}, scope={:?}, delay={:?})",
                         prefetch.concurrent_blob_count,
                         prefetch.concurrent_request_count,
-                        prefetch.scope
+                        prefetch.scope,
+                        prefetch.delay
                     );
                 }
                 Err(err) => warn!("failed to start blob prefetch: {}", err),

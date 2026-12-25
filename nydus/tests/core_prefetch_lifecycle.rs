@@ -176,7 +176,7 @@ fn drop_during_a_prefetch_retry_releases_the_image_without_starting_another_blob
             retry_succeeds,
         );
         let config = serde_yaml::from_str::<Config>(&format!(
-            "backend:\n  type: registry\n  config:\n    addr: http://{}\n    repository: test/image\n    http:\n      request_timeout: 2s\n      max_retries: 0\nstorage:\n  dir: {}\nprefetch:\n  scope: all\n  concurrent_blob_count: 1\n  retry_interval: 50ms\n  request_timeout: 2s\n",
+            "backend:\n  type: registry\n  config:\n    addr: http://{}\n    repository: test/image\n    http:\n      request_timeout: 2s\n      max_retries: 0\nstorage:\n  dir: {}\nprefetch:\n  scope: all\n  delay: 0s\n  concurrent_blob_count: 1\n  retry_interval: 50ms\n  request_timeout: 2s\n",
             origin.addr,
             image.dir.path().join("cache").display(),
         ))

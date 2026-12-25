@@ -370,6 +370,7 @@ func New() *Config {
 					ConcurrentRequestCount: DefaultNydusdPrefetchConcurrentRequestCount,
 					RequestTimeout:         DefaultNydusdPrefetchRequestTimeout,
 					RetryInterval:          DefaultNydusdPrefetchRetryInterval,
+					Delay:                  DefaultNydusdPrefetchDelay,
 					Scope:                  DefaultNydusdPrefetchScope,
 				},
 			},

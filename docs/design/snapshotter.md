@@ -832,6 +832,8 @@ nydusd:
       request_timeout: 1h
       # A failed prefetch read is sent once more after this long to twice it.
       retry_interval: 6h
+      # Prefetch delay after the mount, 0s for no delay.
+      delay: 10s
       # One of none, ondemand, all or auto.
       scope: auto
 ```

@@ -105,6 +105,12 @@ pub fn default_prefetch_retry_interval() -> Duration {
     Duration::from_secs(6 * 60 * 60)
 }
 
+/// Returns the default delay of the prefetch after the mount.
+#[inline]
+pub fn default_prefetch_delay() -> Duration {
+    Duration::from_secs(10)
+}
+
 /// Returns the default timeout of each attempt of a request through the
 /// Dragonfly seed peers, its body included.
 #[inline]
@@ -638,6 +644,12 @@ pub struct PrefetchConfig {
     #[serde(default = "default_prefetch_retry_interval", with = "humantime_serde")]
     pub retry_interval: Duration,
 
+    /// The delay of the prefetch after the mount, so it does not slow down the
+    /// containers starting on the host: `10s` by default, `0s` for no delay.
+    /// The "ondemand" blob and on-demand reads are never delayed.
+    #[serde(default = "default_prefetch_delay", with = "humantime_serde")]
+    pub delay: Duration,
+
     /// The scope of blob prefetch: nothing, only the "ondemand" blob, all
     /// blobs, or `auto` (the default): the "ondemand" blob when the image has
     /// one, otherwise all blobs.
@@ -698,6 +710,7 @@ impl Default for PrefetchConfig {
             concurrent_request_count: default_prefetch_concurrent_request_count(),
             request_timeout: default_prefetch_request_timeout(),
             retry_interval: default_prefetch_retry_interval(),
+            delay: default_prefetch_delay(),
             scope: PrefetchScope::default(),
         }
     }
@@ -879,6 +892,7 @@ mod tests {
         assert_eq!(config.prefetch.concurrent_blob_count, 4);
         assert_eq!(config.prefetch.concurrent_request_count, 6);
         assert_eq!(config.prefetch.request_timeout, Duration::from_secs(120));
+        assert_eq!(config.prefetch.delay, Duration::from_secs(3));
         assert_eq!(config.prefetch.scope, PrefetchScope::All);
 
         assert_eq!(config.runtime_dir, Path::new("/var/run/nydus"));
@@ -1139,6 +1153,7 @@ backend:
 concurrent_blob_count: 8
 concurrent_request_count: 6
 request_timeout: 2m
+delay: 20s
 scope: all
 "#;
 
@@ -1146,6 +1161,7 @@ scope: all
         assert_eq!(prefetch.concurrent_blob_count, 8);
         assert_eq!(prefetch.concurrent_request_count, 6);
         assert_eq!(prefetch.request_timeout, Duration::from_secs(120));
+        assert_eq!(prefetch.delay, Duration::from_secs(20));
         assert_eq!(prefetch.scope, PrefetchScope::All);
     }
 
@@ -1161,6 +1177,7 @@ scope: all
             default_prefetch_concurrent_request_count()
         );
         assert_eq!(prefetch.request_timeout, default_prefetch_request_timeout());
+        assert_eq!(prefetch.delay, default_prefetch_delay());
         assert_eq!(prefetch.scope, PrefetchScope::Auto);
     }
 

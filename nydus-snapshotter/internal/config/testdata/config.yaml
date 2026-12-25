@@ -52,6 +52,7 @@ nydusd:
       concurrent_request_count: 6
       request_timeout: 2h
       retry_interval: 3h
+      delay: 20s
       scope: ondemand
 cgroup:
   manager: systemd

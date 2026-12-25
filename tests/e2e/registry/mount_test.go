@@ -44,7 +44,7 @@ func (i *registryImage) config(addr string) registryConfig {
 			Addr: addr, Repository: "e2e/registry",
 			HTTP: &mount.HTTPConfig{RequestTimeout: "5s", MaxRetries: mount.Ptr(3)},
 		},
-		prefetch: mount.PrefetchConfig{Scope: "none"},
+		prefetch: mount.PrefetchConfig{Scope: "none", Delay: "0s"},
 	}
 }
 

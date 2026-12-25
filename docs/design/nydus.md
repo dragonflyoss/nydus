@@ -1317,6 +1317,9 @@ Fields:
 	this so retry load spreads out instead of stampeding: by default the retry
 	lands 6 to 12 hours later. The read starts over, so a redirect to a
 	signed link is resolved through the registry again.
+- `prefetch.delay` (default `10s`) is the delay of the prefetch after the
+	mount, so it does not slow down the containers starting on the host; `0s`
+	for no delay. The ondemand blob and on-demand reads are never delayed.
 
 The whole `prefetch` block is optional and falls back to the defaults above;
 individual fields may also be omitted independently. CLI directory flags
