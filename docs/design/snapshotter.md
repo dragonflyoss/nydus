@@ -1334,6 +1334,9 @@ per-image labels:
 | `nydus_snapshotter_bootstrap_pull_duration_milliseconds` | histogram | |
 | `nydus_snapshotter_bootstrap_pull_total` | counter | |
 | `nydus_snapshotter_bootstrap_pull_failure_total` | counter | |
+| `nydus_snapshotter_fetch_token_duration_milliseconds` | histogram | |
+| `nydus_snapshotter_fetch_token_total` | counter | |
+| `nydus_snapshotter_fetch_token_failure_total` | counter | |
 | `nydus_snapshotter_daemon_start_duration_milliseconds` | histogram | |
 | `nydus_snapshotter_daemon_start_total` | counter | |
 | `nydus_snapshotter_daemon_start_failure_total` | counter | |
@@ -1361,7 +1364,10 @@ returning `ErrAlreadyExists` for a remote Nydus data layer is part of
 containerd's skip protocol and counts as a success; bootstrap pull duration
 measures the wall-clock span between `Prepare` and `Commit` of an unpack
 bootstrap key (covering containerd's download and extraction), and removing
-that active snapshot before `Commit` counts as a pull failure.
+that active snapshot before `Commit` counts as a pull failure. Fetch token
+metrics cover the request to the token server alone, like the daemon's
+`nydus_backend_fetch_token_*`; a cached token or a registry without a bearer
+challenge counts no fetch.
 
 `/metrics` also serves node-aggregated daemon metrics (`nydus_backend_*`,
 `nydus_cache_*`, `nydus_storage_*`, `nydus_fs_*`, refer to

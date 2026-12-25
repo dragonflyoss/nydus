@@ -18,7 +18,11 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
+
+	"github.com/dragonflyoss/nydus/nydus-snapshotter/internal/metrics"
 )
 
 var mockCredential = "dXNlcjpwYXNz"
@@ -231,6 +235,70 @@ func TestTokenCache_fetchToken(t *testing.T) {
 
 			token, ttl, err := NewTokenCache().fetchToken(t.Context(), tc.endpoint(server.URL, ca), "team/app", tc.credential)
 			tc.expect(t, token, ttl, err)
+		})
+	}
+}
+
+func TestTokenCache_FetchMetrics(t *testing.T) {
+	tests := []struct {
+		name         string
+		challenge    string
+		status       int
+		count        float64
+		failureCount float64
+		sampleCount  uint64
+	}{
+		{
+			name:        "cached token counts one fetch",
+			challenge:   `Bearer realm="%s/token"`,
+			status:      http.StatusOK,
+			count:       1,
+			sampleCount: 1,
+		},
+		{
+			name:         "failed fetches are counted without a duration",
+			challenge:    `Bearer realm="%s/token"`,
+			status:       http.StatusForbidden,
+			count:        2,
+			failureCount: 2,
+		},
+		{
+			name:      "registry with basic auth counts no fetch",
+			challenge: `Basic realm="%s"`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := assert.New(t)
+			mux := http.NewServeMux()
+			server := httptest.NewServer(mux)
+			defer server.Close()
+			mux.HandleFunc("/v2/", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("WWW-Authenticate", fmt.Sprintf(tc.challenge, server.URL))
+				w.WriteHeader(http.StatusUnauthorized)
+			})
+			mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"token":"token","expires_in":7200}`))
+			})
+
+			count := testutil.ToFloat64(metrics.FetchTokenCount)
+			failureCount := testutil.ToFloat64(metrics.FetchTokenFailureCount)
+			var before dto.Metric
+			assert.NoError(metrics.FetchTokenDuration.Write(&before))
+
+			tokenCache := NewTokenCache()
+			for range 2 {
+				err := tokenCache.Fetch(t.Context(), &Endpoint{Addr: server.URL}, "team/app", mockCredential)
+				assert.Equal(tc.sampleCount > 0, err == nil)
+			}
+
+			var after dto.Metric
+			assert.NoError(metrics.FetchTokenDuration.Write(&after))
+			assert.Equal(count+tc.count, testutil.ToFloat64(metrics.FetchTokenCount))
+			assert.Equal(failureCount+tc.failureCount, testutil.ToFloat64(metrics.FetchTokenFailureCount))
+			assert.Equal(before.GetHistogram().GetSampleCount()+tc.sampleCount, after.GetHistogram().GetSampleCount())
 		})
 	}
 }
