@@ -392,6 +392,65 @@ func (a *APIV1TestSuite) TestMount(t *testing.T) {
 	nydusd.VerifyByPath(t, rootFs.FileTree, config.MountPath)
 }
 
+// A daemon started with --rafs-only serves RAFS mounted through the API, and refuses a
+// passthroughfs mount, which a daemon started without the flag accepts.
+func (a *APIV1TestSuite) TestRafsOnly(t *testing.T) {
+
+	ctx := tool.DefaultContext(t)
+
+	ctx.PrepareWorkDir(t)
+	defer ctx.Destroy(t)
+
+	source := filepath.Join(ctx.Env.WorkDir, "rootfs")
+	rootFs := texture.MakeLowerLayer(t, source)
+
+	rafs := a.buildLayer(t, ctx, rootFs)
+
+	start := func(rafsOnly bool) (*tool.Nydusd, tool.NydusdConfig) {
+		config := tool.NydusdConfig{
+			NydusdPath:  ctx.Binary.Nydusd,
+			MountPath:   ctx.Env.MountDir,
+			APISockPath: filepath.Join(ctx.Env.WorkDir, "nydusd-api.sock"),
+			ConfigPath:  filepath.Join(ctx.Env.WorkDir, "nydusd-config.fusedev.json"),
+			RafsOnly:    rafsOnly,
+		}
+		nydusd, err := tool.NewNydusd(config)
+		require.NoError(t, err)
+		require.NoError(t, nydusd.Mount())
+		return nydusd, config
+	}
+
+	nydusd, config := start(true)
+	err := nydusd.MountPassthroughByAPI(source, "/shared")
+	require.ErrorContains(t, err, "--rafs-only")
+
+	config.BootstrapPath = rafs
+	config.MountPath = "/mount"
+	config.BackendType = "localfs"
+	config.BackendConfig = fmt.Sprintf(`{"dir": "%s"}`, ctx.Env.BlobDir)
+	config.BlobCacheDir = ctx.Env.CacheDir
+	config.CacheType = ctx.Runtime.CacheType
+	config.CacheCompressed = ctx.Runtime.CacheCompressed
+	config.RafsMode = ctx.Runtime.RafsMode
+	config.EnablePrefetch = ctx.Runtime.EnablePrefetch
+	config.DigestValidate = false
+	config.AmplifyIO = ctx.Runtime.AmplifyIO
+	require.NoError(t, nydusd.MountByAPI(config))
+	nydusd.VerifyByPath(t, rootFs.FileTree, config.MountPath)
+	require.NoError(t, nydusd.UmountByAPI(config.MountPath))
+	require.NoError(t, nydusd.Umount())
+
+	nydusd, _ = start(false)
+	defer func() {
+		require.NoError(t, nydusd.Umount())
+	}()
+	require.NoError(t, nydusd.MountPassthroughByAPI(source, "/shared"))
+	defer func() {
+		require.NoError(t, nydusd.UmountByAPI("/shared"))
+	}()
+	nydusd.VerifyByPath(t, rootFs.FileTree, "/shared")
+}
+
 func (a *APIV1TestSuite) TestHotReloadConfig(t *testing.T) {
 
 	ctx := tool.DefaultContext(t)

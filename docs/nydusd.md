@@ -443,6 +443,12 @@ curl --unix-socket api.sock \
 
 The `config` field is a JSON format string that can be obtained by `cat rafs.config | jq tostring`.
 
+A FUSE daemon started without `--bootstrap` can be given a passthroughfs mount through the API too,
+so by default the kernel sends it every open and opendir, as passthroughfs needs. If the daemon will
+only serve RAFS, add `--rafs-only`: the kernel then opens files and directories without a FUSE
+request, as it does for a daemon started with `--bootstrap`, and the API refuses passthroughfs
+mounts. `--rafs-only` can't be combined with `--shared-dir`.
+
 ### Multiple Pseudo Mounts
 
 One single nydusd can have multiple pseudo mounts within a mountpoint.
