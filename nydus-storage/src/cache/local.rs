@@ -12,12 +12,13 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 use crate::chunk_group_map::{current_boot_tag, ChunkGroupMap};
+use crate::io::{pread_aligned, pwrite_all, AlignedBuf, DIRECT_ALIGN};
 use crate::ondemand::OndemandRecorder;
 
 use super::chunk_group_lock::ChunkGroupLocks;
@@ -84,12 +85,18 @@ pub struct LocalBlobCache {
     /// The data file, held open for the cache's lifetime: a file removed and
     /// created again at the path would otherwise inherit the ready bits of the
     /// old one, and [`Self::ensure_data_file_linked`] stops publishing into a
-    /// removed one.
+    /// removed one. It is the only handle on the file: the cache's own reads
+    /// and writes and the `cache_fd()` consumers (fileio, NBD, ublk,
+    /// userfaultfd) all go through it, so none of them can bypass the
+    /// `direct_io` setting.
     data_file: File,
 
-    /// The read-only mapping of the data file, created once every chunk group
-    /// is ready.
-    data_mmap: OnceLock<memmap2::Mmap>,
+    /// Whether `data_file` is open with `O_DIRECT`: requested through
+    /// `cache_direct_io` and supported by the cache directory's filesystem.
+    /// Direct I/O keeps the raw cache bytes out of the page cache. It is
+    /// cleared if the filesystem rejects a direct write, see
+    /// [`Self::reopen_buffered`].
+    direct_io: AtomicBool,
 
     /// The path of the prefetch lock file.
     prefetch_lock_path: PathBuf,
@@ -182,12 +189,15 @@ impl LocalBlobCache {
         let chunk_group_map =
             ChunkGroupMap::open(&chunk_group_map_path, blob_metadata.chunk_group_count())?;
         let data_path = path(".blob.data");
-        let data_file = Self::open_data_file(
+        // Creates and sizes the file; the handle it returns is replaced below
+        // by one opened with the configured I/O mode.
+        Self::open_data_file(
             &chunk_group_map,
             &data_path,
             blob_metadata.logical_size(),
             chunk_group_map_existed,
         )?;
+        let (data_file, direct_io) = Self::open_data_handle(&data_path, options.cache_direct_io)?;
         let recorded_chunk_groups = (0..blob_metadata.chunk_group_count())
             .map(|_| AtomicBool::new(false))
             .collect();
@@ -203,7 +213,7 @@ impl LocalBlobCache {
             recorded_chunk_groups,
             data_path,
             data_file,
-            data_mmap: OnceLock::new(),
+            direct_io: AtomicBool::new(direct_io),
             prefetch_lock_path: path(".prefetch.lock"),
             backend,
             ondemand_recorder,
@@ -348,6 +358,79 @@ impl LocalBlobCache {
         Ok(file)
     }
 
+    /// Opens the data file for reading and writing, with `O_DIRECT` when
+    /// `direct` is requested. A filesystem without `O_DIRECT` support (e.g.
+    /// tmpfs) rejects that open, in which case the file is opened buffered and
+    /// the caller is told so.
+    fn open_data_handle(path: &Path, direct: bool) -> io::Result<(File, bool)> {
+        if direct {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(path)
+            {
+                Ok(file) => return Ok((file, true)),
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+                    ) =>
+                {
+                    warn!(
+                        "cache data file {} does not support O_DIRECT ({err}); using buffered I/O",
+                        path.display()
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map(|file| (file, false))
+    }
+
+    /// Reads `dst.len()` bytes at `offset` from the data file. With
+    /// `O_DIRECT` the read goes through an aligned window; a buffered read is
+    /// issued as is.
+    fn read_cache_data(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        if self.direct_io.load(Ordering::Acquire) {
+            let buf = pread_aligned(self.data_file.as_raw_fd(), offset, dst.len())?;
+            dst.copy_from_slice(&buf.as_slice()[..dst.len()]);
+            Ok(())
+        } else {
+            self.data_file.read_exact_at(dst, offset)
+        }
+    }
+
+    /// Replaces the `O_DIRECT` open file description behind `data_file` by a
+    /// buffered one, after the filesystem rejected a direct write. `dup3`
+    /// swaps the description behind the descriptor number itself, so every
+    /// consumer holding the descriptor from [`Self::cache_fd`] switches with
+    /// it; a read already in flight on the old description completes normally.
+    fn reopen_buffered(&self) -> io::Result<()> {
+        let buffered = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.data_path)?;
+        // SAFETY: both descriptors are open and `dup3` does not take ownership
+        // of either; `buffered` is closed when it is dropped here.
+        let ret = unsafe {
+            libc::dup3(
+                buffered.as_raw_fd(),
+                self.data_file.as_raw_fd(),
+                libc::O_CLOEXEC,
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.direct_io.store(false, Ordering::Release);
+        Ok(())
+    }
+
     /// Returns the blob meta: chunk groups, chunks, digests and compressor.
     pub fn blob_metadata(&self) -> &BlobMetadata {
         &self.blob_metadata
@@ -394,41 +477,6 @@ impl LocalBlobCache {
         }
 
         Ok(())
-    }
-
-    /// Returns the bytes `[offset, offset + len)` of the mapped data file once
-    /// every chunk group is ready, `None` before.
-    fn mapped_bytes(&self, offset: u64, len: usize) -> io::Result<Option<&[u8]>> {
-        if !self.chunk_group_map.is_all_ready() {
-            return Ok(None);
-        }
-
-        let mmap = match self.data_mmap.get() {
-            Some(mmap) => mmap,
-            None => {
-                // Check the file first: the shared bits may speak for a data
-                // file that replaced this one.
-                self.ensure_data_file_linked()?;
-
-                // SAFETY: the mapping is read-only and its bytes are final once
-                // every chunk group is ready; a racing rewrite writes the same
-                // bytes.
-                let mmap = unsafe { memmap2::MmapOptions::new().map(&self.data_file)? };
-                self.data_mmap.get_or_init(|| mmap)
-            }
-        };
-        let end = offset
-            .checked_add(len as u64)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "blob read overflow"))?;
-        if end > mmap.len() as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "blob read beyond cache data file",
-            ));
-        }
-
-        self.collect_read_metrics(self.chunk_groups(offset, end)?);
-        Ok(Some(&mmap[offset as usize..end as usize]))
     }
 
     /// Records each chunk group overlapping `[offset, offset + len)` in the
@@ -749,7 +797,7 @@ impl LocalBlobCache {
             }
 
             let mut bytes = vec![0u8; group.logical_size() as usize];
-            self.data_file.read_exact_at(&mut bytes, range.start)?;
+            self.read_cache_data(range.start, &mut bytes)?;
             if cached_chunk_group_is_intact(&self.blob_metadata, &group, &bytes) {
                 self.ensure_data_file_linked()?;
                 self.chunk_group_map.set_ready(index)?;
@@ -907,14 +955,49 @@ impl LocalBlobCache {
             .map_or(Ok(()), Err)
     }
 
-    /// Writes the validated `payload` of `group` at its chunks' offsets in the
-    /// data file and publishes the chunk group.
-    fn write_chunk_group(
+    /// Writes `group` through an aligned bounce buffer on the `O_DIRECT` data
+    /// file.
+    fn write_chunk_group_direct(
         &self,
         group: &BlobMetadataChunkGroupExtent,
         payload: &[u8],
     ) -> io::Result<()> {
-        self.ensure_data_file_linked()?;
+        let range = group.logical_range();
+        let len = usize::try_from(range.end - range.start)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "chunk group too large"))?;
+        // A chunk group is not necessarily a multiple of the direct I/O
+        // alignment, so write it through a block-aligned buffer padded to the
+        // next boundary.
+        let aligned_len = len
+            .checked_next_multiple_of(DIRECT_ALIGN)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "chunk group too large"))?;
+        let mut buffer = AlignedBuf::zeroed(aligned_len)?;
+        for (offset, bytes) in group
+            .chunks(&self.blob_metadata, payload)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?
+        {
+            let rel = usize::try_from(offset - range.start).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "chunk offset underflow")
+            })?;
+            let end = rel.checked_add(bytes.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "chunk range overflow")
+            })?;
+            buffer
+                .as_mut_slice()
+                .get_mut(rel..end)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "chunk outside group"))?
+                .copy_from_slice(bytes);
+        }
+
+        pwrite_all(self.data_file.as_raw_fd(), buffer.as_slice(), range.start)
+    }
+
+    /// Writes `group` through the buffered data file using `pwritev`.
+    fn write_chunk_group_buffered(
+        &self,
+        group: &BlobMetadataChunkGroupExtent,
+        payload: &[u8],
+    ) -> io::Result<()> {
         let chunks = group
             .chunks(&self.blob_metadata, payload)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -923,12 +1006,54 @@ impl LocalBlobCache {
             .into_iter()
             .try_for_each(|(offset, bytes)| writer.push(offset, bytes))
             .and_then(|()| writer.flush())
-            .map_err(|err| {
-                io::Error::new(
+    }
+
+    /// Writes the validated `payload` of `group` at its chunks' offsets in the
+    /// data file and publishes the chunk group.
+    fn write_chunk_group(
+        &self,
+        group: &BlobMetadataChunkGroupExtent,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        self.ensure_data_file_linked()?;
+        let write_result = if self.direct_io.load(Ordering::Acquire) {
+            self.write_chunk_group_direct(group, payload)
+        } else {
+            self.write_chunk_group_buffered(group, payload)
+        };
+        match write_result {
+            Ok(()) => {}
+            // A filesystem that accepted O_DIRECT at open may still reject an
+            // individual direct write. Reopen the data file buffered, which
+            // also switches every consumer of its descriptor, and retry rather
+            // than marking the whole cache uncached.
+            Err(err)
+                if self.direct_io.load(Ordering::Acquire)
+                    && matches!(
+                        err.raw_os_error(),
+                        Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+                    ) =>
+            {
+                warn!(
+                    "O_DIRECT write of chunk group {} failed ({err}); reopening the cache data file buffered and retrying",
+                    group.index()
+                );
+                self.reopen_buffered()?;
+                self.write_chunk_group_buffered(group, payload)
+                    .map_err(|err| {
+                        io::Error::new(
+                            err.kind(),
+                            CacheWriteFailure(format!("failed to write the cache file: {err}")),
+                        )
+                    })?;
+            }
+            Err(err) => {
+                return Err(io::Error::new(
                     err.kind(),
                     CacheWriteFailure(format!("failed to write the cache file: {err}")),
-                )
-            })?;
+                ));
+            }
+        }
 
         // Check again: the file may have been removed during the write.
         self.ensure_data_file_linked()?;
@@ -949,9 +1074,9 @@ impl LocalBlobCache {
                 let range = group.logical_range();
                 let start = range.start.max(offset);
                 let stop = range.end.min(end);
-                self.data_file.read_exact_at(
-                    &mut dst[(start - offset) as usize..(stop - offset) as usize],
+                self.read_cache_data(
                     start,
+                    &mut dst[(start - offset) as usize..(stop - offset) as usize],
                 )?;
                 continue;
             }
@@ -1027,15 +1152,10 @@ impl BlobCache for LocalBlobCache {
         }
 
         self.record_ondemand_range(offset, dst.len());
-        if let Some(bytes) = self.mapped_bytes(offset, dst.len())? {
-            dst.copy_from_slice(bytes);
-            return Ok(());
-        }
-
         match self.ensure_bytes(offset, dst.len() as u64) {
             // Read the data file at the offset, as it mirrors the padded
             // address space.
-            Ok(()) => self.data_file.read_exact_at(dst, offset),
+            Ok(()) => self.read_cache_data(offset, dst),
             // Serve the read from the backend when the data file refuses the
             // write.
             Err(err) if CacheWriteFailure::is(&err) => {
@@ -1058,11 +1178,6 @@ impl BlobCache for LocalBlobCache {
             return Ok(());
         }
 
-        if let Some(bytes) = self.mapped_bytes(offset, len)? {
-            self.record_ondemand_range(offset, len);
-            return writer.write_all(bytes);
-        }
-
         super::write_data_via_scratch(self, offset, len, writer)
     }
 
@@ -1072,7 +1187,12 @@ impl BlobCache for LocalBlobCache {
         Ok(self.data_path.clone())
     }
 
-    /// Returns the raw file descriptor of the backing data file.
+    /// Returns the raw file descriptor of the data file, the cache's only
+    /// handle on it: opened with `O_DIRECT` when `cache_direct_io` is enabled,
+    /// so consumers that copy ranges out of the cache file (fileio, NBD, ublk,
+    /// userfaultfd) keep the raw cache bytes out of the page cache as well.
+    /// They read through [`pread_aligned`](nydus_storage::io::pread_aligned),
+    /// whose aligned window satisfies `O_DIRECT`.
     fn cache_fd(&self) -> io::Result<RawFd> {
         Ok(self.data_file.as_raw_fd())
     }
@@ -1784,6 +1904,54 @@ mod tests {
     }
 
     #[test]
+    fn cache_direct_io_is_off_by_default_and_can_be_enabled() {
+        let groups: Vec<Vec<Vec<u8>>> = (1..=4u8)
+            .map(|fill| vec![vec![fill; 12288], vec![!fill; 3996]])
+            .collect();
+        let (data, meta) = from_chunk_groups(
+            BlobMetadataCompressor::Zstd,
+            16384,
+            &groups,
+            Some(BlobMetadataDigester::Blake3),
+        );
+        let image = uncompressed_data(&groups);
+
+        // Off by default: the data file is open buffered.
+        let options = CacheOptions {
+            fetch_size: 0,
+            ..CacheOptions::default()
+        };
+        assert!(!options.cache_direct_io);
+        let cache_dir = tempdir().unwrap();
+        let backend = Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data.clone(), &meta));
+        let buffered =
+            LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend, options).unwrap();
+        assert!(!buffered.direct_io.load(Ordering::Acquire));
+        drop(buffered);
+
+        // Enabled: the data file carries O_DIRECT whenever the cache
+        // directory's filesystem supports it, and reads are still served.
+        // The one descriptor serves `cache_fd()` consumers too, so they cannot
+        // read the raw cache bytes through the page cache behind its back.
+        let options = CacheOptions {
+            fetch_size: 0,
+            cache_direct_io: true,
+            ..CacheOptions::default()
+        };
+        let cache_dir = tempdir().unwrap();
+        let backend = Arc::new(FaultBackend::in_memory().with_blob(BLOB_ID, data, &meta));
+        let direct = LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend, options).unwrap();
+        let mut buf = vec![0u8; 100];
+        direct.read_at(16384, &mut buf).unwrap();
+        assert_eq!(buf, image[16384..16484]);
+        assert_eq!(direct.cache_fd().unwrap(), direct.data_file.as_raw_fd());
+        // SAFETY: `F_GETFL` only queries the descriptor's status flags.
+        let flags = unsafe { libc::fcntl(direct.cache_fd().unwrap(), libc::F_GETFL) };
+        let is_direct = flags & libc::O_DIRECT != 0;
+        assert_eq!(is_direct, direct.direct_io.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn read_at_rejects_a_bad_crc32_unless_checksums_are_skipped() {
         let groups: Vec<Vec<Vec<u8>>> = (1..=4u8)
             .map(|fill| vec![vec![fill; 12288], vec![!fill; 3996]])
@@ -1817,6 +1985,7 @@ mod tests {
         let options = CacheOptions {
             skip_verify_checksums: true,
             fetch_size: 0,
+            ..CacheOptions::default()
         };
         let unchecked =
             LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend, options).unwrap();
@@ -1850,6 +2019,7 @@ mod tests {
         assert_eq!(backend.read_calls(), 1);
 
         cache.data_file = File::open(&cache.data_path).unwrap();
+        cache.direct_io.store(false, Ordering::Release);
         let mut all = vec![0u8; image.len()];
         cache.read_at(0, &mut all).unwrap();
         assert_eq!(all, image);
@@ -2680,6 +2850,7 @@ mod tests {
                 let options = CacheOptions {
                     skip_verify_checksums,
                     fetch_size: 0,
+                    ..CacheOptions::default()
                 };
                 let cache =
                     LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options)
@@ -2832,6 +3003,7 @@ mod tests {
             let options = CacheOptions {
                 skip_verify_checksums,
                 fetch_size: 0,
+                ..CacheOptions::default()
             };
             let cache =
                 LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options)
@@ -2865,6 +3037,7 @@ mod tests {
             let options = CacheOptions {
                 skip_verify_checksums,
                 fetch_size: 0,
+                ..CacheOptions::default()
             };
             let cache =
                 LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options)
@@ -2909,6 +3082,7 @@ mod tests {
         let options = CacheOptions {
             skip_verify_checksums: true,
             fetch_size: 0,
+            ..CacheOptions::default()
         };
         let old =
             LocalBlobCache::open(BLOB_ID, 1, cache_dir.path(), backend.clone(), options).unwrap();

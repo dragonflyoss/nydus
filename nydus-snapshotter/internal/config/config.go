@@ -363,7 +363,8 @@ func New() *Config {
 					},
 				},
 				Storage: NydusStorageConfig{
-					FetchSize: DefaultNydusdStorageFetchSize,
+					FetchSize:     DefaultNydusdStorageFetchSize,
+					CacheDirectIO: DefaultNydusdStorageCacheDirectIO,
 				},
 				Prefetch: NydusPrefetchConfig{
 					ConcurrentBlobCount:    DefaultNydusdPrefetchConcurrentBlobCount,

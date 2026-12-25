@@ -83,7 +83,7 @@ func TestConfig_Load(t *testing.T) {
 				assert.Equal("app=cr-credential", cfg.Keychain.KubeSecret.LabelSelector)
 				assert.Equal(20*time.Second, cfg.Nydusd.MountTimeout)
 				assert.Equal("/run/nydus-other", cfg.Nydusd.Config.RuntimeDir)
-				assert.Equal(NydusStorageConfig{Dir: "/data/nydus-cache", SkipVerifyChecksums: true, FetchSize: 4 << 20}, cfg.Nydusd.Config.Storage)
+				assert.Equal(NydusStorageConfig{Dir: "/data/nydus-cache", SkipVerifyChecksums: true, FetchSize: 4 << 20, CacheDirectIO: false}, cfg.Nydusd.Config.Storage)
 				assert.Equal("/data/nydus-cache", cfg.CacheDir())
 				assert.Equal(NydusPrefetchConfig{ConcurrentBlobCount: 4, ConcurrentRequestCount: 6, RequestTimeout: 2 * time.Hour, RetryInterval: 3 * time.Hour, Scope: "ondemand"}, cfg.Nydusd.Config.Prefetch)
 				assert.Equal("debug", cfg.Nydusd.Log.Level)

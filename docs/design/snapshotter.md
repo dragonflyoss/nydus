@@ -823,6 +823,10 @@ nydusd:
       # Compressed bytes one on-demand read covers, 0 for the missed chunk
       # group alone.
       fetch_size: 2097152
+      # Read and write the cache data files with O_DIRECT so the raw cache
+      # bytes stay out of the page cache. Off by default; a file system
+      # without O_DIRECT support is read and written buffered.
+      cache_direct_io: false
     prefetch:
       # Blobs prefetched at once.
       concurrent_blob_count: 4

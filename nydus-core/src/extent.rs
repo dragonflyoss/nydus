@@ -3,14 +3,12 @@
 //! [`NydusCore`](crate::NydusCore) flat-device view and the per-file
 //! [`Node`](crate::entry::Node) API.
 
-use std::collections::HashMap;
 use std::io;
 use std::os::fd::RawFd;
-use std::sync::RwLock;
 
 use crate::reader::ErofsReader;
 use nydus_error::{Context, Error, Result};
-use nydus_storage::io::pread_exact;
+use nydus_storage::io::pread_aligned;
 
 /// One resolved extent: maps `[source_offset, source_offset + len)` of the
 /// source view to its mmap-ready backing location `(fd, offset)`, in the
@@ -226,39 +224,21 @@ impl<'a> ExtentResolver<'a> {
     }
 }
 
-/// Lazily-built cache of read-only shared mappings of the files backing the
-/// flattened device, keyed by fd. A file is mapped on first use; a copy that
-/// cannot be served from a mapping falls back to `pread`.
-///
-/// Serving a block request with `pread` costs a syscall plus a
-/// `copy_to_user` of the whole payload; copying out of a `MAP_SHARED`
-/// mapping of the same page cache costs about half as much, which matters
-/// because a queue thread is CPU bound at high IOPS.
-///
-/// The backing files never shrink — the bootstrap is opened read-only and
-/// each blob cache file is sized to the blob's dense address space when it is
-/// prepared — so a mapping stays valid for the life of the device and cannot
-/// fault with `SIGBUS`. A range that reaches past a mapping (a file that grew
-/// after it was mapped) simply falls back to `pread`.
+/// Reads the files backing the flattened device through aligned `pread`, so a
+/// cache file opened with `O_DIRECT` bypasses the page cache instead of being
+/// mapped. The type keeps no state: the aligned bounce buffer is allocated per
+/// call, and the backing files never shrink, so a read reaching past the end of
+/// a file still returns the zero-filled tail a sparse block device expects.
 #[derive(Default)]
-pub struct MmapCache {
-    maps: RwLock<HashMap<RawFd, Mapping>>,
-}
+pub struct ExtentCache;
 
-/// A single `mmap`ed file. `addr` is kept as a `usize` so the map stays
-/// `Send`/`Sync`: the mapping is read-only and shared by all queue threads.
-struct Mapping {
-    addr: usize,
-    len: usize,
-}
-
-impl MmapCache {
+impl ExtentCache {
     /// Copy `ranges` into `buf`, where `buf` starts at flattened device `offset`.
     ///
     /// `fetch_flat_ranges` returns ranges ordered by `source_offset`, but it may
     /// stop short of the requested length (e.g. past `flat_size`). Any byte not
-    /// covered by a range — before, between or after them — reads as zero, which is
-    /// what a block device with sparse backing returns.
+    /// covered by a range - before, between or after them - reads as zero, which
+    /// is what a block device with sparse backing returns.
     pub fn copy_ranges(
         &self,
         ranges: &[Extent],
@@ -295,8 +275,9 @@ impl MmapCache {
             let src_offset = range.offset + clipped + (cursor - start) as u64;
             if range.fd == zero_fd {
                 dst.fill(0);
-            } else if !self.copy(range.fd, src_offset, dst) {
-                pread_exact(range.fd, dst, src_offset)?;
+            } else {
+                let buf = pread_aligned(range.fd, src_offset, dst.len())?;
+                dst.copy_from_slice(&buf.as_slice()[..dst.len()]);
             }
             cursor = end;
         }
@@ -305,86 +286,6 @@ impl MmapCache {
             buf[cursor..].fill(0);
         }
         Ok(())
-    }
-
-    /// Copy `dst.len()` bytes at `offset` of `fd` out of its mapping, mapping
-    /// the file on first use. Returns false when the copy could not be served
-    /// from a mapping and the caller must fall back to `pread`.
-    fn copy(&self, fd: RawFd, offset: u64, dst: &mut [u8]) -> bool {
-        if let Ok(maps) = self.maps.read() {
-            if let Some(map) = maps.get(&fd) {
-                return map.copy(offset, dst);
-            }
-        }
-
-        let Some(map) = Mapping::new(fd) else {
-            return false;
-        };
-        let Ok(mut maps) = self.maps.write() else {
-            return false;
-        };
-        // A racing thread may have mapped the same fd already; keep the
-        // existing mapping and drop ours.
-        maps.entry(fd).or_insert(map).copy(offset, dst)
-    }
-}
-
-impl Mapping {
-    fn new(fd: RawFd) -> Option<Self> {
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(fd, &mut stat) } != 0 {
-            return None;
-        }
-        let len = usize::try_from(stat.st_size).ok().filter(|len| *len > 0)?;
-        // SAFETY: `fd` is a readable regular file owned by the core and
-        // kept open for the whole life of the device.
-        let addr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                fd,
-                0,
-            )
-        };
-        if addr == libc::MAP_FAILED {
-            return None;
-        }
-        Some(Self {
-            addr: addr as usize,
-            len,
-        })
-    }
-
-    fn copy(&self, offset: u64, dst: &mut [u8]) -> bool {
-        let Ok(offset) = usize::try_from(offset) else {
-            return false;
-        };
-        let Some(end) = offset.checked_add(dst.len()) else {
-            return false;
-        };
-        if end > self.len {
-            return false;
-        }
-        // SAFETY: `[offset, end)` is inside the mapping, which stays alive and
-        // read-only until this `Mapping` is dropped.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                (self.addr as *const u8).add(offset),
-                dst.as_mut_ptr(),
-                dst.len(),
-            );
-        }
-        true
-    }
-}
-
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        // SAFETY: `addr`/`len` come from a successful `mmap` and are unmapped
-        // exactly once.
-        unsafe { libc::munmap(self.addr as *mut libc::c_void, self.len) };
     }
 }
 
@@ -425,7 +326,7 @@ mod tests {
         ];
 
         let mut buf = [0xffu8; 12];
-        MmapCache::default()
+        ExtentCache
             .copy_ranges(&ranges, 0, ZERO_FD, &mut buf)
             .unwrap();
         assert_eq!(&buf, b"BOOTBLOBDATA");
@@ -439,7 +340,7 @@ mod tests {
         let ranges = [range(ZERO_FD, 0, 4, 0), range(blob.as_raw_fd(), 0, 4, 4)];
 
         let mut buf = [0xffu8; 12];
-        MmapCache::default()
+        ExtentCache
             .copy_ranges(&ranges, 0, ZERO_FD, &mut buf)
             .unwrap();
         assert_eq!(&buf, b"\0\0\0\0DATA\0\0\0\0");
@@ -457,7 +358,7 @@ mod tests {
         ];
 
         let mut buf = [0xffu8; 12];
-        MmapCache::default()
+        ExtentCache
             .copy_ranges(&ranges, 0, ZERO_FD, &mut buf)
             .unwrap();
         assert_eq!(&buf, b"HEAD\0\0\0\0TAIL");
@@ -472,7 +373,7 @@ mod tests {
         let ranges = [range(blob.as_raw_fd(), 0, 8, 2)];
 
         let mut buf = [0xffu8; 4];
-        MmapCache::default()
+        ExtentCache
             .copy_ranges(&ranges, 4, ZERO_FD, &mut buf)
             .unwrap();
         assert_eq!(&buf, b"2345");
@@ -484,7 +385,7 @@ mod tests {
         let ranges = [range(blob.as_raw_fd(), 0, 10, 0)];
 
         let mut buf = [0xffu8; 4];
-        MmapCache::default()
+        ExtentCache
             .copy_ranges(&ranges, 0, ZERO_FD, &mut buf)
             .unwrap();
         assert_eq!(&buf, b"0123");
@@ -493,9 +394,7 @@ mod tests {
     #[test]
     fn zero_fills_when_no_range_is_returned() {
         let mut buf = [0xffu8; 8];
-        MmapCache::default()
-            .copy_ranges(&[], 0, ZERO_FD, &mut buf)
-            .unwrap();
+        ExtentCache.copy_ranges(&[], 0, ZERO_FD, &mut buf).unwrap();
         assert_eq!(&buf, &[0u8; 8]);
     }
 }

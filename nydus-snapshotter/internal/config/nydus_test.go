@@ -111,6 +111,7 @@ func TestNydusConfig_Save(t *testing.T) {
 						"dir":                   "/var/lib/nydus-snapshotter/cache",
 						"skip_verify_checksums": true,
 						"fetch_size":            4 << 20,
+						"cache_direct_io":       false,
 					},
 					"prefetch": map[string]any{
 						"concurrent_blob_count":    4,
