@@ -809,8 +809,9 @@ impl RafsInode for OndiskInodeWrapper {
         let tail_chunk_index = self.get_chunk_count() - 1;
         let is_tarfs_mode = state.is_tarfs();
         let content_offset = (offset % chunk_size as u64) as u32;
-        let mut left = std::cmp::min(self.size() - offset, size as u64) as u32;
-        let mut content_len = std::cmp::min(chunk_size - content_offset, left);
+        // Prefetch asks for whole files, so the length may not fit into a `u32`.
+        let mut left = std::cmp::min(self.size() - offset, size as u64);
+        let mut content_len = std::cmp::min((chunk_size - content_offset) as u64, left) as u32;
         let desc = self
             .make_chunk_io(
                 &state,
@@ -826,12 +827,12 @@ impl RafsInode for OndiskInodeWrapper {
 
         let mut descs = BlobIoVec::new(desc.blob.clone());
         descs.push(desc);
-        left -= content_len;
+        left -= content_len as u64;
         if left != 0 {
             // Handle the rest of chunks since they shares the same content length = 0.
             for c in chunks.iter().skip(1) {
                 curr_chunk_index += 1;
-                content_len = std::cmp::min(chunk_size, left);
+                content_len = std::cmp::min(chunk_size as u64, left) as u32;
                 let desc = self
                     .make_chunk_io(
                         &state,
@@ -849,7 +850,7 @@ impl RafsInode for OndiskInodeWrapper {
                     descs = BlobIoVec::new(desc.blob.clone());
                 }
                 descs.push(desc);
-                left -= content_len;
+                left -= content_len as u64;
                 if left == 0 {
                     break;
                 }
@@ -1593,6 +1594,130 @@ impl BlobV5ChunkInfo for TarfsChunkInfoV6 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nydus_storage::device::BlobFeatures;
+    use vmm_sys_util::tempfile::TempFile;
+
+    const TEST_CHUNK_SIZE: u32 = 0x10_0000;
+
+    // Build a regular file of `size` bytes which needs metadata only, no file data. It uses tarfs
+    // mode because chunks can then be resolved without a blob device. Chunks before
+    // `second_blob_chunk` belong to blob 0, the other ones to blob 1.
+    fn new_regular_inode(size: u64, second_blob_chunk: u32) -> OndiskInodeWrapper {
+        let mut inode = RafsV6InodeExtended::new();
+        inode.set_size(size);
+        inode.set_mode(libc::S_IFREG as u16 | 0o644);
+        inode.set_nlink(1);
+        inode.set_chunk_based_layout();
+
+        let inode_offset = EROFS_BLOCK_SIZE_4096 as usize;
+        let mut buf = vec![0u8; inode_offset];
+        buf.extend_from_slice(inode.as_ref());
+        for idx in 0..div_round_up(size, TEST_CHUNK_SIZE as u64) as u32 {
+            let mut addr = RafsV6InodeChunkAddr::new();
+            addr.set_blob_index((idx >= second_blob_chunk) as u32);
+            addr.set_blob_ci_index(idx);
+            addr.set_block_addr(idx * (TEST_CHUNK_SIZE >> EROFS_BLOCK_BITS_9));
+            buf.extend_from_slice(addr.as_ref());
+        }
+        let file = TempFile::new().unwrap().into_file();
+        std::io::Write::write_all(&mut &file, &buf).unwrap();
+
+        let meta = RafsSuperMeta {
+            flags: RafsSuperFlags::TARTFS_MODE,
+            chunk_size: TEST_CHUNK_SIZE,
+            ..Default::default()
+        };
+        let mut state = DirectMappingState::new(&meta);
+        // Safe because nothing changes the temporary file after this point.
+        state.map = unsafe { FileMapState::new(file, 0, buf.len(), false) }.unwrap();
+        for idx in 0..2 {
+            state.blob_table.entries.push(Arc::new(BlobInfo::new(
+                idx,
+                format!("blob{}", idx),
+                size,
+                size,
+                TEST_CHUNK_SIZE,
+                0,
+                BlobFeatures::empty(),
+            )));
+        }
+
+        let mapping = DirectSuperBlockV6::new(&meta);
+        mapping.state.store(Arc::new(state));
+        let state = mapping.state.load();
+        OndiskInodeWrapper::new(&state, mapping.clone(), inode_offset).unwrap()
+    }
+
+    // Check that the io vectors cover `[offset, offset + size)` of the file without holes.
+    fn check_bio_vecs(vecs: &[BlobIoVec], offset: u64, size: u64) {
+        let mut pos = offset;
+        for vec in vecs {
+            for idx in 0..vec.len() {
+                let desc = vec.blob_io_desc(idx).unwrap();
+                let chunk_start = desc.chunkinfo.id() as u64 * TEST_CHUNK_SIZE as u64;
+                assert_eq!(chunk_start + desc.offset as u64, pos);
+                assert!(desc.size > 0 && desc.offset + desc.size <= TEST_CHUNK_SIZE);
+                pos += desc.size as u64;
+            }
+        }
+        assert_eq!(pos - offset, size);
+    }
+
+    #[test]
+    fn test_alloc_bio_vecs_whole_file() {
+        const GIB: u64 = 1 << 30;
+        let device = BlobDevice::default();
+
+        for size in [
+            1,
+            3 * GIB,
+            4 * GIB - 1,
+            4 * GIB,
+            4 * GIB + 1,
+            5 * GIB,
+            9 * GIB + 4097,
+        ] {
+            let inode = new_regular_inode(size, u32::MAX);
+            let vecs = inode
+                .alloc_bio_vecs(&device, 0, size as usize, false)
+                .unwrap();
+            assert_eq!(vecs.len(), 1);
+            assert_eq!(vecs[0].size(), size);
+            check_bio_vecs(&vecs, 0, size);
+        }
+    }
+
+    #[test]
+    fn test_alloc_bio_vecs_large_file_ranges() {
+        const GIB: u64 = 1 << 30;
+        let device = BlobDevice::default();
+        let size = 9 * GIB + 4097;
+
+        // The first 4 GiB are in blob 0, the rest is in blob 1.
+        let inode = new_regular_inode(size, (4 * GIB / TEST_CHUNK_SIZE as u64) as u32);
+        let vecs = inode
+            .alloc_bio_vecs(&device, 0, size as usize, false)
+            .unwrap();
+        assert_eq!(vecs.len(), 2);
+        assert_eq!((vecs[0].blob_index(), vecs[0].size()), (0, 4 * GIB));
+        assert_eq!((vecs[1].blob_index(), vecs[1].size()), (1, size - 4 * GIB));
+        check_bio_vecs(&vecs, 0, size);
+
+        // More than 4 GiB from an offset inside a chunk, also with a size beyond the end of file.
+        let offset = GIB + 123;
+        for len in [size - offset, size] {
+            let vecs = inode
+                .alloc_bio_vecs(&device, offset, len as usize, false)
+                .unwrap();
+            check_bio_vecs(&vecs, offset, size - offset);
+        }
+
+        // A small read across the 4 GiB boundary.
+        let vecs = inode
+            .alloc_bio_vecs(&device, 4 * GIB - 10, 100, true)
+            .unwrap();
+        check_bio_vecs(&vecs, 4 * GIB - 10, 100);
+    }
 
     #[test]
     fn test_direct_mapping_state() {
