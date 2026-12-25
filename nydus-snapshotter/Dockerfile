@@ -1,4 +1,4 @@
-FROM quay.io/pypa/manylinux2014:latest@sha256:5146d863e392b5de74ce7440113ab7dafcd68e06055c4d9f716211b5fcb07afd AS nydus-builder
+FROM quay.io/pypa/manylinux2014:latest@sha256:84f098d952c602bbfa49533a473a189e95ba2e9b5cb41a3eb3ee6fa46d8b8970 AS nydus-builder
 
 ARG PROTOC_VERSION=21.12
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
