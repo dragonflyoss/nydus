@@ -824,6 +824,35 @@ impl RafsSuper {
         Ok((rs, reader))
     }
 
+    /// Load a RAFS v6 super block from a copy of an in-memory bootstrap.
+    ///
+    /// Unlike `load_from_file`, it never creates a blob device, so call `create_blob_device` when
+    /// chunk information must come from the blobs. Blob IDs are taken from the bootstrap as
+    /// stored, because there is no meta file path to correct them from. For a bootstrap extracted
+    /// from a data blob, first call `set_blob_id_from_meta_path` with a path named by that blob's
+    /// ID.
+    pub fn load_from_bytes(
+        bytes: &[u8],
+        config: Arc<ConfigV2>,
+        is_chunk_dict: bool,
+    ) -> Result<Self> {
+        let validate_digest = config
+            .rafs
+            .as_ref()
+            .map(|rafs| rafs.validate)
+            .unwrap_or_default();
+        let mut rs = RafsSuper {
+            mode: RafsMode::Direct,
+            validate_digest,
+            ..Default::default()
+        };
+        rs.meta.is_chunk_dict = is_chunk_dict;
+        if !rs.try_load_v6_from_bytes(bytes)? {
+            return Err(Error::other("invalid RAFS v6 superblock"));
+        }
+        Ok(rs)
+    }
+
     /// Load RAFS metadata and optionally cache inodes.
     pub(crate) fn load(&mut self, r: &mut RafsIoReader) -> Result<()> {
         // Try to load the filesystem as Rafs v5
