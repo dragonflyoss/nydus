@@ -883,9 +883,9 @@ dependencies = [
 
 [[package]]
 name = "dragonfly-api"
-version = "2.3.10"
+version = "2.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d135bdd4d856946953e4c2bd007d69a8f8841e53401bec8b4f48daf39b0515de"
+checksum = "e28eca62df6eeafdb8337b34be0cd2354aaf6ec201ff3057b79c292508ac88bc"
 dependencies = [
  "prost",
  "prost-types",
@@ -899,9 +899,9 @@ dependencies = [
 
 [[package]]
 name = "dragonfly-client-request"
-version = "1.15.0"
+version = "1.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e223b27075996a242a753e082ff2e412d26db71a6d93d7de582f267d273a6627"
+checksum = "81fd436c7b69f52164ee096bf5204b53d5904b96109f1501a9f3211c87d23c83"
 dependencies = [
  "async-trait",
  "backon",
