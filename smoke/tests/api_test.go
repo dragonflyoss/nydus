@@ -142,6 +142,63 @@ func (a *APIV1TestSuite) TestMetrics(t *testing.T) {
 	require.Empty(t, apms)
 }
 
+// A stat after a file is closed is answered from the kernel's attribute cache: RAFS mounts
+// without the FUSE writeback cache, which would mark the attributes stale on every close.
+func (a *APIV1TestSuite) TestStatAfterCloseSendsNoGetattr(t *testing.T) {
+
+	ctx := tool.DefaultContext(t)
+
+	ctx.PrepareWorkDir(t)
+	defer ctx.Destroy(t)
+
+	rootFs := texture.MakeLowerLayer(t, filepath.Join(ctx.Env.WorkDir, "root-fs"))
+
+	rafs := a.buildLayer(t, ctx, rootFs)
+
+	nydusd, err := tool.NewNydusd(tool.NydusdConfig{
+		NydusdPath:      ctx.Binary.Nydusd,
+		BootstrapPath:   rafs,
+		ConfigPath:      filepath.Join(ctx.Env.WorkDir, "nydusd-config.fusedev.json"),
+		MountPath:       ctx.Env.MountDir,
+		APISockPath:     filepath.Join(ctx.Env.WorkDir, "nydusd-api.sock"),
+		BackendType:     "localfs",
+		BackendConfig:   fmt.Sprintf(`{"dir": "%s"}`, ctx.Env.BlobDir),
+		EnablePrefetch:  ctx.Runtime.EnablePrefetch,
+		BlobCacheDir:    ctx.Env.CacheDir,
+		CacheType:       ctx.Runtime.CacheType,
+		CacheCompressed: ctx.Runtime.CacheCompressed,
+		RafsMode:        ctx.Runtime.RafsMode,
+		DigestValidate:  false,
+	})
+	require.NoError(t, err)
+
+	err = nydusd.Mount()
+	require.NoError(t, err)
+	defer func() {
+		if err := nydusd.Umount(); err != nil {
+			log.L.WithError(err).Errorf("umount")
+		}
+	}()
+
+	file := filepath.Join(ctx.Env.MountDir, "file-1")
+	readAndStat := func() {
+		require.NoError(t, a.visit(file))
+		_, err := os.Stat(file)
+		require.NoError(t, err)
+	}
+	// The first pass looks the file up and caches its attributes.
+	readAndStat()
+	before, err := nydusd.GetGlobalMetrics()
+	require.NoError(t, err)
+	for i := 0; i < 10; i++ {
+		readAndStat()
+	}
+	after, err := nydusd.GetGlobalMetrics()
+	require.NoError(t, err)
+	// fop_hits[0] counts GETATTR.
+	require.Equal(t, before.FOPS[0], after.FOPS[0])
+}
+
 func (a *APIV1TestSuite) TestPrefetch(t *testing.T) {
 
 	ctx := tool.DefaultContext(t)
