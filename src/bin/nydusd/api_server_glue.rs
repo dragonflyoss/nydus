@@ -7,6 +7,7 @@
 
 use std::io::Result;
 use std::str::FromStr;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -226,6 +227,8 @@ impl ApiServer {
     fn do_mount(&self, mountpoint: String, cmd: ApiMountCmd) -> ApiResponse {
         let fs_type = FsBackendType::from_str(&cmd.fs_type)
             .map_err(|e| ApiError::MountFilesystem(e.into()))?;
+        check_rafs_only(&fs_type, crate::RAFS_ONLY.load(Ordering::Acquire))
+            .map_err(ApiError::MountFilesystem)?;
         let fs = self.get_default_fs_service()?;
         fs.mount(FsBackendMountCmd {
             fs_type,
@@ -460,6 +463,36 @@ impl ApiServerController {
         }
         if let Some(apisock) = self.sock.as_ref() {
             std::fs::remove_file(apisock).unwrap_or_default();
+        }
+    }
+}
+
+/// Refuse a passthroughfs mount on a daemon started with `--rafs-only`: its VFS answers FUSE OPEN
+/// and OPENDIR without asking the filesystem, which passthroughfs relies on.
+fn check_rafs_only(
+    fs_type: &FsBackendType,
+    rafs_only: bool,
+) -> std::result::Result<(), DaemonErrorKind> {
+    match fs_type {
+        FsBackendType::PassthroughFs if rafs_only => Err(DaemonErrorKind::Other(
+            "passthroughfs can't be mounted: nydusd was started with --rafs-only".to_string(),
+        )),
+        FsBackendType::PassthroughFs | FsBackendType::Rafs => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rafs_only_refuses_passthroughfs_mounts() {
+        assert!(check_rafs_only(&FsBackendType::Rafs, true).is_ok());
+        assert!(check_rafs_only(&FsBackendType::Rafs, false).is_ok());
+        assert!(check_rafs_only(&FsBackendType::PassthroughFs, false).is_ok());
+        match check_rafs_only(&FsBackendType::PassthroughFs, true) {
+            Err(DaemonErrorKind::Other(msg)) => assert!(msg.contains("--rafs-only"), "{msg}"),
+            r => panic!("passthroughfs mount not refused: {r:?}"),
         }
     }
 }

@@ -90,6 +90,8 @@ type NydusdConfig struct {
 	OvlUpperDir string
 	OvlWorkDir  string
 	Writable    bool
+	// Serve only RAFS (--rafs-only).
+	RafsOnly bool
 	// UFFD config.
 	UffdSockPath string
 	LocalFsDir   string
@@ -223,6 +225,9 @@ func newNydusd(conf NydusdConfig) (*Nydusd, error) {
 	}
 	if conf.Writable {
 		args = append(args, "--writable")
+	}
+	if conf.RafsOnly {
+		args = append(args, "--rafs-only")
 	}
 
 	logrus.Infof("commad:%s %s", conf.NydusdPath, strings.Join(args, " "))
@@ -452,6 +457,36 @@ func (nydusd *Nydusd) MountByAPI(config NydusdConfig) error {
 	)
 
 	return err
+}
+
+// MountPassthroughByAPI mounts the directory source with passthroughfs at mountpoint, and
+// returns the daemon's error if it refuses.
+func (nydusd *Nydusd) MountPassthroughByAPI(source, mountpoint string) error {
+	body, err := json.Marshal(struct {
+		Source string `json:"source"`
+		Config string `json:"config"`
+		FsType string `json:"fs_type"`
+	}{
+		Source: source,
+		FsType: "passthrough_fs",
+	})
+	if err != nil {
+		return err
+	}
+	resp, err := nydusd.client.Post(
+		fmt.Sprintf("http://unix/api/v1/mount?mountpoint=%s", mountpoint),
+		"application/json",
+		bytes.NewBuffer(body),
+	)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		msg, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("mount %s: %s: %s", mountpoint, resp.Status, msg)
+	}
+	return nil
 }
 
 func (nydusd *Nydusd) Umount() error {

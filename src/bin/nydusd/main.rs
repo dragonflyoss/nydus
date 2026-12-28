@@ -14,6 +14,7 @@ extern crate nydus_api;
 
 use std::convert::TryInto;
 use std::io::{Error, ErrorKind, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use nix::sys::signal;
@@ -45,6 +46,10 @@ lazy_static! {
     static ref BTI_STRING: String = get_build_time_info().0;
     static ref BTI: BuildTimeInfo = get_build_time_info().1;
 }
+
+/// Set by `--rafs-only`. The VFS then answers FUSE OPEN and OPENDIR itself, which suits RAFS but
+/// not passthroughfs, so the API refuses passthroughfs mounts.
+static RAFS_ONLY: AtomicBool = AtomicBool::new(false);
 
 fn thread_validator(v: &str) -> std::result::Result<String, String> {
     validate_threads_configuration(v).map(|s| s.to_string())
@@ -132,6 +137,13 @@ fn append_fuse_options(app: Command) -> Command {
             .long("writable")
             .action(ArgAction::SetTrue)
             .help("Mounts FUSE filesystem in rw mode"),
+    )
+    .arg(
+        Arg::new("rafs-only")
+            .long("rafs-only")
+            .action(ArgAction::SetTrue)
+            .help("Serve only RAFS filesystems, so the kernel opens files and directories without a FUSE request; passthroughfs mounts through the API are refused")
+            .conflicts_with("shared-dir"),
     )
 }
 
@@ -489,6 +501,17 @@ fn process_fs_service(
     } else {
         None
     };
+
+    // A daemon started without `--bootstrap` mounts its filesystems through the API, so its VFS
+    // options can't come from the first mount: `--rafs-only` gives it RAFS's.
+    if args.is_present("rafs-only") {
+        if !is_fuse {
+            let e = NydusError::InvalidArguments("--rafs-only is only for FUSE".to_string());
+            return Err(e.into());
+        }
+        fs_type = FsBackendType::Rafs;
+        RAFS_ONLY.store(true, Ordering::Release);
+    }
 
     let vfs = create_vfs_backend(fs_type, is_fuse, args.is_present("hybrid-mode"))?;
     // Basically, below two arguments are essential for live-upgrade/failover/ and external management.
@@ -1024,4 +1047,28 @@ fn main() -> Result<()> {
     DAEMON_CONTROLLER.shutdown();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rafs_only_conflicts_with_shared_dir() {
+        let parse = |args: &[&str]| prepare_commandline_options().try_get_matches_from(args);
+        let m = parse(&["nydusd", "--mountpoint", "/mnt", "--rafs-only"]).unwrap();
+        assert!(m.get_flag("rafs-only"));
+        let m = parse(&["nydusd", "fuse", "--mountpoint", "/mnt", "--rafs-only"]).unwrap();
+        assert!(m.subcommand_matches("fuse").unwrap().get_flag("rafs-only"));
+        let e = parse(&[
+            "nydusd",
+            "--mountpoint",
+            "/mnt",
+            "--rafs-only",
+            "--shared-dir",
+            "/srv",
+        ])
+        .unwrap_err();
+        assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
 }
