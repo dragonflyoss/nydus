@@ -98,7 +98,12 @@ pub struct ProxySDKClient {
 const SDK_REPLICAS: usize = 1;
 
 /// The SDK request for `url`.
-fn get_request(url: &str, headers: HeaderMap, priority: Option<i32>) -> GetRequest {
+fn get_request(
+    url: &str,
+    headers: HeaderMap,
+    priority: Option<i32>,
+    timeout: Duration,
+) -> GetRequest {
     GetRequest {
         url: url.to_string(),
         header: headers,
@@ -110,7 +115,7 @@ fn get_request(url: &str, headers: HeaderMap, priority: Option<i32>) -> GetReque
         enable_task_id_based_blob_digest: true,
         priority,
         replicas: SDK_REPLICAS,
-        timeout: Duration::from_secs(5),
+        timeout,
         client_cert: None,
     }
 }
@@ -122,8 +127,9 @@ impl ProxySDKClient {
         headers: HeaderMap,
         priority: Option<i32>,
         catch_status: bool,
+        timeout: Duration,
     ) -> Result<GetResponse<Body>, ProxyError> {
-        let request = get_request(url, headers, priority);
+        let request = get_request(url, headers, priority, timeout);
         let resp = runtime().block_on(async { self.client.get(&request).await });
         match resp {
             Ok(resp) => Ok(resp),
@@ -225,8 +231,10 @@ mod tests {
             "https://registry.example.com/v2/repo/blobs/sha256:0123",
             HeaderMap::new(),
             None,
+            Duration::from_secs(7),
         );
         assert_eq!(request.replicas, 1);
+        assert_eq!(request.timeout, Duration::from_secs(7));
     }
 
     #[test]
