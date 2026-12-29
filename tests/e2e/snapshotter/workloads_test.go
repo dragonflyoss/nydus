@@ -3,15 +3,20 @@
 package snapshotter
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -20,24 +25,40 @@ import (
 
 	"github.com/containerd/containerd/api/types/runc/options"
 	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/core/containers"
 	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/pkg/cio"
+	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/oci"
 	"github.com/containerd/containerd/v2/plugins"
 	"github.com/containerd/errdefs"
+	"github.com/google/go-containerregistry/pkg/name"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
+	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/registry"
 )
+
+const erofsWorkloadDataAlignment = 2 << 20
 
 type workload struct {
 	name     string
 	args     []string
 	env      []string
 	contains string
+	needPort bool
+}
+
+type workloadConfig struct {
+	sourceRegistry string
+	concurrency    int
+	retries        int
+	timeout        time.Duration
 }
 
 var workloadCases = []workload{
@@ -156,8 +177,9 @@ rustc /tmp/main.rs -o /tmp/main && /tmp/main`},
 		contains: "perl-ok",
 	},
 	{
-		name: "nginx",
-		args: []string{"bash", "-eu", "-c", `cat <<'EOF' > /tmp/nginx.conf
+		name:     "nginx",
+		needPort: true,
+		args: []string{"bash", "-eu", "-c", `cat <<EOF > /tmp/nginx.conf
 pid /tmp/nginx.pid;
 events {}
 http {
@@ -169,7 +191,7 @@ http {
   uwsgi_temp_path /tmp/nginx-uwsgi;
   scgi_temp_path /tmp/nginx-scgi;
   server {
-    listen 127.0.0.1:18081;
+    listen 127.0.0.1:${WORKLOAD_PORT};
     root /usr/share/nginx/html;
     index index.html;
   }
@@ -179,7 +201,7 @@ nginx -c /tmp/nginx.conf -t
 nginx -c /tmp/nginx.conf
 trap 'nginx -c /tmp/nginx.conf -s quit || true' EXIT
 for _ in $(seq 1 50); do
-  if exec 3<>/dev/tcp/127.0.0.1/18081 2>/dev/null; then
+  if exec 3<>/dev/tcp/127.0.0.1/${WORKLOAD_PORT} 2>/dev/null; then
     printf 'GET / HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
     cat <&3
     exec 3>&-
@@ -191,10 +213,11 @@ exit 1`},
 		contains: "Welcome to nginx!",
 	},
 	{
-		name: "httpd",
-		args: []string{"bash", "-eu", "-c", `cat <<'EOF' > /tmp/httpd.conf
+		name:     "httpd",
+		needPort: true,
+		args: []string{"bash", "-eu", "-c", `cat <<EOF > /tmp/httpd.conf
 Include conf/httpd.conf
-Listen 127.0.0.1:18082
+Listen 127.0.0.1:${WORKLOAD_PORT}
 PidFile /tmp/httpd.pid
 ErrorLog /tmp/httpd-err.log
 EOF
@@ -203,7 +226,7 @@ httpd -f /tmp/httpd.conf -t
 httpd -f /tmp/httpd.conf
 trap 'httpd -f /tmp/httpd.conf -k stop || true' EXIT
 for _ in $(seq 1 50); do
-  if exec 3<>/dev/tcp/127.0.0.1/18082 2>/dev/null; then
+  if exec 3<>/dev/tcp/127.0.0.1/${WORKLOAD_PORT} 2>/dev/null; then
     printf 'GET / HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
     cat <&3
     exec 3>&-
@@ -215,13 +238,14 @@ exit 1`},
 		contains: "It works!",
 	},
 	{
-		name: "caddy",
-		args: []string{"sh", "-eu", "-c", `cat <<'EOF' > /tmp/Caddyfile
+		name:     "caddy",
+		needPort: true,
+		args: []string{"sh", "-eu", "-c", `cat <<EOF > /tmp/Caddyfile
 {
   admin off
   auto_https off
 }
-http://127.0.0.1:18083 {
+http://127.0.0.1:${WORKLOAD_PORT} {
   respond "caddy-ok"
 }
 EOF
@@ -231,7 +255,7 @@ pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
 i=0
 while [ "$i" -lt 50 ]; do
-  if out=$(wget -qO- http://127.0.0.1:18083/ 2>/dev/null); then
+  if out=$(wget -qO- "http://127.0.0.1:${WORKLOAD_PORT}/" 2>/dev/null); then
     echo "$out"
     exit 0
   fi
@@ -243,8 +267,9 @@ exit 1`},
 		contains: "caddy-ok",
 	},
 	{
-		name: "haproxy",
-		args: []string{"sh", "-eu", "-c", `cat <<'EOF' > /tmp/haproxy.cfg
+		name:     "haproxy",
+		needPort: true,
+		args: []string{"sh", "-eu", "-c", `cat <<EOF > /tmp/haproxy.cfg
 global
   maxconn 64
 defaults
@@ -253,7 +278,7 @@ defaults
   timeout client 5s
   timeout server 5s
 frontend f
-  bind 127.0.0.1:18084
+  bind 127.0.0.1:${WORKLOAD_PORT}
   http-request return status 200 content-type text/plain string "haproxy-ok\n"
 EOF
 haproxy -vv >/dev/null
@@ -262,14 +287,15 @@ echo haproxy-ok`},
 		contains: "haproxy-ok",
 	},
 	{
-		name: "traefik",
+		name:     "traefik",
+		needPort: true,
 		args: []string{"sh", "-eu", "-c", `traefik version >/dev/null
-traefik --api.insecure=true --entryPoints.traefik.address=127.0.0.1:18085 >/tmp/traefik.log 2>&1 &
+traefik --api.insecure=true --entryPoints.traefik.address="127.0.0.1:${WORKLOAD_PORT}" >/tmp/traefik.log 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
 i=0
 while [ "$i" -lt 50 ]; do
-  if out=$(wget -qO- http://127.0.0.1:18085/api/version 2>/dev/null); then
+  if out=$(wget -qO- "http://127.0.0.1:${WORKLOAD_PORT}/api/version" 2>/dev/null); then
     echo "$out"
     exit 0
   fi
@@ -334,11 +360,12 @@ mariadb --socket=/tmp/mrun/m.sock -Nse "CREATE DATABASE t; USE t; CREATE TABLE k
 		contains: "mariadb-ok",
 	},
 	{
-		name: "memcached",
-		args: []string{"bash", "-eu", "-c", `memcached -l 127.0.0.1 -p 18087 -d -P /tmp/mc.pid
+		name:     "memcached",
+		needPort: true,
+		args: []string{"bash", "-eu", "-c", `memcached -l 127.0.0.1 -p "${WORKLOAD_PORT}" -d -P /tmp/mc.pid
 trap 'kill "$(cat /tmp/mc.pid)" 2>/dev/null || true' EXIT
 for _ in $(seq 1 50); do
-  if exec 3<>/dev/tcp/127.0.0.1/18087 2>/dev/null; then
+  if exec 3<>/dev/tcp/127.0.0.1/${WORKLOAD_PORT} 2>/dev/null; then
     printf 'set k 0 60 12\r\nmemcached-ok\r\nget k\r\nquit\r\n' >&3
     cat <&3
     exec 3>&-
@@ -407,90 +434,62 @@ g++ -O2 /tmp/main.cpp -o /tmp/main && /tmp/main`},
 func TestWorkloads(t *testing.T) {
 	t.Parallel()
 	node := newTestNode(t)
-	sourceRegistry := "ghcr.io/dragonflyoss/nydus"
-	if v := os.Getenv("NYDUS_E2E_WORKLOAD_REGISTRY"); v != "" {
-		sourceRegistry = strings.TrimRight(v, "/")
-	}
+	cfg := loadWorkloadConfig(t)
 
-	concurrency := env.Int(t, "NYDUS_E2E_WORKLOAD_CONCURRENCY", 5)
-	retries := env.Int(t, "NYDUS_E2E_WORKLOAD_RETRIES", 3)
-	timeout := env.Duration(t, "NYDUS_E2E_WORKLOAD_TIMEOUT", 3*time.Minute)
-	if !assert.Positive(t, concurrency) || !assert.GreaterOrEqual(t, retries, 0) || !assert.Positive(t, timeout) {
-		t.FailNow()
-	}
+	forEachWorkload(t, cfg, func(t *testing.T, tc workload) {
+		reg := registry.Start(t)
+		source := fmt.Sprintf("%s/%s:latest", cfg.sourceRegistry, tc.name)
+		target := reg.Ref("workloads/"+tc.name, "nydus")
+		convertWorkload(t, source, target, cfg.retries)
 
-	sem := make(chan struct{}, concurrency)
-	total := len(workloadCases)
-	var processed, succeeded atomic.Int64
+		pulled := node.pullImage(t, target)
+		t.Cleanup(func() {
+			_ = node.client.ImageService().Delete(node.ctx, target, images.SynchronousDelete())
+		})
 
-	t.Run("run", func(t *testing.T) {
-		for _, tc := range workloadCases {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				defer func() {
-					t.Logf("[progress] %d/%d workloads processed, %d succeeded",
-						processed.Add(1), total, succeeded.Load())
-				}()
-
-				reg := registry.Start(t)
-				source := fmt.Sprintf("%s/%s:latest", sourceRegistry, tc.name)
-				target := reg.Ref("workloads/"+tc.name, "nydus")
-				convertWorkload(t, source, target, retries)
-
-				pulled := node.pullImage(t, target)
-				t.Cleanup(func() {
-					_ = node.client.ImageService().Delete(node.ctx, target, images.SynchronousDelete())
-				})
-
-				manifest, err := images.Manifest(node.ctx, node.client.ContentStore(), pulled.Target(), pulled.Platform())
-				if !assert.NoError(t, err) {
-					t.FailNow()
-				}
-
-				dataBlobs := map[string]bool{}
-				for _, layer := range manifest.Layers {
-					if layer.Annotations[labelNydusBlob] != "true" {
-						continue
-					}
-
-					dataBlobs[layer.Digest.String()] = true
-					_, err := node.client.ContentStore().Info(node.ctx, layer.Digest)
-					assert.True(t, errdefs.IsNotFound(err))
-					assert.Zero(t, reg.Faults.Count(func(r registry.Request) bool {
-						return r.Method == http.MethodGet && strings.HasSuffix(r.Path, "/blobs/"+layer.Digest.String())
-					}))
-				}
-
-				if !assert.NotEmpty(t, dataBlobs) {
-					t.FailNow()
-				}
-
-				out := node.runWorkload(t, pulled, tc, timeout)
-				assert.Contains(t, out, tc.contains)
-				blobGets := reg.Faults.Count(func(r registry.Request) bool {
-					if r.Method != http.MethodGet {
-						return false
-					}
-
-					_, digest, ok := strings.Cut(r.Path, "/blobs/")
-					return ok && dataBlobs[digest]
-				})
-				cached := false
-				for digest := range dataBlobs {
-					hex := strings.TrimPrefix(digest, "sha256:")
-					if _, err := os.Stat(filepath.Join(node.rootDir, "cache", hex+mount.CacheDataSuffix)); err == nil {
-						cached = true
-						break
-					}
-				}
-
-				assert.True(t, blobGets > 0 || cached)
-
-				succeeded.Add(1)
-			})
+		manifest, err := images.Manifest(node.ctx, node.client.ContentStore(), pulled.Target(), pulled.Platform())
+		if !assert.NoError(t, err) {
+			t.FailNow()
 		}
+
+		dataBlobs := map[string]bool{}
+		for _, layer := range manifest.Layers {
+			if layer.Annotations[labelNydusBlob] != "true" {
+				continue
+			}
+
+			dataBlobs[layer.Digest.String()] = true
+			_, err := node.client.ContentStore().Info(node.ctx, layer.Digest)
+			assert.True(t, errdefs.IsNotFound(err))
+			assert.Zero(t, reg.Faults.Count(func(r registry.Request) bool {
+				return r.Method == http.MethodGet && strings.HasSuffix(r.Path, "/blobs/"+layer.Digest.String())
+			}))
+		}
+
+		if !assert.NotEmpty(t, dataBlobs) {
+			t.FailNow()
+		}
+
+		out := node.runWorkload(t, pulled, tc, cfg.timeout)
+		assert.Contains(t, out, tc.contains)
+		blobGets := reg.Faults.Count(func(r registry.Request) bool {
+			if r.Method != http.MethodGet {
+				return false
+			}
+
+			_, digest, ok := strings.Cut(r.Path, "/blobs/")
+			return ok && dataBlobs[digest]
+		})
+		cached := false
+		for digest := range dataBlobs {
+			hex := strings.TrimPrefix(digest, "sha256:")
+			if _, err := os.Stat(filepath.Join(node.rootDir, "cache", hex+mount.CacheDataSuffix)); err == nil {
+				cached = true
+				break
+			}
+		}
+
+		assert.True(t, blobGets > 0 || cached)
 	})
 
 	if t.Failed() {
@@ -504,7 +503,107 @@ func TestWorkloads(t *testing.T) {
 	}, gcTimeout, 200*time.Millisecond)
 }
 
-func convertWorkload(t *testing.T, source, target string, retries int) {
+func TestEROFSWorkloads(t *testing.T) {
+	t.Parallel()
+	mount.MustHaveEROFS(t, fixture.Layout{Args: []string{"--compressor", "erofs-lz4"}})
+	env.MustHaveFilesystem(t, "overlay")
+
+	runcBin := os.Getenv("NYDUS_E2E_RUNC")
+	if runcBin == "" {
+		runcBin = env.LookPath(t, "runc")
+	}
+
+	cfg := loadWorkloadConfig(t)
+	convertArgs := []string{
+		"--compressor", "erofs-lz4",
+		"--erofs-data-alignment", strconv.Itoa(erofsWorkloadDataAlignment),
+	}
+
+	forEachWorkload(t, cfg, func(t *testing.T, tc workload) {
+		reg := registry.Start(t)
+		source := fmt.Sprintf("%s/%s:latest", cfg.sourceRegistry, tc.name)
+		target := reg.Ref("erofs-workloads/"+tc.name, "erofs")
+		convertWorkload(t, source, target, cfg.retries, convertArgs...)
+
+		bootstrap, blobDir, imgCfg := pullNativeWorkloadImage(t, target)
+		lower := filepath.Join(t.TempDir(), "lower")
+		mount.EROFS(t, lower, bootstrap, mount.DeviceFiles(t, bootstrap, blobDir, ""))
+		merged := mount.Overlay(t, lower)
+
+		out := runEROFSWorkload(t, runcBin, merged, imgCfg, tc, cfg.timeout)
+		assert.Contains(t, out, tc.contains)
+	})
+}
+
+func loadWorkloadConfig(t *testing.T) workloadConfig {
+	t.Helper()
+	cfg := workloadConfig{
+		sourceRegistry: "ghcr.io/dragonflyoss/nydus",
+		concurrency:    env.Int(t, "NYDUS_E2E_WORKLOAD_CONCURRENCY", 5),
+		retries:        env.Int(t, "NYDUS_E2E_WORKLOAD_RETRIES", 3),
+		timeout:        env.Duration(t, "NYDUS_E2E_WORKLOAD_TIMEOUT", 3*time.Minute),
+	}
+	if v := os.Getenv("NYDUS_E2E_WORKLOAD_REGISTRY"); v != "" {
+		cfg.sourceRegistry = strings.TrimRight(v, "/")
+	}
+
+	if !assert.Positive(t, cfg.concurrency) || !assert.GreaterOrEqual(t, cfg.retries, 0) || !assert.Positive(t, cfg.timeout) {
+		t.FailNow()
+	}
+
+	return cfg
+}
+
+func forEachWorkload(t *testing.T, cfg workloadConfig, run func(t *testing.T, tc workload)) {
+	t.Helper()
+	sem := make(chan struct{}, cfg.concurrency)
+	total := len(workloadCases)
+	var processed, succeeded atomic.Int64
+
+	t.Run("run", func(t *testing.T) {
+		for _, tc := range workloadCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				defer func() {
+					if !t.Failed() {
+						succeeded.Add(1)
+					}
+
+					t.Logf("[progress] %d/%d workloads processed, %d succeeded",
+						processed.Add(1), total, succeeded.Load())
+				}()
+
+				run(t, tc)
+			})
+		}
+	})
+}
+
+func (w workload) runtimeEnv(t *testing.T) []string {
+	t.Helper()
+	envs := append([]string(nil), w.env...)
+	if w.needPort {
+		envs = append(envs, "WORKLOAD_PORT="+strconv.Itoa(freePort(t)))
+	}
+
+	return envs
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
+	port := l.Addr().(*net.TCPAddr).Port
+	assert.NoError(t, l.Close())
+	return port
+}
+
+func convertWorkload(t *testing.T, source, target string, retries int, extraArgs ...string) {
 	t.Helper()
 	nydusify := env.Nydusify(t)
 	nydus := env.Nydus(t)
@@ -517,7 +616,8 @@ func convertWorkload(t *testing.T, source, target string, retries int) {
 			t.FailNow()
 		}
 
-		cmd := exec.Command(nydusify, "convert",
+		args := append([]string{
+			"convert",
 			"--source", source,
 			"--target", target,
 			"--builder", nydus,
@@ -525,7 +625,8 @@ func convertWorkload(t *testing.T, source, target string, retries int) {
 			"--work-dir", workDir,
 			"--target-plain-http",
 			"--target-insecure",
-		)
+		}, extraArgs...)
+		cmd := exec.Command(nydusify, args...)
 		out, err := cmd.CombinedOutput()
 		_ = os.RemoveAll(workDir)
 		if err == nil {
@@ -567,6 +668,170 @@ func isTransientConvertError(output []byte) bool {
 	return false
 }
 
+func pullNativeWorkloadImage(t *testing.T, target string) (string, string, *v1.ConfigFile) {
+	t.Helper()
+	parsed, err := name.ParseReference(target, name.Insecure)
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
+	img, err := remote.Image(parsed)
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
+	imgCfg, err := img.ConfigFile()
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
+	manifest, err := img.Manifest()
+	if !assert.NoError(t, err) || !assert.GreaterOrEqual(t, len(manifest.Layers), 2) {
+		t.FailNow()
+	}
+
+	dir := t.TempDir()
+	bootstrap := filepath.Join(dir, "image.boot")
+	blobDir := filepath.Join(dir, "blobs")
+	if !assert.NoError(t, os.MkdirAll(blobDir, 0o755)) {
+		t.FailNow()
+	}
+
+	last := len(manifest.Layers) - 1
+	blobCount := 0
+	for i, desc := range manifest.Layers {
+		layer, err := img.LayerByDigest(desc.Digest)
+		if !assert.NoError(t, err) {
+			t.FailNow()
+		}
+
+		if i == last {
+			extractBootstrap(t, layer, bootstrap)
+			continue
+		}
+
+		if desc.Annotations[labelNydusBlob] != "true" {
+			continue
+		}
+
+		blobCount++
+		rc, err := layer.Compressed()
+		if !assert.NoError(t, err) {
+			t.FailNow()
+		}
+
+		dst, err := os.Create(filepath.Join(blobDir, desc.Digest.Hex))
+		if !assert.NoError(t, err) {
+			_ = rc.Close()
+			t.FailNow()
+		}
+
+		_, copyErr := io.Copy(dst, rc)
+		closeErr := dst.Close()
+		_ = rc.Close()
+		if !assert.NoError(t, copyErr) || !assert.NoError(t, closeErr) {
+			t.FailNow()
+		}
+	}
+
+	if !assert.Positive(t, blobCount) {
+		t.FailNow()
+	}
+
+	return bootstrap, blobDir, imgCfg
+}
+
+func extractBootstrap(t *testing.T, layer v1.Layer, dst string) {
+	t.Helper()
+	rc, err := layer.Uncompressed()
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+	defer func() { _ = rc.Close() }()
+
+	tr := tar.NewReader(rc)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+
+		if !assert.NoError(t, err) {
+			t.FailNow()
+		}
+
+		if hdr.Name == "image/image.boot" {
+			data, err := io.ReadAll(tr)
+			if !assert.NoError(t, err) || !assert.NoError(t, os.WriteFile(dst, data, 0o644)) {
+				t.FailNow()
+			}
+
+			return
+		}
+	}
+
+	t.Fatalf("image/image.boot not found in bootstrap layer")
+}
+
+func runEROFSWorkload(t *testing.T, runcBin, rootfs string, imgCfg *v1.ConfigFile, tc workload, timeout time.Duration) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(namespaces.WithNamespace(context.Background(), "default"), timeout)
+	defer cancel()
+
+	id := fmt.Sprintf("erofs-%08x", rand.Uint32())
+	specOpts := []oci.SpecOpts{
+		oci.WithDefaultSpec(),
+		oci.WithRootFSPath(rootfs),
+		oci.WithHostNamespace(specs.NetworkNamespace),
+		oci.WithEnv(imgCfg.Config.Env),
+		oci.WithProcessArgs(tc.args...),
+	}
+	if imgCfg.Config.WorkingDir != "" {
+		specOpts = append(specOpts, oci.WithProcessCwd(imgCfg.Config.WorkingDir))
+	}
+
+	if imgCfg.Config.User != "" {
+		specOpts = append(specOpts, oci.WithUser(imgCfg.Config.User))
+	}
+
+	if envs := tc.runtimeEnv(t); len(envs) > 0 {
+		specOpts = append(specOpts, oci.WithEnv(envs))
+	}
+
+	spec, err := oci.GenerateSpec(ctx, nil, &containers.Container{ID: id}, specOpts...)
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
+	spec.Process.Terminal = false
+	spec.Root.Readonly = false
+
+	bundleDir := t.TempDir()
+	runcRoot := filepath.Join(t.TempDir(), "runc")
+	data, err := json.Marshal(spec)
+	if !assert.NoError(t, err) || !assert.NoError(t, os.WriteFile(filepath.Join(bundleDir, "config.json"), data, 0o600)) {
+		t.FailNow()
+	}
+
+	t.Cleanup(func() {
+		_ = exec.Command(runcBin, "--root", runcRoot, "delete", "--force", id).Run()
+	})
+
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, runcBin, "--root", runcRoot, "run", id)
+	cmd.Dir = bundleDir
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	if err != nil {
+		t.Logf("erofs workload %s failed: %v\nstdout:\n%s\nstderr:\n%s", tc.name, err, stdout.String(), stderr.String())
+		assert.NoError(t, err)
+		t.FailNow()
+	}
+
+	return stdout.String()
+}
+
 func (n *testNode) runWorkload(t *testing.T, img containerd.Image, tc workload, timeout time.Duration) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(n.ctx, timeout)
@@ -577,8 +842,8 @@ func (n *testNode) runWorkload(t *testing.T, img containerd.Image, tc workload, 
 		oci.WithProcessArgs(tc.args...),
 		oci.WithHostNamespace(specs.NetworkNamespace),
 	}
-	if len(tc.env) > 0 {
-		specOpts = append(specOpts, oci.WithEnv(tc.env))
+	if envs := tc.runtimeEnv(t); len(envs) > 0 {
+		specOpts = append(specOpts, oci.WithEnv(envs))
 	}
 
 	id := fmt.Sprintf("w%08x", rand.Uint32())

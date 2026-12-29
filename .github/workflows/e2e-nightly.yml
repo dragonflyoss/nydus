@@ -1,6 +1,7 @@
 name: Nightly E2E Test
 
 on:
+  workflow_dispatch:
   schedule:
     - cron: '0 4 * * *'
 
@@ -154,6 +155,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y fuse3
           sudo modprobe fuse
+          sudo modprobe erofs
 
       - name: Install containerd and runc
         working-directory: ${{ runner.temp }}

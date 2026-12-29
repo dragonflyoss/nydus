@@ -138,7 +138,8 @@ requests by itself; nothing is called from `ci.yml`.
   copy/zeropage/zerocopy case 34 times. Dragonfly has its own daily schedule.
 - Nightly E2E: the one-hour local/remote shared-cache soak, the huge
   sparse tar corpus, and the 25-image real workload runtime sweep
-  (`make e2e-workloads`) run on schedule.
+  (`make e2e-workloads`, covering both FUSE via `nydus-snapshotter` and
+  kernel EROFS `erofs-lz4` with 2MiB data alignment) run on schedule.
 - Weekly: Benchmark runs the cold-start benchmark and keeps `bench.txt` as
   an artifact; E2E Test With Image Conversion runs
   the nydusify convert/check sweep over popular images and can also be
@@ -368,7 +369,7 @@ run by hand only) and `snapshotter/workloads_test.go` (`make e2e-workloads`).
 | `NYDUS_E2E_CONVERT_CONCURRENCY` | Images converted at once (default 5). |
 | `NYDUS_E2E_CONVERT_RETRIES` | Retries of a transient registry failure (default 5). |
 | `NYDUS_E2E_CONVERT_RETRY_INTERVAL` | Base delay between retries (default 30s). |
-| `NYDUS_E2E_WORKLOAD_REGISTRY` | Source registry prefix for `TestWorkloads` (default `ghcr.io/dragonflyoss/nydus`). |
+| `NYDUS_E2E_WORKLOAD_REGISTRY` | Source registry prefix for `TestWorkloads` and `TestEROFSWorkloads` (default `ghcr.io/dragonflyoss/nydus`). |
 | `NYDUS_E2E_WORKLOAD_CONCURRENCY` | Real workload images converted and run concurrently (default 5). |
 | `NYDUS_E2E_WORKLOAD_RETRIES` | Retries of transient registry failures when converting workloads (default 3). |
 | `NYDUS_E2E_WORKLOAD_TIMEOUT` | Per-workload container execution timeout (default 3m). |

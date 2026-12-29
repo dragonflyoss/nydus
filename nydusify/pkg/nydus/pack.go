@@ -25,6 +25,9 @@ type PackOption struct {
 	WorkDir string
 	// ChunkSize is the file chunk size; zero selects DefaultChunkSize.
 	ChunkSize uint32
+	// ErofsDataAlignment is the alignment in bytes for files of at least this
+	// size under an erofs-* compressor; zero disables alignment.
+	ErofsDataAlignment uint32
 	// Compressor selects a supported data layout/algorithm; defaults to DefaultCompressor.
 	Compressor string
 	// LogLevel is the log level forwarded to `nydus build` (trace/debug/info/
@@ -159,14 +162,15 @@ func buildBlob(ctx context.Context, dest io.Writer, sourcePath string, input *io
 			}()
 		}
 		berr := RunNydusBuild(ctx, BuildOption{
-			BuilderPath: opt.BuilderPath,
-			SourceDir:   sourcePath,
-			SourceType:  sourceType,
-			Stdin:       stdin,
-			BlobPath:    fifoPath,
-			ChunkSize:   opt.ChunkSize,
-			Compressor:  opt.Compressor,
-			LogLevel:    opt.LogLevel,
+			BuilderPath:        opt.BuilderPath,
+			SourceDir:          sourcePath,
+			SourceType:         sourceType,
+			Stdin:              stdin,
+			BlobPath:           fifoPath,
+			ChunkSize:          opt.ChunkSize,
+			ErofsDataAlignment: opt.ErofsDataAlignment,
+			Compressor:         opt.Compressor,
+			LogLevel:           opt.LogLevel,
 		})
 		if input != nil {
 			_ = sourceFile.Close()

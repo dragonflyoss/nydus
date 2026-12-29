@@ -1017,6 +1017,16 @@ func TestRunConvert(t *testing.T) {
 			},
 		},
 		{
+			name: "erofs data alignment overflows uint32",
+			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
+				return []string{"--target", mockTargetRef, "--source", dir, "--compressor", "erofs-lz4", "--erofs-data-alignment", "4294967296"}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "fit uint32")
+			},
+		},
+		{
 			name: "invalid platform",
 			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
 				return []string{"--target", mockTargetRef, "--source", dir, "--platform", "a/b/c/d"}

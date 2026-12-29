@@ -15,14 +15,15 @@ import (
 
 // LocalDirOption configures a local directory -> nydus image conversion.
 type LocalDirOption struct {
-	BuilderPath       string
-	WorkDir           string
-	ChunkSize         uint32
-	Compressor        string
-	LogLevel          string
-	SourceDir         string
-	AppendInBootstrap []string
-	Annotations       map[string]string
+	BuilderPath        string
+	WorkDir            string
+	ChunkSize          uint32
+	ErofsDataAlignment uint32
+	Compressor         string
+	LogLevel           string
+	SourceDir          string
+	AppendInBootstrap  []string
+	Annotations        map[string]string
 	// Platform is the platform the output image is for, the host's when unset.
 	Platform ocispec.Platform
 }
@@ -40,14 +41,15 @@ type LocalDirOption struct {
 // source.
 func ConvertLocalDir(ctx context.Context, cs content.Store, opt LocalDirOption) (*ocispec.Descriptor, error) {
 	return ConvertMultiSource(ctx, cs, MultiSourceOption{
-		BuilderPath:       opt.BuilderPath,
-		WorkDir:           opt.WorkDir,
-		ChunkSize:         opt.ChunkSize,
-		Compressor:        opt.Compressor,
-		LogLevel:          opt.LogLevel,
-		Platform:          opt.Platform,
-		Sources:           []Source{{Dir: opt.SourceDir}},
-		AppendInBootstrap: opt.AppendInBootstrap,
-		Annotations:       opt.Annotations,
+		BuilderPath:        opt.BuilderPath,
+		WorkDir:            opt.WorkDir,
+		ChunkSize:          opt.ChunkSize,
+		ErofsDataAlignment: opt.ErofsDataAlignment,
+		Compressor:         opt.Compressor,
+		LogLevel:           opt.LogLevel,
+		Platform:           opt.Platform,
+		Sources:            []Source{{Dir: opt.SourceDir}},
+		AppendInBootstrap:  opt.AppendInBootstrap,
+		Annotations:        opt.Annotations,
 	})
 }

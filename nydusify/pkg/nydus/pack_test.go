@@ -201,6 +201,31 @@ func TestBuildBlob(t *testing.T) {
 			},
 		},
 		{
+			name: "build native layout with data alignment",
+			expect: func(t *testing.T, ctx context.Context, source, workDir string) {
+				assert := assert.New(t)
+				builder := builderPath(t)
+				var blob bytes.Buffer
+				if err := BuildBlob(ctx, &blob, source, PackOption{BuilderPath: builder, WorkDir: workDir, Compressor: "erofs-lz4", ErofsDataAlignment: 2 << 20}); err != nil {
+					t.Fatal(err)
+				}
+
+				blobPath := filepath.Join(t.TempDir(), digest.FromBytes(blob.Bytes()).Encoded())
+				if err := os.WriteFile(blobPath, blob.Bytes(), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				var exported bytes.Buffer
+				if err := RunNydusExport(ctx, ExportOption{BuilderPath: builder, BlobPath: blobPath}, &exported); err != nil {
+					t.Fatal(err)
+				}
+
+				footer := blob.Bytes()[blob.Len()-NydusBlobFooterSize:]
+				assert.Equal([]byte("lower payload"), mockUntar(t, exported.Bytes())["lower"])
+				assert.Positive(binary.LittleEndian.Uint64(footer[bootstrapOffsetField:]))
+			},
+		},
+		{
 			name: "reject missing work dir",
 			expect: func(t *testing.T, ctx context.Context, source, workDir string) {
 				assert := assert.New(t)
