@@ -107,6 +107,7 @@ func WriteJSON(ctx context.Context, cs content.Store, x interface{}, oldDesc oci
 	newDesc := oldDesc
 	newDesc.Size = int64(len(b))
 	newDesc.Digest = dgst
+	newDesc.Data = nil
 	return &newDesc, nil
 }
 
