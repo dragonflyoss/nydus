@@ -136,8 +136,9 @@ requests by itself; nothing is called from `ci.yml`.
 - Scheduled: the experimental transports and continuous ten-minute fuzz runs
   per target run on schedule. UFFD additionally repeats each real-fault
   copy/zeropage/zerocopy case 34 times. Dragonfly has its own daily schedule.
-- Nightly E2E: the one-hour local/remote shared-cache soak and the huge
-  sparse tar corpus run on schedule.
+- Nightly E2E: the one-hour local/remote shared-cache soak, the huge
+  sparse tar corpus, and the 25-image real workload runtime sweep
+  (`make e2e-workloads`) run on schedule.
 - Weekly: Benchmark runs the cold-start benchmark and keeps `bench.txt` as
   an artifact; E2E Test With Image Conversion runs
   the nydusify convert/check sweep over popular images and can also be
@@ -299,8 +300,8 @@ Test kinds follow Go's conventions rather than directories: fuzz targets
 `tar/fuzz_test.go`), benchmarks (`BenchmarkXxx`) run only under `-bench`, and
 opt-in heavy tests carry `//go:build manual` in the package they test:
 `tar/huge_test.go` (`make e2e-hugetar`), `nydusify/public_images_test.go`
-(`make e2e-convert`) and `nydusify/huge_image_test.go` (`make e2e-hugeimage`,
-run by hand only).
+(`make e2e-convert`), `nydusify/huge_image_test.go` (`make e2e-hugeimage`,
+run by hand only) and `snapshotter/workloads_test.go` (`make e2e-workloads`).
 
 ## Conventions
 
@@ -367,6 +368,10 @@ run by hand only).
 | `NYDUS_E2E_CONVERT_CONCURRENCY` | Images converted at once (default 5). |
 | `NYDUS_E2E_CONVERT_RETRIES` | Retries of a transient registry failure (default 5). |
 | `NYDUS_E2E_CONVERT_RETRY_INTERVAL` | Base delay between retries (default 30s). |
+| `NYDUS_E2E_WORKLOAD_REGISTRY` | Source registry prefix for `TestWorkloads` (default `ghcr.io/dragonflyoss/nydus`). |
+| `NYDUS_E2E_WORKLOAD_CONCURRENCY` | Real workload images converted and run concurrently (default 5). |
+| `NYDUS_E2E_WORKLOAD_RETRIES` | Retries of transient registry failures when converting workloads (default 3). |
+| `NYDUS_E2E_WORKLOAD_TIMEOUT` | Per-workload container execution timeout (default 3m). |
 | `NYDUS_E2E_HUGE_IMAGE_GIB` | Size of the image `TestHugeImage` generates, in GiB (default 100). |
 | `NYDUS_E2E_HUGE_IMAGE_DENSITY` | Percentage of that image holding data rather than zeros (default 100). Checking against the source and reading a chunk-based mount each need that much scratch disk. |
 | `NYDUS_E2E_HUGE_IMAGE_COMPRESSORS` | Space-separated compressors to convert to (default `zstd erofs-lz4`). |

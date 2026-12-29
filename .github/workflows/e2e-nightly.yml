@@ -9,6 +9,8 @@ permissions:
 
 env:
   RUST_BACKTRACE: 1
+  CONTAINERD_VERSION: 2.4.4
+  RUNC_VERSION: 1.5.2
 
 jobs:
   soak:
@@ -107,3 +109,75 @@ jobs:
 
       - name: Run E2E test
         run: make e2e-hugetar
+
+  workloads:
+    name: Workloads
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.88.0
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          shared-key: e2e-nightly
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tests/e2e/go.mod
+          cache-dependency-path: |
+            nydusify/go.sum
+            nydus-snapshotter/go.sum
+            tests/e2e/go.sum
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fuse3
+          sudo modprobe fuse
+
+      - name: Install containerd and runc
+        working-directory: ${{ runner.temp }}
+        run: |
+          containerd="containerd-${{ env.CONTAINERD_VERSION }}-linux-amd64.tar.gz"
+          curl -fsSL --retry 2 --remote-name-all "https://github.com/containerd/containerd/releases/download/v${{ env.CONTAINERD_VERSION }}/${containerd}"{,.sha256sum}
+          sha256sum -c "${containerd}.sha256sum"
+          mkdir -p containerd && tar -xzf "${containerd}" -C containerd
+          curl -fsSL --retry 2 -O "https://github.com/opencontainers/runc/releases/download/v${{ env.RUNC_VERSION }}/runc.amd64" \
+            -O "https://github.com/opencontainers/runc/releases/download/v${{ env.RUNC_VERSION }}/runc.sha256sum"
+          grep ' runc.amd64$' runc.sha256sum | sha256sum -c -
+          install -m 0755 runc.amd64 runc
+
+      - name: Run E2E test
+        env:
+          NYDUS_E2E_CONTAINERD: ${{ runner.temp }}/containerd/bin/containerd
+          NYDUS_E2E_RUNC: ${{ runner.temp }}/runc
+          NYDUS_E2E_LOG_DIR: /tmp/artifact
+        run: make e2e-workloads
+
+      - name: Upload logs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: nightly-workloads-logs
+          path: /tmp/artifact
+          if-no-files-found: ignore
