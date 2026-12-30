@@ -56,7 +56,7 @@ jobs:
           name: e2e-experimental-binaries
           path: |
             target/ci/nydus
-            target/ci/examples/writer-fixture
+            target/ci/nydus-e2e-driver
             nydusify/nydusify
           if-no-files-found: error
           retention-days: 3

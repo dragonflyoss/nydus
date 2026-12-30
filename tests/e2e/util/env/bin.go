@@ -58,10 +58,10 @@ func Snapshotter(t testing.TB) string {
 	return bin(t, "nydus-snapshotter", "NYDUS_SNAPSHOTTER_BIN")
 }
 
-// Writer returns the nydus-core writer-fixture example.
+// Writer returns the nydus-e2e-driver binary.
 func Writer(t testing.TB) string {
 	t.Helper()
-	return bin(t, "examples/writer-fixture", "NYDUS_WRITER_BIN")
+	return bin(t, "nydus-e2e-driver", "NYDUS_WRITER_BIN")
 }
 
 // bin resolves a binary under test and fails the test when it is missing: the

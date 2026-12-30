@@ -42,7 +42,7 @@ BENCH ?= .
 NYDUS_BIN ?= $(TARGET_DIR)/ci/nydus
 NYDUS_STATIC_BIN ?= $(TARGET_DIR)/$(STATIC_TARGET)/ci/nydus
 NYDUSIFY_BIN ?= $(CURDIR)/nydusify/nydusify
-NYDUS_WRITER_BIN ?= $(TARGET_DIR)/ci/examples/writer-fixture
+NYDUS_WRITER_BIN ?= $(TARGET_DIR)/ci/nydus-e2e-driver
 NYDUS_E2E_CACHE ?= $(CURDIR)/.test-tmp/e2e-cache
 E2E_ENV = NYDUS_BIN="$(NYDUS_BIN)" NYDUS_STATIC_BIN="$(NYDUS_STATIC_BIN)" NYDUSIFY_BIN="$(NYDUSIFY_BIN)" NYDUS_WRITER_BIN="$(NYDUS_WRITER_BIN)" \
 	NYDUS_E2E_CACHE="$(NYDUS_E2E_CACHE)" TMPDIR="$(CURDIR)/.test-tmp" $(COVERAGE_RUN_ENV)
@@ -64,7 +64,7 @@ release:
 
 build-ci:
 	$(COVERAGE_BUILD_ENV) $(CARGO) build -p nydus --profile ci --features "$(FEATURES)"
-	$(CARGO) build -p nydus-core --profile ci --example writer-fixture
+	$(CARGO) build -p nydus-e2e-driver --profile ci
 .PHONY: build-ci
 
 build-static:

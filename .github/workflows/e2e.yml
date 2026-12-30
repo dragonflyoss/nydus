@@ -62,7 +62,7 @@ jobs:
           name: e2e-binaries
           path: |
             target/ci/nydus
-            target/ci/examples/writer-fixture
+            target/ci/nydus-e2e-driver
             nydusify/nydusify
           if-no-files-found: error
           retention-days: 3
@@ -134,7 +134,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          chmod +x target/ci/nydus target/ci/examples/writer-fixture nydusify/nydusify
+          chmod +x target/ci/nydus target/ci/nydus-e2e-driver nydusify/nydusify
           sudo apt-get update
           sudo apt-get install -y acl attr fuse3 autoconf automake libtool pkg-config liblz4-dev libzstd-dev uuid-dev
           sudo modprobe fuse

@@ -1,0 +1,13 @@
+[package]
+name = "nydus-e2e-driver"
+version = "3.0.2"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+publish = false
+description = "Drives nydus-core Rust APIs for the Go e2e test suite."
+
+[dependencies]
+clap = { workspace = true }
+nydus-config = { path = "../../../../nydus-config" }
+nydus-core = { path = "../../../../nydus-core" }

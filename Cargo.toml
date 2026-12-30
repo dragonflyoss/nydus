@@ -1,6 +1,17 @@
 [workspace]
 resolver = "2"
-members = ["nydus", "nydus-backend", "nydus-config", "nydus-core", "nydus-error", "nydus-format", "nydus-storage", "nydus-telemetry", "nydus-test-utils"]
+members = [
+    "nydus",
+    "nydus-backend",
+    "nydus-config",
+    "nydus-core",
+    "nydus-error",
+    "nydus-format",
+    "nydus-storage",
+    "nydus-telemetry",
+    "nydus-test-utils",
+    "tests/e2e/driver/rust",
+]
 
 [workspace.dependencies]
 base64 = "0.23"

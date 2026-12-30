@@ -77,7 +77,7 @@ Group cases by their observable contract, not merely by the injected status:
   32MiB is **not** a total process RSS limit.
 - `build`/`export` own CLI and format contracts, including bounded failure.
   `nydusify` owns publication and consumption of OCI images. Its artifact
-  case runs the Rust `writer-fixture` example, publishes parent/child images,
+  case runs the Rust `nydus-e2e-driver` binary, publishes parent/child images,
   proves descriptor-only parent reuse, then pulls and mounts the child.
 - `api` owns service behavior, independent of the optimizer that consumes
   its trace. `soak` owns duration/resource growth, not another correctness
@@ -342,7 +342,7 @@ run by hand only).
 
 | Variable | Effect |
 | --- | --- |
-| `NYDUS_WRITER_BIN` | `writer-fixture` example for the nydusify artifact case (default the newest `target/*/examples/writer-fixture`). |
+| `NYDUS_WRITER_BIN` | `nydus-e2e-driver` binary (`tests/e2e/driver/rust`) for the nydusify artifact case (default the newest `target/*/nydus-e2e-driver`). |
 | `NYDUS_E2E_CACHE` | Directory of the cross-binary fixture image cache. |
 | `NYDUS_E2E_GO_TAR_TESTDATA` | Go `archive/tar` testdata directory for the tar corpora. |
 | `NYDUS_E2E_TAR_SEEDS` | Number of `TestRandomTars` seeds (default 200). |

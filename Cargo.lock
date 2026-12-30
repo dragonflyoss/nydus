@@ -2336,6 +2336,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nydus-e2e-driver"
+version = "3.0.2"
+dependencies = [
+ "clap",
+ "nydus-config",
+ "nydus-core",
+]
+
+[[package]]
 name = "nydus-error"
 version = "3.0.2"
 dependencies = [
