@@ -128,8 +128,7 @@ impl<'a> BootstrapBuilder<'a> {
         bootstrap.extend_from_slice(&prepared.head);
         prepared.write_metadata(&mut bootstrap, self.inodes, self.epoch, device_ids)?;
 
-        let uuid = derive_image_uuid(Sha256::digest(&bootstrap).into());
-        write_erofs_superblock_uuid(&mut bootstrap, &uuid)?;
+        stamp_bootstrap_uuid(&mut bootstrap)?;
         debug_assert_eq!(bootstrap.len() % EROFS_BLOCK_SIZE as usize, 0);
         Ok(bootstrap)
     }
@@ -605,6 +604,27 @@ fn set_flattened_mapped_blkaddrs(
 /// inside the metadata are left alone, so callers must keep each slot's
 /// mapped address unless the metadata was rendered independent of it.
 pub fn patch_device_slots(bootstrap: &mut [u8], device_slots: &[ErofsDeviceSlot]) -> Result<()> {
+    write_device_slots(bootstrap, device_slots)?;
+    write_erofs_superblock_checksum(bootstrap)
+}
+
+/// Replace provisional devices and derive the UUID from the final bootstrap.
+pub(crate) fn patch_device_slots_and_uuid(
+    bootstrap: &mut [u8],
+    device_slots: &[ErofsDeviceSlot],
+) -> Result<()> {
+    write_device_slots(bootstrap, device_slots)?;
+    // Restore the zero-UUID input (including its checksum) used by BootstrapBuilder.
+    write_erofs_superblock_uuid(bootstrap, &[0; EROFS_UUID_SIZE])?;
+    stamp_bootstrap_uuid(bootstrap)
+}
+
+fn stamp_bootstrap_uuid(bootstrap: &mut [u8]) -> Result<()> {
+    let uuid = derive_image_uuid(Sha256::digest(&*bootstrap).into());
+    write_erofs_superblock_uuid(bootstrap, &uuid)
+}
+
+fn write_device_slots(bootstrap: &mut [u8], device_slots: &[ErofsDeviceSlot]) -> Result<()> {
     let sb_offset = EROFS_SUPER_OFFSET as usize;
     if bootstrap.len() < sb_offset + EROFS_SB_BASE_SIZE {
         return Err(Error::InvalidImage(
@@ -632,7 +652,7 @@ pub fn patch_device_slots(bootstrap: &mut [u8], device_slots: &[ErofsDeviceSlot]
         let end = start + EROFS_DEVICESLOT_SIZE;
         bootstrap[start..end].copy_from_slice(devslot.as_bytes());
     }
-    write_erofs_superblock_checksum(bootstrap)
+    Ok(())
 }
 
 /// Assign every inode's on-disk slot in table order: promote inodes that
