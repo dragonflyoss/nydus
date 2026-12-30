@@ -446,7 +446,7 @@ Prefetch and reads overlap during startup; the remote baseline is sampled
 only after prefetch completion and the warmup period, avoiding false FD/RSS
 growth from a late-initializing HTTP pool.
 
-Nightly E2E Test runs the full `make e2e-soak` on schedule:
+E2E Test Nightly runs the full `make e2e-soak` on schedule:
 default 1h and 120 cycles for local/remote and FUSE/fileio. The PR soak is
 deliberately bounded. Set the `NYDUS_E2E_SOAK_*` variables to run other
 settings locally:

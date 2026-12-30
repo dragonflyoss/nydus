@@ -116,30 +116,27 @@ func (r *Registry) Ref(repo, tag string) string {
 	return r.Host + "/" + repo + ":" + tag
 }
 
-// transientErrorMarkers are substrings indicating a retryable registry or transport error.
-var transientErrorMarkers = []string{
-	"internal server error",
-	"501 not implemented",
-	"502 bad gateway",
-	"503 service unavailable",
-	"504 gateway timeout",
-	"too many requests",
-	"toomanyrequests",
-	"connection reset by peer",
-	"connection refused",
-	"unexpected eof",
-	"i/o timeout",
-	"tls handshake timeout",
-	"timeout awaiting response headers",
-	"server misbehaving",
-	"no such host",
-}
-
 // IsTransientError reports whether output indicates a transient registry or
 // transport failure worth retrying.
 func IsTransientError(output []byte) bool {
 	text := strings.ToLower(string(output))
-	return slices.ContainsFunc(transientErrorMarkers, func(marker string) bool {
+	return slices.ContainsFunc([]string{
+		"internal server error",
+		"501 not implemented",
+		"502 bad gateway",
+		"503 service unavailable",
+		"504 gateway timeout",
+		"too many requests",
+		"toomanyrequests",
+		"connection reset by peer",
+		"connection refused",
+		"unexpected eof",
+		"i/o timeout",
+		"tls handshake timeout",
+		"timeout awaiting response headers",
+		"server misbehaving",
+		"no such host",
+	}, func(marker string) bool {
 		return strings.Contains(text, marker)
 	})
 }
