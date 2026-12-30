@@ -106,7 +106,7 @@ func TestCRI(t *testing.T) {
 
 	blobCount := 0
 	for _, layer := range manifest.Layers {
-		if layer.Annotations[labelNydusBlob] != "true" {
+		if layer.Annotations[registry.LayerAnnotationNydusBlob] != "true" {
 			continue
 		}
 

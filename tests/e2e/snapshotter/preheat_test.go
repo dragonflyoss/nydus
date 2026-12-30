@@ -92,7 +92,7 @@ func TestPreheat(t *testing.T) {
 
 	var layerDigests, blobDigests []string
 	for _, layer := range manifest.Layers {
-		if layer.Annotations[labelNydusBlob] == "true" {
+		if layer.Annotations[registry.LayerAnnotationNydusBlob] == "true" {
 			layerDigests = append(layerDigests, layer.Digest.String())
 		}
 	}

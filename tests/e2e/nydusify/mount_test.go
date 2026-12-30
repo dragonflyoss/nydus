@@ -40,7 +40,7 @@ func TestMount(t *testing.T) {
 			dataBlobs := map[string]bool{}
 
 			for _, layer := range manifest.Layers {
-				if _, ok := layer.Annotations[nydusBlobAnnotation]; ok {
+				if _, ok := layer.Annotations[registry.LayerAnnotationNydusBlob]; ok {
 					dataBlobs[layer.Digest.String()] = true
 				}
 			}

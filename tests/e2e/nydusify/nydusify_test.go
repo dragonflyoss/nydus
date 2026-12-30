@@ -11,14 +11,6 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-const (
-	nydusBlobMediaType       = "application/vnd.oci.image.layer.nydus.blob.v1"
-	nydusBlobAnnotation      = "containerd.io/snapshot/nydus-blob"
-	nydusOptimizedAnnotation = "containerd.io/snapshot/nydus-blob-optimized"
-	nydusBootstrapAnnotation = "containerd.io/snapshot/nydus-bootstrap"
-	bootstrapInLayer         = "image/image.boot"
-)
-
 func nydusify(t testing.TB, args ...string) string {
 	t.Helper()
 	out, err := tryNydusify(t, args...)

@@ -405,7 +405,7 @@ func TestConvertArtifact(t *testing.T) {
 		}
 
 		assert.False(t, bytes.Equal(original, final))
-		assert.True(t, bytes.Equal(bootstrapEntries(t, published)[bootstrapInLayer], final))
+		assert.True(t, bytes.Equal(bootstrapEntries(t, published)[registry.BootstrapFileNameInLayer], final))
 		pruned := mount.Mount(t, mount.FUSE{}, ref(prunedRef).pull(t, nil), mount.Options{})
 
 		for _, name := range []string{"changed", "unchanged"} {
@@ -484,7 +484,7 @@ func TestConvertArtifact(t *testing.T) {
 				t.FailNow()
 			}
 
-			assert.True(t, bytes.Equal(bootstrapEntries(t, published)[bootstrapInLayer], final))
+			assert.True(t, bytes.Equal(bootstrapEntries(t, published)[registry.BootstrapFileNameInLayer], final))
 			assert.Equal(t, !tc.compact, bytes.Equal(original, final))
 			expectChild(t, mount.Mount(t, mount.FUSE{}, ref(target).pull(t, nil), mount.Options{}).Root)
 		})

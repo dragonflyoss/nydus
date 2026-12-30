@@ -60,7 +60,11 @@ func (r ref) image(t testing.TB) v1.Image {
 
 func (r ref) pull(t testing.TB, want []fstest.Entry) fixture.Image {
 	t.Helper()
-	img, _ := registry.PullNydus(t, string(r))
+	img, _, err := registry.Pull(string(r), env.WorkDir(t))
+	if !assert.NoError(t, err) {
+		t.FailNow()
+	}
+
 	img.Want = want
 
 	return img

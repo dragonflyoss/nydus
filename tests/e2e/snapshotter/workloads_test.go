@@ -726,7 +726,7 @@ exit 1`},
 
 				blobIDs := map[string]struct{}{}
 				for _, layer := range manifest.Layers {
-					if layer.Annotations[labelNydusBlob] != "true" {
+					if layer.Annotations[registry.LayerAnnotationNydusBlob] != "true" {
 						continue
 					}
 
@@ -889,8 +889,12 @@ exit 1`},
 					envs = append(slices.Clone(tc.env), "WORKLOAD_PORT="+strconv.Itoa(port))
 				}
 
-				img, cfg := registry.PullNydus(t, target)
 				dir := t.TempDir()
+				img, cfg, err := registry.Pull(target, filepath.Join(dir, "image"))
+				if !assert.NoError(t, err) {
+					t.FailNow()
+				}
+
 				lower := filepath.Join(dir, "lower")
 				mount.EROFS(t, lower, img.Bootstrap, mount.DeviceFiles(t, img.Bootstrap, img.BlobDir, ""))
 				rootfs := mount.Overlay(t, lower)
@@ -902,15 +906,15 @@ exit 1`},
 				specOpts := []oci.SpecOpts{
 					oci.WithRootFSPath(rootfs),
 					oci.WithHostNamespace(specs.NetworkNamespace),
-					oci.WithEnv(cfg.Config.Env),
+					oci.WithEnv(cfg.Env),
 					oci.WithProcessArgs(tc.args...),
 				}
-				if cfg.Config.WorkingDir != "" {
-					specOpts = append(specOpts, oci.WithProcessCwd(cfg.Config.WorkingDir))
+				if cfg.WorkingDir != "" {
+					specOpts = append(specOpts, oci.WithProcessCwd(cfg.WorkingDir))
 				}
 
-				if cfg.Config.User != "" {
-					specOpts = append(specOpts, oci.WithUser(cfg.Config.User))
+				if cfg.User != "" {
+					specOpts = append(specOpts, oci.WithUser(cfg.User))
 				}
 
 				if len(envs) > 0 {

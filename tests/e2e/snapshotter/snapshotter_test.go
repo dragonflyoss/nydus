@@ -50,7 +50,6 @@ import (
 
 const (
 	snapshotterPlugin = "nydus"
-	labelNydusBlob    = "containerd.io/snapshot/nydus-blob"
 	labelPrefetch     = "containerd.io/snapshot/nydus-prefetch"
 	busyboxPath       = "/bin/busybox"
 	systemdUnitDir    = "/run/systemd/system"

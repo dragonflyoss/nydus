@@ -42,7 +42,7 @@ func TestCacheGC(t *testing.T) {
 
 		ids := map[string]struct{}{}
 		for _, layer := range manifest.Layers {
-			if layer.Annotations[labelNydusBlob] == "true" {
+			if layer.Annotations[registry.LayerAnnotationNydusBlob] == "true" {
 				ids[layer.Digest.Encoded()] = struct{}{}
 			}
 		}

@@ -69,7 +69,7 @@ func TestCheck(t *testing.T) {
 				pulled := ref(target).pull(t, src.want)
 
 				assert.Equal(t, fstest.FileSHA256(t, pulled.Bootstrap),
-					fstest.FileSHA256(t, filepath.Join(work, "target", "bootstrap", bootstrapInLayer)))
+					fstest.FileSHA256(t, filepath.Join(work, "target", "bootstrap", registry.BootstrapFileNameInLayer)))
 			})
 		}
 	}
