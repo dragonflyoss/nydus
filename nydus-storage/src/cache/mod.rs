@@ -37,14 +37,21 @@ pub struct CacheOptions {
     /// chunk group, extended to whole groups and trimmed at groups already
     /// cached or in flight. Zero fetches the missed group alone.
     pub fetch_size: u64,
+
+    /// Read and write the cache data file through an `O_DIRECT` handle, `false`
+    /// by default. Filesystems without `O_DIRECT` support fall back to the
+    /// buffered handle.
+    pub cache_direct_io: bool,
 }
 
-/// Implements the default options: checksums verified, 2 MiB fetches.
+/// Implements the default options: checksums verified, 2 MiB fetches, buffered
+/// cache I/O.
 impl Default for CacheOptions {
     fn default() -> Self {
         Self {
             skip_verify_checksums: false,
             fetch_size: DEFAULT_FETCH_SIZE,
+            cache_direct_io: false,
         }
     }
 }
@@ -55,6 +62,7 @@ impl From<&StorageConfig> for CacheOptions {
         Self {
             skip_verify_checksums: storage.skip_verify_checksums,
             fetch_size: storage.fetch_size,
+            cache_direct_io: storage.cache_direct_io,
         }
     }
 }

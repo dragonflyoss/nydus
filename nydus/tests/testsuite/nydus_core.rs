@@ -501,7 +501,7 @@ fn flat_ranges_leave_unrelated_blobs_unopened() {
             _ => core.fetch_flat_chunk_group_ranges(offset, len).unwrap(),
         };
         let mut actual = vec![0; len as usize];
-        nydus_core::extent::MmapCache::default()
+        nydus_core::extent::ExtentCache
             .copy_ranges(&ranges, offset, core.zero_fd(), &mut actual)
             .unwrap();
         assert_eq!(actual, fs::read(&lower).unwrap()[..len as usize]);

@@ -9,7 +9,7 @@ use nydus_config::Config;
 use nydus_core::build::blob_chunk::{BlobLayout, BlobWriter};
 use nydus_core::build::bootstrap::BootstrapBuilder;
 use nydus_core::build::inode::{build_tree, resolve_chunk_addrs};
-use nydus_core::extent::MmapCache;
+use nydus_core::extent::ExtentCache;
 use nydus_core::NydusCore;
 use nydus_format::blob::{BlobMetadata, BlobMetadataCompressor, BlobMetadataDigester};
 use nydus_format::erofs::{ErofsDeviceSlot, EROFS_BLOCK_SIZE};
@@ -141,6 +141,6 @@ impl Image {
 pub fn read_flat(core: &NydusCore, offset: u64, len: u64) -> nydus_error::Result<Vec<u8>> {
     let extents = core.fetch_flat_ranges(offset, len)?;
     let mut buf = vec![0xeeu8; len as usize];
-    MmapCache::default().copy_ranges(&extents, offset, core.zero_fd(), &mut buf)?;
+    ExtentCache.copy_ranges(&extents, offset, core.zero_fd(), &mut buf)?;
     Ok(buf)
 }

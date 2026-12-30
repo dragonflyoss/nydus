@@ -6,7 +6,7 @@
 //!
 //! The crate already supplies the primitives — [`NydusCore::fetch_flat_ranges`]
 //! resolves a window of the flattened address space into mmap-ready extents,
-//! and [`MmapCache`] copies them out — but every service that presents the
+//! and [`ExtentCache`] copies them out — but every service that presents the
 //! image as a linear byte range needs the same glue on top: an image size
 //! rounded up to whatever the transport addresses in, and a read that fetches
 //! the covering ranges, copies the resident bytes, and reports the rest as
@@ -32,7 +32,7 @@ use nydus_format::erofs::EROFS_BLOCK_SIZE;
 use nydus_format::utils::align_up_u64;
 use tokio::runtime::Handle;
 
-use crate::extent::{Extent, MmapCache};
+use crate::extent::{Extent, ExtentCache};
 use crate::NydusCore;
 
 /// EROFS block size as u64 — the granularity every flattened read is aligned
@@ -46,7 +46,7 @@ pub const BLOCK_SIZE: u64 = EROFS_BLOCK_SIZE as u64;
 pub struct FlatImage {
     core: Arc<NydusCore>,
     size: u64,
-    maps: MmapCache,
+    maps: ExtentCache,
 }
 
 impl FlatImage {
@@ -87,7 +87,7 @@ impl FlatImage {
         Ok(Self {
             core,
             size,
-            maps: MmapCache::default(),
+            maps: ExtentCache,
         })
     }
 

@@ -77,7 +77,10 @@ func RegistryBackend(r RegistryConfig) Backend {
 
 // StorageConfig is where decoded chunk groups are cached.
 type StorageConfig struct {
-	Dir                 string `json:"dir,omitempty"`
+	Dir string `json:"dir,omitempty"`
+	// CacheDirectIO has the daemons read and write the cache data files
+	// with O_DIRECT, keeping the raw cache bytes out of the page cache.
+	CacheDirectIO       *bool  `json:"cache_direct_io,omitempty"`
 	SkipVerifyChecksums *bool  `json:"skip_verify_checksums,omitempty"`
 	FetchSize           *int64 `json:"fetch_size,omitempty"`
 }

@@ -1282,6 +1282,18 @@ Fields:
 	and, when the blob meta records them, their BLAKE3 digests before they are
 	reused (see
 	[Cross-process cache sharing](#cross-process-cache-sharing-and-prefetch-dedup)).
+- `storage.cache_direct_io` (default `false`) has the daemons read and write
+	the cache data files with `O_DIRECT`, through one descriptor that every
+	reader of a cache file shares: the daemon's own reads and writes, and the
+	paths that hand the cache to the kernel or copy out of it (fileio, NBD,
+	ublk, userfaultfd). With it on, the raw cache bytes stay out of the page
+	cache, so an image costs its pages once, in the files the application
+	reads, rather than twice; the kernel then reads each cache block from the
+	file system on demand. A file system without `O_DIRECT` support (tmpfs,
+	for example) is detected when the file is opened, and the cache is then
+	read and written buffered. The option is independent of the EROFS
+	`directio` mount option, which decides how the kernel reads the cache
+	files of a fanotify or fileio mount.
 - `storage.fetch_size` (default `2097152`, 2 MiB) is how many compressed
 	bytes one on-demand backend read covers: the chunk groups whose compressed
 	ranges overlap the fetch-size-aligned cell holding the missed group,

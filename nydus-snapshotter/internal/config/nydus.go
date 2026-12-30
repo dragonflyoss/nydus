@@ -50,6 +50,11 @@ type NydusStorageConfig struct {
 	// FetchSize is the compressed bytes one on-demand read covers, 0 for the
 	// missed chunk group alone.
 	FetchSize uint64 `yaml:"fetch_size"`
+
+	// CacheDirectIO reads and writes the cache data file with O_DIRECT, so the
+	// raw cache bytes stay out of the page cache. The daemons fall back to
+	// buffered I/O on filesystems without O_DIRECT support.
+	CacheDirectIO bool `yaml:"cache_direct_io"`
 }
 
 // NydusPrefetchConfig mirrors nydus-config's prefetch section.
