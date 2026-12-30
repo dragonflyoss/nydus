@@ -82,7 +82,8 @@ impl ErofsDirent {
     /// The `EROFS_FT_*` file type of a Unix file mode, zero for a mode of
     /// unknown type.
     pub fn file_type_from_mode(mode: u16) -> u8 {
-        match u32::from(mode) & libc::S_IFMT {
+        // `mode_t` is u32 on Linux but u16 on macOS.
+        match libc::mode_t::from(mode) & libc::S_IFMT {
             libc::S_IFREG => EROFS_FT_REG_FILE,
             libc::S_IFDIR => EROFS_FT_DIR,
             libc::S_IFCHR => EROFS_FT_CHRDEV,
