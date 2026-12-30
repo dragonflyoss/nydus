@@ -46,10 +46,27 @@ func TestValidateConvertInputs(t *testing.T) {
 			},
 		},
 		{
+			name:  "staging dir mode",
+			input: ConvertInput{StagingDir: "/tmp/staging"},
+			expect: func(t *testing.T, artifact bool, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.True(artifact)
+			},
+		},
+		{
+			name:  "reject staging dir combined with source",
+			input: ConvertInput{StagingDir: "/tmp/staging", Sources: []string{"localhost:5000/repo/image:tag"}},
+			expect: func(t *testing.T, artifact bool, err error) {
+				assert := assert.New(t)
+				assert.EqualError(err, "--staging-dir cannot be combined with --source/--bootstrap/--blob/--blob-dir")
+			},
+		},
+		{
 			name: "reject missing inputs",
 			expect: func(t *testing.T, artifact bool, err error) {
 				assert := assert.New(t)
-				assert.EqualError(err, "either --source or --bootstrap is required")
+				assert.EqualError(err, "one of --source, --bootstrap, or --staging-dir is required")
 			},
 		},
 		{

@@ -177,11 +177,11 @@ func RunNydusExport(ctx context.Context, opt ExportOption, dest io.Writer) error
 
 // EncodeOption describes a nydus encode invocation.
 type EncodeOption struct {
-	BuilderPath      string
-	CacheDir         string
-	Prune            bool
-	CompactMaxLayers uint
-	ConfigPath       string
+	BuilderPath     string
+	StagingDir      string
+	PruneBlobs      bool
+	CompactMaxBlobs uint
+	ConfigPath      string
 }
 
 type encodeStderr struct{ data []byte }
@@ -201,12 +201,12 @@ func (b *encodeStderr) Write(p []byte) (int, error) {
 func RunNydusEncode(ctx context.Context, opt EncodeOption, output io.Writer, cancelIO context.CancelFunc) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	args := []string{"encode", "--cache-dir", opt.CacheDir}
-	if opt.Prune {
-		args = append(args, "--prune")
+	args := []string{"encode", "--staging-dir", opt.StagingDir}
+	if opt.PruneBlobs {
+		args = append(args, "--prune-blobs")
 	}
-	if opt.CompactMaxLayers > 0 {
-		args = append(args, "--compact-max-layers", strconv.FormatUint(uint64(opt.CompactMaxLayers), 10))
+	if opt.CompactMaxBlobs > 0 {
+		args = append(args, "--compact-max-blobs", strconv.FormatUint(uint64(opt.CompactMaxBlobs), 10))
 	}
 	if opt.ConfigPath != "" {
 		args = append(args, "--config", opt.ConfigPath)

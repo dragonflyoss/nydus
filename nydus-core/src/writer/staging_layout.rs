@@ -1,4 +1,4 @@
-//! A decoded cache layout, encoded only after mutable sources are released.
+//! A decoded staging layout, encoded only after mutable sources are released.
 use super::*;
 use crate::build::bootstrap::patch_device_slots_and_uuid;
 use nydus_format::erofs::{EROFS_BLOCK_SIZE, EROFS_DEVICESLOT_SIZE, EROFS_SUPER_OFFSET};
@@ -8,22 +8,22 @@ use std::os::unix::fs::PermissionsExt;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CacheChunkGroup {
+struct StagingChunkGroup {
     chunk_lengths: Vec<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CacheChunkGroupTable {
+struct StagingMeta {
     version: u32,
     chunk_size: u32,
-    chunk_group_minimum_size: u32,
+    chunk_group_min_size: u32,
     compressor: String,
     digester: String,
-    chunk_groups: Vec<CacheChunkGroup>,
+    chunk_groups: Vec<StagingChunkGroup>,
 }
 
-impl CacheChunkGroupTable {
+impl StagingMeta {
     const VERSION: u32 = 1;
     const MAX_SIZE: u64 = 64 * 1024 * 1024;
 }
@@ -32,28 +32,29 @@ impl CacheChunkGroupTable {
 pub struct EncodeOptions {
     /// Override the recorded chunk group compressor.
     pub compressor: Option<BlobMetadataCompressor>,
-    pub prune: bool,
+    /// Remove unreferenced blob references from bootstrap metadata.
+    pub prune_blobs: bool,
     /// Compact when the number of unique live blobs exceeds this nonzero limit.
-    pub compact_max_layers: usize,
+    pub compact_max_blobs: usize,
     /// Parent backend and decoded-cache configuration; required only for compact.
     pub config: Option<nydus_config::Config>,
 }
 
-pub(super) struct CacheLayoutState {
+pub(super) struct StagingLayoutState {
     file: File,
     blocks: u64,
-    chunk_groups: Vec<CacheChunkGroup>,
-    budget: ChunkGroupTableBudget,
+    chunk_groups: Vec<StagingChunkGroup>,
+    budget: StagingMetaBudget,
 }
 
-struct ChunkGroupTableBudget {
+struct StagingMetaBudget {
     bytes: u64,
     limit: u64,
 }
 
-impl ChunkGroupTableBudget {
+impl StagingMetaBudget {
     fn add_group(&mut self, lengths: &[u32]) -> std::io::Result<()> {
-        // Compact JSON for CacheChunkGroup, plus a separator in the outer array.
+        // Compact JSON for StagingChunkGroup, plus a separator in the outer array.
         let digits: u64 = lengths
             .iter()
             .map(|len| u64::from(len.checked_ilog10().unwrap_or(0) + 1))
@@ -68,23 +69,23 @@ impl ChunkGroupTableBudget {
             .ok_or_else(|| {
                 std::io::Error::new(
                     ErrorKind::InvalidInput,
-                    "cache layout chunk group table exceeds metadata limit",
+                    "staging layout metadata exceeds size limit",
                 )
             })?;
         Ok(())
     }
 }
 
-impl CacheLayoutState {
+impl StagingLayoutState {
     fn new(file: File) -> Self {
         Self {
             file,
             blocks: 0,
             chunk_groups: Vec::new(),
-            // Reserve the fixed chunk group table fields outside the group arrays.
-            budget: ChunkGroupTableBudget {
+            // Reserve the fixed staging metadata fields outside the group arrays.
+            budget: StagingMetaBudget {
                 bytes: 512,
-                limit: CacheChunkGroupTable::MAX_SIZE,
+                limit: StagingMeta::MAX_SIZE,
             },
         }
     }
@@ -97,14 +98,14 @@ impl CacheLayoutState {
     ) -> Result<()> {
         if first_block != self.blocks {
             return Err(Error::InvalidImage(
-                "invalid cache layout group order".to_string(),
+                "invalid staging layout group order".to_string(),
             ));
         }
         self.budget.add_group(lengths)?;
         self.blocks =
             nydus_storage::cache::write_decoded_group(&self.file, first_block, lengths, payload)
-                .context("failed to write cache layout data")?;
-        self.chunk_groups.push(CacheChunkGroup {
+                .context("failed to write staging layout data")?;
+        self.chunk_groups.push(StagingChunkGroup {
             chunk_lengths: lengths.to_vec(),
         });
         Ok(())
@@ -112,84 +113,84 @@ impl CacheLayoutState {
 }
 
 impl IncrementalWriter {
-    /// Write decoded data from mutable sources into `cache.data` without compression or
-    /// payload digests. Retain the cache layout files after releasing the source.
+    /// Write decoded data from mutable sources into `staging.data` without compression or
+    /// payload digests. Retain the staging layout files after releasing the source.
     /// The commit does not sync files or directories:
     /// successful writes release the mutable source, but do not promise crash
     /// durability. The caller handles incomplete output and syncs the
-    /// decoded files before publishing ready cache state. `cache.boot` is
+    /// decoded files before publishing ready cache state. `staging.boot` is
     /// provisional, not mountable.
-    /// The writer publishes `cache.data` atomically in the output directory.
-    /// Later, [`CacheLayout::encode`] encodes these exact groups without rewriting
-    /// the cache or changing any inode chunk addresses.
-    pub fn commit_cache_to_dir(self) -> Result<()> {
+    /// The writer publishes `staging.data` atomically in the output directory.
+    /// Later, [`StagingLayout::encode`] encodes these exact groups without rewriting
+    /// the data or changing any inode chunk addresses.
+    pub fn commit_staging_to_dir(self) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         fs::create_dir_all(&self.output_dir)?;
         let output_dir = self.output_dir.clone();
-        if fs::symlink_metadata(output_dir.join(CacheLayout::DATA)).is_ok() {
+        if fs::symlink_metadata(output_dir.join(StagingLayout::DATA)).is_ok() {
             return Err(Error::InvalidParameter(
-                "cache layout data already exists".to_string(),
+                "staging layout data already exists".to_string(),
             ));
         }
-        let temporary = output_dir.join(".cache.data.tmp");
+        let temporary = output_dir.join(".staging.data.tmp");
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&temporary)?;
-        let staged = StagedCache(temporary);
-        let result = self.write_cache_layout(file).and_then(|()| {
-            fs::hard_link(&staged.0, output_dir.join(CacheLayout::DATA)).map_err(Into::into)
+        let staged = StagedFile(temporary);
+        let result = self.write_staging_layout(file).and_then(|()| {
+            fs::hard_link(&staged.0, output_dir.join(StagingLayout::DATA)).map_err(Into::into)
         });
         if result.is_err() {
-            let _ = fs::remove_file(output_dir.join(CacheLayout::CHUNK_GROUP_TABLE));
+            let _ = fs::remove_file(output_dir.join(StagingLayout::META));
         }
         result
     }
 
-    fn write_cache_layout(mut self, file: File) -> Result<()> {
+    fn write_staging_layout(mut self, file: File) -> Result<()> {
         if self
             .device_slots
             .iter()
-            .any(|slot| slot.blob_id().is_ok_and(|id| id == CacheLayout::BLOB_ID))
+            .any(|slot| slot.blob_id().is_ok_and(|id| id == StagingLayout::BLOB_ID))
         {
             return Err(Error::InvalidImage(
-                "parent uses reserved cache layout blob ID".to_string(),
+                "parent uses reserved staging layout blob ID".to_string(),
             ));
         }
-        self.cache_layout = Some(Arc::new(Mutex::new(CacheLayoutState::new(file))));
+        self.staging_layout = Some(Arc::new(Mutex::new(StagingLayoutState::new(file))));
         let bootstrap = self.commit_inner()?;
         let state = self
-            .cache_layout
+            .staging_layout
             .take()
-            .expect("cache layout state initialized");
-        let CacheLayoutState {
+            .expect("staging layout state initialized");
+        let StagingLayoutState {
             file,
             blocks,
             chunk_groups,
             ..
         } = Arc::try_unwrap(state)
-            .map_err(|_| Error::Runtime("cache layout state still borrowed".to_string()))?
+            .map_err(|_| Error::Runtime("staging layout state still borrowed".to_string()))?
             .into_inner()
-            .map_err(|_| Error::Runtime("cache layout lock poisoned".to_string()))?;
-        let chunk_group_table = CacheChunkGroupTable {
-            version: CacheChunkGroupTable::VERSION,
+            .map_err(|_| Error::Runtime("staging layout lock poisoned".to_string()))?;
+        let meta = StagingMeta {
+            version: StagingMeta::VERSION,
             chunk_size: self.chunk_size,
-            chunk_group_minimum_size: self.chunk_group_min_size,
+            chunk_group_min_size: self.chunk_group_min_size,
             compressor: self.compressor.to_string(),
             digester: self
                 .digester
                 .map_or_else(|| "none".to_string(), |digester| digester.to_string()),
             chunk_groups,
         };
-        self.save_bootstrap_file(CacheLayout::BOOTSTRAP, &bootstrap, false)?;
+        self.save_bootstrap_file(StagingLayout::BOOTSTRAP, &bootstrap, false)?;
         let output_dir = self.output_dir.clone();
         drop(bootstrap);
         drop(self);
-        save_output_file_with(&output_dir, CacheLayout::CHUNK_GROUP_TABLE, false, |file| {
+        save_output_file_with(&output_dir, StagingLayout::META, false, |file| {
             let mut writer = BufWriter::new(file);
-            serde_json::to_writer(&mut writer, &chunk_group_table)
+            serde_json::to_writer(&mut writer, &meta)
                 .map_err(|err| Error::Runtime(err.to_string()))?;
             writer.flush()?;
             Ok(())
@@ -199,24 +200,22 @@ impl IncrementalWriter {
     }
 }
 
-fn read_chunk_group_table(path: &Path) -> Result<CacheChunkGroupTable> {
+fn read_staging_meta(path: &Path) -> Result<StagingMeta> {
     let file = File::open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > CacheChunkGroupTable::MAX_SIZE {
+    if !metadata.is_file() || metadata.len() > StagingMeta::MAX_SIZE {
         return Err(Error::InvalidImage(
-            "cache layout metadata exceeds size limit".to_string(),
+            "staging layout metadata exceeds size limit".to_string(),
         ));
     }
-    serde_json::from_reader(BufReader::new(
-        file.take(CacheChunkGroupTable::MAX_SIZE + 1),
-    ))
-    .map_err(|err| Error::InvalidImage(format!("invalid cache layout chunk group table: {err}")))
+    serde_json::from_reader(BufReader::new(file.take(StagingMeta::MAX_SIZE + 1)))
+        .map_err(|err| Error::InvalidImage(format!("invalid staging layout metadata: {err}")))
 }
 
-/// A sealed decoded cache layout ready for deferred encoding.
-pub struct CacheLayout {
+/// A sealed decoded staging layout ready for deferred encoding.
+pub struct StagingLayout {
     dir: PathBuf,
-    chunk_group_table: CacheChunkGroupTable,
+    meta: StagingMeta,
     data: File,
     reader: Arc<ErofsReader>,
     bootstrap: memmap2::MmapMut,
@@ -227,50 +226,52 @@ pub struct CacheLayout {
     digester: Option<BlobMetadataDigester>,
 }
 
-impl CacheLayout {
-    pub const BOOTSTRAP: &'static str = "cache.boot";
-    pub const DATA: &'static str = "cache.data";
-    pub const CHUNK_GROUP_TABLE: &'static str = "cache.json";
+impl StagingLayout {
+    pub const BOOTSTRAP: &'static str = "staging.boot";
+    pub const DATA: &'static str = "staging.data";
+    pub const META: &'static str = "staging.meta.json";
+    pub const IMAGE_BOOTSTRAP: &'static str = "image.boot";
+    pub const IMAGE_MANIFEST: &'static str = "image.manifest.json";
     pub const BLOB_ID: [u8; 32] = [0; 32];
 
     /// Open and validate the layout before writing any encoded bytes.
     pub fn open(dir: &Path) -> Result<Self> {
-        let chunk_group_table = read_chunk_group_table(&dir.join(Self::CHUNK_GROUP_TABLE))?;
+        let meta = read_staging_meta(&dir.join(Self::META))?;
         let data = File::open(dir.join(Self::DATA))?;
-        if chunk_group_table.version != CacheChunkGroupTable::VERSION {
+        if meta.version != StagingMeta::VERSION {
             return Err(Error::InvalidImage(
-                "unsupported cache layout version".to_string(),
+                "unsupported staging layout version".to_string(),
             ));
         }
-        validate_chunk_size(chunk_group_table.chunk_size)?;
-        validate_chunk_group_min_size(chunk_group_table.chunk_group_minimum_size)?;
-        let compressor = chunk_group_table
+        validate_chunk_size(meta.chunk_size)?;
+        validate_chunk_group_min_size(meta.chunk_group_min_size)?;
+        let compressor = meta
             .compressor
             .parse::<BlobMetadataCompressor>()
             .map_err(|err| {
-                Error::InvalidImage(format!("invalid cache layout compressor: {err}"))
+                Error::InvalidImage(format!("invalid staging layout compressor: {err}"))
             })?;
-        let digester = match chunk_group_table.digester.as_str() {
+        let digester = match meta.digester.as_str() {
             "none" => None,
             "blake3" => Some(BlobMetadataDigester::Blake3),
             _ => {
                 return Err(Error::InvalidImage(
-                    "invalid cache layout digester".to_string(),
+                    "invalid staging layout digester".to_string(),
                 ))
             }
         };
-        let bootstrap_file = File::open(dir.join(CacheLayout::BOOTSTRAP))?;
+        let bootstrap_file = File::open(dir.join(StagingLayout::BOOTSTRAP))?;
         let reader = Arc::new(ErofsReader::open_metadata_only(
-            &dir.join(CacheLayout::BOOTSTRAP),
+            &dir.join(StagingLayout::BOOTSTRAP),
         )?);
         if reader.sb_offset != EROFS_SUPER_OFFSET as usize
             || bootstrap_file.metadata()?.len() != reader.mmap.len() as u64
         {
             return Err(Error::InvalidImage(
-                "cache layout requires a standalone bootstrap".to_string(),
+                "staging layout requires a standalone bootstrap".to_string(),
             ));
         }
-        // SAFETY: the sealed cache layout remains immutable through finalization.
+        // SAFETY: the sealed staging layout remains immutable through finalization.
         // Only patched device-table/checksum pages need private copies.
         let bootstrap = unsafe { memmap2::MmapOptions::new().map_copy(&bootstrap_file)? };
         let sb = reader.superblock();
@@ -282,30 +283,25 @@ impl CacheLayout {
             let bytes = bootstrap
                 .get(start..start + EROFS_DEVICESLOT_SIZE)
                 .ok_or_else(|| {
-                    Error::InvalidImage("truncated cache layout device table".to_string())
+                    Error::InvalidImage("truncated staging layout device table".to_string())
                 })?;
             let slot = *ErofsDeviceSlot::from_bytes(bytes)?;
-            if slot.blob_id()? == CacheLayout::BLOB_ID && device_index.replace(index).is_some() {
+            if slot.blob_id()? == StagingLayout::BLOB_ID && device_index.replace(index).is_some() {
                 return Err(Error::InvalidImage(
-                    "duplicate cache layout devices".to_string(),
+                    "duplicate staging layout devices".to_string(),
                 ));
             }
             slots.push(slot);
         }
         let mut blocks = 0u64;
         let block_size = u64::from(EROFS_BLOCK_SIZE);
-        let min_span = u64::from(chunk_group_table.chunk_group_minimum_size) / block_size;
-        let max_span = u64::from(chunk_group_table.chunk_size)
-            .max(u64::from(chunk_group_table.chunk_group_minimum_size) * 4)
-            / block_size;
-        let group_count = chunk_group_table.chunk_groups.len();
-        for (index, chunk_group) in chunk_group_table.chunk_groups.iter().enumerate() {
+        let min_span = u64::from(meta.chunk_group_min_size) / block_size;
+        let max_span =
+            u64::from(meta.chunk_size).max(u64::from(meta.chunk_group_min_size) * 4) / block_size;
+        let group_count = meta.chunk_groups.len();
+        for (index, chunk_group) in meta.chunk_groups.iter().enumerate() {
             let group = &chunk_group.chunk_lengths;
-            if group.is_empty()
-                || group
-                    .iter()
-                    .any(|len| *len == 0 || *len > chunk_group_table.chunk_size)
-            {
+            if group.is_empty() || group.iter().any(|len| *len == 0 || *len > meta.chunk_size) {
                 return Err(Error::InvalidImage(
                     "invalid chunk group layout".to_string(),
                 ));
@@ -316,41 +312,41 @@ impl CacheLayout {
                 .sum::<u64>();
             if span > max_span {
                 return Err(Error::InvalidImage(
-                    "cache layout group exceeds geometry".to_string(),
+                    "staging layout group exceeds geometry".to_string(),
                 ));
             }
             if index + 1 < group_count && span < min_span {
                 return Err(Error::InvalidImage(format!(
-                    "cache layout group {index} is shorter than the index stride"
+                    "staging layout group {index} is shorter than the index stride"
                 )));
             }
             blocks = blocks
                 .checked_add(span)
                 .filter(|end| *end <= u32::MAX as u64)
                 .ok_or_else(|| {
-                    Error::InvalidImage("cache layout block count overflow".to_string())
+                    Error::InvalidImage("staging layout block count overflow".to_string())
                 })?;
         }
         if let Some(index) = device_index {
             if slots[index].blocks() != blocks {
                 return Err(Error::InvalidImage(
-                    "cache layout device does not match layout".to_string(),
+                    "staging layout device does not match layout".to_string(),
                 ));
             }
-        } else if !chunk_group_table.chunk_groups.is_empty() {
+        } else if !meta.chunk_groups.is_empty() {
             return Err(Error::InvalidImage(
-                "parent-only cache layout has upper data".to_string(),
+                "parent-only staging layout has upper data".to_string(),
             ));
         }
         let metadata = data.metadata()?;
         if !metadata.is_file() || metadata.len() != blocks * 4096 {
             return Err(Error::InvalidImage(
-                "decoded cache length differs from layout".to_string(),
+                "staging data length differs from layout".to_string(),
             ));
         }
         Ok(Self {
             dir: dir.to_path_buf(),
-            chunk_group_table,
+            meta,
             data,
             reader,
             bootstrap,
@@ -367,7 +363,7 @@ impl CacheLayout {
     pub fn encode<W: Write>(self, sink: W, options: EncodeOptions) -> Result<()> {
         let Self {
             dir,
-            chunk_group_table,
+            meta,
             data,
             reader,
             mut bootstrap,
@@ -381,11 +377,11 @@ impl CacheLayout {
         ensure_not_published(dir)?;
         let compressor = options.compressor.unwrap_or(compressor);
         let mut writer_options = IncrementalWriterOptions::new(dir.to_path_buf());
-        writer_options.chunk_size = chunk_group_table.chunk_size;
-        writer_options.chunk_group_min_size = chunk_group_table.chunk_group_minimum_size;
+        writer_options.chunk_size = meta.chunk_size;
+        writer_options.chunk_group_min_size = meta.chunk_group_min_size;
         writer_options.compressor = compressor;
         writer_options.digester = digester;
-        let mut imported = if options.prune || options.compact_max_layers > 0 {
+        let mut imported = if options.prune_blobs || options.compact_max_blobs > 0 {
             Some(IncrementalWriter::from_reader(
                 reader.clone(),
                 writer_options,
@@ -404,20 +400,20 @@ impl CacheLayout {
         } else {
             None
         };
-        if options.compact_max_layers > 0
+        if options.compact_max_blobs > 0
             && imported
                 .as_ref()
                 .expect("compact enabled")
                 .repack_blob_ids()?
                 .len()
-                > options.compact_max_layers
+                > options.compact_max_blobs
         {
             // Compaction uses the imported writer, not the original encoded layout.
-            drop(chunk_group_table);
+            drop(meta);
             drop(bootstrap);
             drop(slots);
             drop(device_ids);
-            return compact_cache_layout(
+            return compact_staging_layout(
                 dir,
                 &data,
                 sink,
@@ -431,16 +427,16 @@ impl CacheLayout {
         let upper_digest = if let Some(index) = upper {
             let mut writer = BlobWriter::new(
                 sink,
-                chunk_group_table.chunk_size,
+                meta.chunk_size,
                 compressor,
                 digester,
                 true,
                 BlobLayout::ChunkGroups {
-                    chunk_group_min_size: chunk_group_table.chunk_group_minimum_size,
+                    chunk_group_min_size: meta.chunk_group_min_size,
                 },
             )?;
             let mut first_block = 0;
-            for chunk_group in &chunk_group_table.chunk_groups {
+            for chunk_group in &meta.chunk_groups {
                 let lengths = &chunk_group.chunk_lengths;
                 let size = lengths.iter().map(|len| *len as usize).sum();
                 let mut payload = writer.take_source_buffer();
@@ -467,11 +463,10 @@ impl CacheLayout {
             writer.finish()?;
             let finished = finish_upper_blob(writer)?;
             if finished.blob_blocks != blocks
-                || finished.blob_metadata.chunk_group_count()
-                    != chunk_group_table.chunk_groups.len()
+                || finished.blob_metadata.chunk_group_count() != meta.chunk_groups.len()
             {
                 return Err(Error::InvalidImage(
-                    "encoded cache layout changed".to_string(),
+                    "encoded staging layout changed".to_string(),
                 ));
             }
             let upper_digest = finished.full_blob_digest;
@@ -483,7 +478,7 @@ impl CacheLayout {
             publish_sidecar(dir, &digest, &finished.blob_metadata)?;
             publish_decoded(
                 dir,
-                &dir.join(CacheLayout::DATA),
+                &dir.join(StagingLayout::DATA),
                 &digest,
                 &finished.blob_metadata,
             )?;
@@ -495,7 +490,7 @@ impl CacheLayout {
             let mut imported = imported.expect("prune enabled");
             if let Some(upper_digest) = upper_digest {
                 for slot in &mut imported.device_slots {
-                    if slot.blob_id()? == CacheLayout::BLOB_ID {
+                    if slot.blob_id()? == StagingLayout::BLOB_ID {
                         slot.set_blob_id(&upper_digest);
                         break;
                     }
@@ -513,18 +508,18 @@ impl CacheLayout {
 }
 
 fn publish_bootstrap(dir: &Path, bootstrap: &[u8]) -> Result<()> {
-    save_output_file(dir, "image.boot", bootstrap, true)?;
+    save_output_file(dir, StagingLayout::IMAGE_BOOTSTRAP, bootstrap, true)?;
     File::open(dir)?.sync_all()?;
     Ok(())
 }
 
-// A published layout is immutable. Only nydusify writes image.json.
+// A published layout is immutable. Only nydusify writes image.manifest.json.
 fn ensure_not_published(dir: &Path) -> Result<()> {
-    match fs::symlink_metadata(dir.join("image.json")) {
+    match fs::symlink_metadata(dir.join(StagingLayout::IMAGE_MANIFEST)) {
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err.into()),
         Ok(_) => Err(Error::InvalidParameter(
-            "cache layout already has image.json".to_string(),
+            "staging layout already has image.manifest.json".to_string(),
         )),
     }
 }
@@ -545,13 +540,13 @@ fn publish_decoded(dir: &Path, source: &Path, digest: &str, metadata: &BlobMetad
     // Publish a new inode through rename; retries must not truncate an inode
     // already hardlinked into the snapshotter's cache.
     let (temporary, file) = create_temp_file(dir, "decoded-link")?;
-    let staged = StagedCache(temporary);
+    let staged = StagedFile(temporary);
     drop(file);
     fs::remove_file(&staged.0)?;
     fs::hard_link(source, &staged.0)?;
     fs::rename(&staged.0, dir.join(format!("{digest}.blob.data")))?;
     let (temporary, file) = create_temp_file(dir, "ready-map")?;
-    let staged = StagedCache(temporary);
+    let staged = StagedFile(temporary);
     drop(file);
     nydus_storage::chunk_group_map::ChunkGroupMap::create_ready(
         &staged.0,
@@ -561,7 +556,7 @@ fn publish_decoded(dir: &Path, source: &Path, digest: &str, metadata: &BlobMetad
     Ok(())
 }
 
-fn compact_cache_layout<W: Write>(
+fn compact_staging_layout<W: Write>(
     dir: &Path,
     data: &File,
     sink: W,
@@ -570,11 +565,11 @@ fn compact_cache_layout<W: Write>(
     mut imported: IncrementalWriter,
 ) -> Result<()> {
     let config = options.config.ok_or_else(|| {
-        Error::InvalidParameter("cache layout compact requires config".to_string())
+        Error::InvalidParameter("staging layout compact requires config".to_string())
     })?;
     if config.storage.dir.is_none() {
         return Err(Error::InvalidConfig(
-            "cache layout compact requires storage.dir for lazy parent reads".to_string(),
+            "staging layout compact requires storage.dir for lazy parent reads".to_string(),
         ));
     }
     let cache_options = crate::CacheOptions::from(&config.storage);
@@ -584,7 +579,7 @@ fn compact_cache_layout<W: Write>(
             let backend =
                 <dyn nydus_backend::Backend>::new(&config, Arc::new(crate::Metrics::new()), None)?;
             let reader = ErofsReader::open_bootstrap(
-                &dir.join(CacheLayout::BOOTSTRAP),
+                &dir.join(StagingLayout::BOOTSTRAP),
                 backend,
                 config.storage.dir.as_deref(),
                 None,
@@ -597,7 +592,7 @@ fn compact_cache_layout<W: Write>(
     };
     let infos = reader.blob_infos()?;
     let (cache_path, cache) = create_temp_file(dir, "compact-cache")?;
-    let staged_cache = StagedCache(cache_path);
+    let staged_cache = StagedFile(cache_path);
     cache.set_permissions(fs::Permissions::from_mode(0o600))?;
     let cache = Arc::new(cache);
     let cache_output = cache.clone();
@@ -623,12 +618,12 @@ fn compact_cache_layout<W: Write>(
         if source.device_id > 0
             && infos
                 .get(usize::from(source.device_id) - 1)
-                .is_some_and(|info| info.blob_id == CacheLayout::BLOB_ID)
+                .is_some_and(|info| info.blob_id == StagingLayout::BLOB_ID)
         {
             data.read_exact_at(
                 dst,
                 source.blkaddr.checked_mul(4096).ok_or_else(|| {
-                    Error::Overflow("cache layout chunk address overflow".to_string())
+                    Error::Overflow("staging layout chunk address overflow".to_string())
                 })?,
             )?;
             return Ok(());
@@ -658,9 +653,9 @@ fn compact_cache_layout<W: Write>(
     publish_bootstrap(dir, &bootstrap)
 }
 
-struct StagedCache(PathBuf);
+struct StagedFile(PathBuf);
 
-impl Drop for StagedCache {
+impl Drop for StagedFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
@@ -670,10 +665,10 @@ impl Drop for StagedCache {
 mod tests {
     use super::*;
     #[test]
-    fn chunk_group_table_limit_is_checked_before_writing_the_next_group() {
-        let mut state = CacheLayoutState::new(tempfile::tempfile().unwrap());
+    fn staging_meta_limit_is_checked_before_writing_the_next_group() {
+        let mut state = StagingLayoutState::new(tempfile::tempfile().unwrap());
         let lengths = [9, 10, 4096, 100_000];
-        let chunk_group = CacheChunkGroup {
+        let chunk_group = StagingChunkGroup {
             chunk_lengths: lengths.to_vec(),
         };
         state.budget.limit =

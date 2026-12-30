@@ -12,7 +12,7 @@ import "github.com/pkg/errors"
 // nydusify convert. Normal source mode builds from --source; artifact mode
 // packages an existing bootstrap and any referenced local or parent blobs.
 type ConvertInput struct {
-	CacheDir      string
+	StagingDir    string
 	Sources       []string
 	BootstrapPath string
 	BlobPaths     []string
@@ -23,9 +23,9 @@ type ConvertInput struct {
 // ValidateConvertInputs validates the input mode and reports whether artifact
 // packaging mode should be used.
 func ValidateConvertInputs(input ConvertInput) (bool, error) {
-	if input.CacheDir != "" {
+	if input.StagingDir != "" {
 		if len(input.Sources) > 0 || input.BootstrapPath != "" || len(input.BlobPaths) > 0 || input.BlobDir != "" {
-			return false, errors.New("--cache-dir cannot be combined with --source/--bootstrap/--blob/--blob-dir")
+			return false, errors.New("--staging-dir cannot be combined with --source/--bootstrap/--blob/--blob-dir")
 		}
 		if len(input.ParentImages) > 1 {
 			return false, errors.New("only one --parent-image is supported")
@@ -34,7 +34,7 @@ func ValidateConvertInputs(input ConvertInput) (bool, error) {
 	}
 	artifactMode := input.BootstrapPath != "" || len(input.BlobPaths) > 0 || input.BlobDir != "" || len(input.ParentImages) > 0
 	if len(input.Sources) == 0 && !artifactMode {
-		return false, errors.New("either --source or --bootstrap is required")
+		return false, errors.New("one of --source, --bootstrap, or --staging-dir is required")
 	}
 	if len(input.Sources) > 0 && artifactMode {
 		return false, errors.New("--source cannot be combined with artifact inputs (--bootstrap/--blob/--blob-dir/--parent-image)")

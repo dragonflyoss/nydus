@@ -17,10 +17,10 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
-// Real cache layout encoding and Rust map compatibility are covered by the e2e
+// Real staging layout encoding and Rust map compatibility are covered by the e2e
 // suite. This helper isolates process cancellation and publication failures.
-func TestCacheBuilderHelper(t *testing.T) {
-	if os.Getenv("NYDUS_CACHE_TEST_HELPER") != "1" {
+func TestStagingBuilderHelper(t *testing.T) {
+	if os.Getenv("NYDUS_STAGING_TEST_HELPER") != "1" {
 		return
 	}
 	args := os.Args
@@ -28,11 +28,11 @@ func TestCacheBuilderHelper(t *testing.T) {
 		args = args[1:]
 	}
 	args = args[1:]
-	if len(args) < 3 || args[0] != "encode" || args[1] != "--cache-dir" {
+	if len(args) < 3 || args[0] != "encode" || args[1] != "--staging-dir" {
 		os.Exit(20)
 	}
-	dir, mode := args[2], os.Getenv("NYDUS_CACHE_TEST_MODE")
-	if mode == "reader-config" && (len(args) != 5 || args[3] != "--config" || args[4] != filepath.Join(dir, "reader config.json") || os.Getenv("NYDUS_ENCODE_COMPRESSOR") != "") {
+	dir, mode := args[2], os.Getenv("NYDUS_STAGING_TEST_MODE")
+	if mode == "reader-config" && (len(args) != 8 || args[3] != "--prune-blobs" || args[4] != "--compact-max-blobs" || args[5] != "2" || args[6] != "--config" || args[7] != filepath.Join(dir, "reader config.json") || os.Getenv("NYDUS_ENCODE_COMPRESSOR") != "") {
 		os.Exit(21)
 	}
 	if mode == "sleep" {
@@ -55,10 +55,10 @@ func TestCacheBuilderHelper(t *testing.T) {
 		if mode == "mismatch" {
 			id = digest.FromString("other").Encoded()
 		}
-		if os.Link(filepath.Join(dir, "cache.data"), filepath.Join(dir, id+".blob.data")) != nil && mode != "retry" {
+		if os.Link(filepath.Join(dir, "staging.data"), filepath.Join(dir, id+".blob.data")) != nil && mode != "retry" {
 			// Retrying replaces outputs without modifying already imported inodes.
 			_ = os.Remove(filepath.Join(dir, id+".blob.data"))
-			if os.Link(filepath.Join(dir, "cache.data"), filepath.Join(dir, id+".blob.data")) != nil {
+			if os.Link(filepath.Join(dir, "staging.data"), filepath.Join(dir, id+".blob.data")) != nil {
 				os.Exit(24)
 			}
 		}
@@ -80,18 +80,18 @@ func TestCacheBuilderHelper(t *testing.T) {
 	os.Exit(0)
 }
 
-func cacheTestBuilder(t *testing.T, dir string) string {
+func stagingTestBuilder(t *testing.T, dir string) string {
 	t.Helper()
-	t.Setenv("NYDUS_CACHE_TEST_HELPER", "1")
+	t.Setenv("NYDUS_STAGING_TEST_HELPER", "1")
 	path := filepath.Join(dir, "builder")
-	script := "#!/bin/sh\nexec '" + strings.ReplaceAll(os.Args[0], "'", "'\\''") + "' -test.run=TestCacheBuilderHelper -- \"$@\"\n"
+	script := "#!/bin/sh\nexec '" + strings.ReplaceAll(os.Args[0], "'", "'\\''") + "' -test.run=TestStagingBuilderHelper -- \"$@\"\n"
 	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	return path
 }
 
-type fakeCacheUpload struct {
+type fakeStagingUpload struct {
 	data      bytes.Buffer
 	ctx       context.Context
 	block     bool
@@ -100,14 +100,14 @@ type fakeCacheUpload struct {
 	finishErr error
 }
 
-func (u *fakeCacheUpload) Write(p []byte) (int, error) {
+func (u *fakeStagingUpload) Write(p []byte) (int, error) {
 	if u.block {
 		<-u.ctx.Done()
 		return 0, u.ctx.Err()
 	}
 	return u.data.Write(p)
 }
-func (u *fakeCacheUpload) Finish() (ocispec.Descriptor, error) {
+func (u *fakeStagingUpload) Finish() (ocispec.Descriptor, error) {
 	if u.finishErr != nil {
 		return ocispec.Descriptor{}, u.finishErr
 	}
@@ -117,19 +117,19 @@ func (u *fakeCacheUpload) Finish() (ocispec.Descriptor, error) {
 		Annotations: map[string]string{"org.example.stream": "preserved"},
 	}, nil
 }
-func (u *fakeCacheUpload) Abort() {
+func (u *fakeStagingUpload) Abort() {
 	if !u.finished {
 		u.aborted = true
 	}
 }
 
-func TestEncodeCache(t *testing.T) {
+func TestEncodeStaging(t *testing.T) {
 	for _, mode := range []string{"success", "parent", "mismatch", "fail", "sleep", "missing-sidecar", "missing-bootstrap", "reader-config"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
-			t.Setenv("NYDUS_CACHE_TEST_MODE", mode)
+			t.Setenv("NYDUS_STAGING_TEST_MODE", mode)
 			original := bytes.Repeat([]byte{42}, 4096)
-			path := filepath.Join(dir, "cache.data")
+			path := filepath.Join(dir, "staging.data")
 			if err := os.WriteFile(path, original, 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -141,15 +141,17 @@ func TestEncodeCache(t *testing.T) {
 				ctx, stop = context.WithTimeout(ctx, 100*time.Millisecond)
 				defer stop()
 			}
-			upload := &fakeCacheUpload{block: mode == "fail"}
-			options := nydus.EncodeOption{BuilderPath: cacheTestBuilder(t, dir), CacheDir: dir}
+			upload := &fakeStagingUpload{block: mode == "fail"}
+			options := nydus.EncodeOption{BuilderPath: stagingTestBuilder(t, dir), StagingDir: dir}
 			if mode == "reader-config" {
 				t.Setenv("NYDUS_ENCODE_COMPRESSOR", "lz4")
+				options.PruneBlobs = true
+				options.CompactMaxBlobs = 2
 				options.ConfigPath = filepath.Join(dir, "reader config.json")
 			}
-			boot, blobs, err := encodeCache(ctx, options, func(ctx context.Context) (cacheUpload, error) {
+			boot, blobs, err := encodeStaging(ctx, options, func(ctx context.Context) (stagingUpload, error) {
 				if mode == "parent" {
-					t.Fatal("metadata-only cache layout started upload")
+					t.Fatal("metadata-only staging layout started upload")
 				}
 				upload.ctx = ctx
 				return upload, nil
@@ -160,7 +162,7 @@ func TestEncodeCache(t *testing.T) {
 					t.Fatal(err)
 				}
 				if boot != filepath.Join(dir, "image.boot") || len(blobs) != map[bool]int{true: 0, false: 1}[mode == "parent"] {
-					t.Fatal("invalid cache layout outputs")
+					t.Fatal("invalid staging layout outputs")
 				}
 				if mode != "parent" {
 					if !upload.finished || blobs[0].Descriptor.MediaType != nydus.MediaTypeNydusBlob ||
@@ -168,18 +170,18 @@ func TestEncodeCache(t *testing.T) {
 						t.Fatal("uploaded descriptor was not preserved")
 					}
 				}
-				marker := filepath.Join(dir, "image.json")
+				marker := filepath.Join(dir, "image.manifest.json")
 				if _, err := os.Lstat(marker); !os.IsNotExist(err) {
 					t.Fatal("encoder created a publication marker", err)
 				}
 				if err := os.WriteFile(marker, []byte("{}"), 0600); err != nil {
 					t.Fatal(err)
 				}
-				if _, _, err := encodeCache(ctx, options, func(context.Context) (cacheUpload, error) {
-					t.Fatal("published cache layout uploaded again")
+				if _, _, err := encodeStaging(ctx, options, func(context.Context) (stagingUpload, error) {
+					t.Fatal("published staging layout uploaded again")
 					return nil, nil
 				}); err == nil {
-					t.Fatal("published cache layout accepted")
+					t.Fatal("published staging layout accepted")
 				}
 			} else if err == nil {
 				t.Fatal("expected failure")
@@ -196,47 +198,47 @@ func TestEncodeCache(t *testing.T) {
 	}
 }
 
-func TestEncodeCachePreservesUploadOpenError(t *testing.T) {
+func TestEncodeStagingPreservesUploadOpenError(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("NYDUS_CACHE_TEST_MODE", "wait-after-output")
+	t.Setenv("NYDUS_STAGING_TEST_MODE", "wait-after-output")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	openErr := errors.New("registry refused to open the upload")
-	var failed *fakeCacheUpload
-	options := nydus.EncodeOption{BuilderPath: cacheTestBuilder(t, dir), CacheDir: dir}
-	_, _, err := encodeCache(ctx, options, func(context.Context) (cacheUpload, error) {
+	var failed *fakeStagingUpload
+	options := nydus.EncodeOption{BuilderPath: stagingTestBuilder(t, dir), StagingDir: dir}
+	_, _, err := encodeStaging(ctx, options, func(context.Context) (stagingUpload, error) {
 		return failed, openErr
 	})
 	if !errors.Is(err, openErr) {
 		t.Fatalf("expected upload open error, got %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(dir, "image.json")); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(dir, "image.manifest.json")); !os.IsNotExist(err) {
 		t.Fatal("failed upload created a publication marker", err)
 	}
 }
 
-func TestEncodeCacheRetriesWithoutPublicationMarker(t *testing.T) {
+func TestEncodeStagingRetriesWithoutPublicationMarker(t *testing.T) {
 	for _, failure := range []string{"finish", "mismatch", "publication"} {
 		t.Run(failure, func(t *testing.T) {
 			dir := t.TempDir()
-			t.Setenv("NYDUS_CACHE_TEST_MODE", "success")
+			t.Setenv("NYDUS_STAGING_TEST_MODE", "success")
 			if failure == "mismatch" {
-				t.Setenv("NYDUS_CACHE_TEST_MODE", "mismatch")
+				t.Setenv("NYDUS_STAGING_TEST_MODE", "mismatch")
 			}
-			if err := os.WriteFile(filepath.Join(dir, "cache.data"), []byte("payload"), 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, "staging.data"), []byte("payload"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			builder, first := cacheTestBuilder(t, dir), &fakeCacheUpload{}
+			builder, first := stagingTestBuilder(t, dir), &fakeStagingUpload{}
 			if failure == "finish" {
 				first.finishErr = errors.New("injected Finish failure")
 			}
-			_, _, err := encodeCache(context.Background(), nydus.EncodeOption{BuilderPath: builder, CacheDir: dir}, func(context.Context) (cacheUpload, error) { return first, nil })
+			_, _, err := encodeStaging(context.Background(), nydus.EncodeOption{BuilderPath: builder, StagingDir: dir}, func(context.Context) (stagingUpload, error) { return first, nil })
 			if (failure == "publication") != (err == nil) {
 				t.Fatal("unexpected first attempt", err)
 			}
-			t.Setenv("NYDUS_CACHE_TEST_MODE", "success")
-			retry := &fakeCacheUpload{}
-			_, blobs, err := encodeCache(context.Background(), nydus.EncodeOption{BuilderPath: builder, CacheDir: dir}, func(context.Context) (cacheUpload, error) { return retry, nil })
+			t.Setenv("NYDUS_STAGING_TEST_MODE", "success")
+			retry := &fakeStagingUpload{}
+			_, blobs, err := encodeStaging(context.Background(), nydus.EncodeOption{BuilderPath: builder, StagingDir: dir}, func(context.Context) (stagingUpload, error) { return retry, nil })
 			if err != nil || !retry.finished || len(blobs) != 1 {
 				t.Fatal("retry failed", err)
 			}

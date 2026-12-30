@@ -55,18 +55,24 @@ func mockApp() *cli.App {
 	}
 }
 
-func TestParentCacheRequiresCacheLayout(t *testing.T) {
+func TestCacheDirRequiresStagingDir(t *testing.T) {
 	err := mockApp().Run([]string{"nydusify", "convert", "--source", mockSourceRef,
-		"--target", mockTargetRef, "--parent-cache-dir", t.TempDir()})
-	assert.EqualError(t, err, "--parent-cache-dir requires --cache-dir")
+		"--target", mockTargetRef, "--cache-dir", t.TempDir()})
+	assert.EqualError(t, err, "--cache-dir requires --staging-dir")
 }
 
-func TestCacheLayoutUsesRecordedCompressor(t *testing.T) {
+func TestRemovedParentCacheDirRejected(t *testing.T) {
+	err := mockApp().Run([]string{"nydusify", "convert", "--staging-dir", t.TempDir(),
+		"--target", mockTargetRef, "--parent-cache-dir", t.TempDir()})
+	assert.ErrorContains(t, err, "flag provided but not defined: -parent-cache-dir")
+}
+
+func TestStagingLayoutUsesRecordedCompressor(t *testing.T) {
 	for _, compressor := range []string{"none", "zstd", "lz4", "erofs-lz4", "oci-tar"} {
 		t.Run(compressor, func(t *testing.T) {
 			err := mockApp().Run([]string{"nydusify", "convert", "--target", mockTargetRef,
-				"--cache-dir", t.TempDir(), "--compressor", compressor})
-			assert.EqualError(t, err, "--cache-dir uses the recorded compressor; --compressor cannot be overridden")
+				"--staging-dir", t.TempDir(), "--compressor", compressor})
+			assert.EqualError(t, err, "--staging-dir uses the recorded compressor; --compressor cannot be overridden")
 		})
 	}
 }
@@ -723,7 +729,7 @@ func TestRunConvert(t *testing.T) {
 			args: func(t *testing.T, reg *registrytest.Registry, dir string) []string {
 				mockNydusImage(t, reg, "base", "v1")
 				return []string{"--builder", builderPath(t), "--bootstrap", mockBootstrap(t, reg, "base", "v1"), "--parent-image", reg.Ref("base", "v1"), "--target", reg.Ref("child", "v1"),
-					"--compact-max-layers", "1", "--output-bootstrap", filepath.Join(dir, "image.boot")}
+					"--compact-max-blobs", "1", "--output-bootstrap", filepath.Join(dir, "image.boot")}
 			},
 			expect: func(t *testing.T, reg *registrytest.Registry, dir string, err error) {
 				assert := assert.New(t)
@@ -973,23 +979,43 @@ func TestRunConvert(t *testing.T) {
 			},
 		},
 		{
-			name: "prune without bootstrap",
+			name: "prune blobs without bootstrap",
+			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
+				return []string{"--target", mockTargetRef, "--source", dir, "--prune-blobs"}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "--prune-blobs requires --bootstrap or --staging-dir")
+			},
+		},
+		{
+			name: "reject removed prune flag",
 			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
 				return []string{"--target", mockTargetRef, "--source", dir, "--prune"}
 			},
 			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "--prune requires --bootstrap")
+				assert.ErrorContains(err, "flag provided but not defined: -prune")
 			},
 		},
 		{
 			name: "compaction without bootstrap",
 			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
+				return []string{"--target", mockTargetRef, "--source", dir, "--compact-max-blobs", "1"}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "--compact-max-blobs requires --bootstrap or --staging-dir")
+			},
+		},
+		{
+			name: "reject removed compact-max-layers flag",
+			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
 				return []string{"--target", mockTargetRef, "--source", dir, "--compact-max-layers", "1"}
 			},
 			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "--compact-max-layers requires --bootstrap")
+				assert.ErrorContains(err, "flag provided but not defined: -compact-max-layers")
 			},
 		},
 		{
@@ -999,7 +1025,7 @@ func TestRunConvert(t *testing.T) {
 			},
 			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "--output-bootstrap requires --bootstrap")
+				assert.ErrorContains(err, "--output-bootstrap requires --bootstrap or --staging-dir")
 			},
 		},
 		{

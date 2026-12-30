@@ -20,10 +20,17 @@ pub struct RepackCommand {
     output_dir: PathBuf,
     #[arg(long, hide = true)]
     config: Option<PathBuf>,
-    #[arg(long)]
-    prune: bool,
-    #[arg(long, default_value_t = 0)]
-    compact_max_layers: usize,
+    #[arg(
+        long,
+        help = "Remove unreferenced blob references from bootstrap metadata without deleting files"
+    )]
+    prune_blobs: bool,
+    #[arg(
+        long,
+        default_value_t = 0,
+        help = "Compact all live data blobs into one when their count exceeds this limit; zero disables compaction"
+    )]
+    compact_max_blobs: usize,
     #[arg(
         long,
         default_value_t = BlobMetadataCompressor::Zstd,
@@ -55,8 +62,8 @@ impl RepackCommand {
         };
         let mut options = IncrementalWriterOptions::new(self.output_dir.clone());
         options.compressor = self.compressor;
-        options.prune = self.prune;
-        let result = core.repack(options, self.compact_max_layers, |plan| {
+        options.prune_blobs = self.prune_blobs;
+        let result = core.repack(options, self.compact_max_blobs, |plan| {
             if self.prepare_stdio {
                 report("plan", plan)?;
                 let mut response = String::new();
@@ -127,15 +134,23 @@ mod tests {
             RepackCommand::try_parse_from(args).unwrap().compressor,
             BlobMetadataCompressor::Zstd
         );
-        assert_eq!(
-            RepackCommand::try_parse_from(args.into_iter().chain(["--compressor", "lz4"]))
-                .unwrap()
-                .compressor,
-            BlobMetadataCompressor::Lz4Block
-        );
-        assert!(RepackCommand::try_parse_from(
-            args.into_iter().chain(["--compressor", "erofs-zstd"])
-        )
-        .is_err());
+        let parsed = RepackCommand::try_parse_from(args.into_iter().chain([
+            "--prune-blobs",
+            "--compact-max-blobs",
+            "2",
+            "--compressor",
+            "lz4",
+        ]))
+        .unwrap();
+        assert!(parsed.prune_blobs);
+        assert_eq!(parsed.compact_max_blobs, 2);
+        assert_eq!(parsed.compressor, BlobMetadataCompressor::Lz4Block);
+        for extra in [
+            vec!["--compressor", "erofs-zstd"],
+            vec!["--prune"],
+            vec!["--compact-max-layers", "2"],
+        ] {
+            assert!(RepackCommand::try_parse_from(args.into_iter().chain(extra)).is_err());
+        }
     }
 }

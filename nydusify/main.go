@@ -100,12 +100,12 @@ func convertCommand() *cli.Command {
 				Usage: "scratch directory for conversion (defaults to a temp dir)",
 			},
 			&cli.StringFlag{
-				Name:  "cache-dir",
-				Usage: "cache layout directory holding the bootstrap and decoded data to encode",
+				Name:  "staging-dir",
+				Usage: "staging layout directory holding staging.boot, staging.data, and staging.meta.json to encode",
 			},
 			&cli.StringFlag{
-				Name:  "parent-cache-dir",
-				Usage: "shared decoded blob cache used for parent reads during compaction",
+				Name:  "cache-dir",
+				Usage: "shared decoded blob cache directory used for parent reads during compaction (requires --staging-dir)",
 			},
 			&cli.StringFlag{
 				Name:  "bootstrap",
@@ -124,12 +124,12 @@ func convertCommand() *cli.Command {
 				Usage: "directory containing digest-named nydus full blob files referenced by --bootstrap",
 			},
 			&cli.BoolFlag{
-				Name:  "prune",
-				Usage: "remove unreferenced devices when packaging --bootstrap; reads no blob data",
+				Name:  "prune-blobs",
+				Usage: "remove unreferenced blob references from bootstrap metadata when packaging --bootstrap or --staging-dir; reads and deletes no blob files",
 			},
 			&cli.UintFlag{
-				Name:  "compact-max-layers",
-				Usage: "compact all data blobs into one when artifact packaging exceeds this data-layer count (0 disables; bootstrap excluded)",
+				Name:  "compact-max-blobs",
+				Usage: "compact all live data blobs into one when artifact packaging exceeds this data-blob count (0 disables; bootstrap excluded)",
 			},
 
 			&cli.StringSliceFlag{
@@ -147,7 +147,7 @@ func convertCommand() *cli.Command {
 			},
 			&cli.StringFlag{
 				Name:  "compressor",
-				Usage: "OCI to nydus: none, zstd or lz4 (chunk-based layouts served on demand), erofs-none, erofs-lz4 or erofs-zstd (native EROFS layers without blob meta). nydus to OCI: oci-gzip, oci-zstd or oci-tar. Cache layout input uses its recorded algorithm; overrides are not supported",
+				Usage: "OCI to nydus: none, zstd or lz4 (chunk-based layouts served on demand), erofs-none, erofs-lz4 or erofs-zstd (native EROFS layers without blob meta). nydus to OCI: oci-gzip, oci-zstd or oci-tar. Staging layout input uses its recorded algorithm; overrides are not supported",
 				Value: "zstd",
 			},
 			&cli.StringFlag{
@@ -276,7 +276,7 @@ func runConvert(c *cli.Context) error {
 		return err
 	}
 	artifactMode, err := pipeline.ValidateConvertInputs(pipeline.ConvertInput{
-		CacheDir:      c.String("cache-dir"),
+		StagingDir:    c.String("staging-dir"),
 		Sources:       sources,
 		BootstrapPath: bootstrapPath,
 		BlobPaths:     blobPaths,
@@ -286,17 +286,17 @@ func runConvert(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	if c.Bool("prune") && !artifactMode {
-		return errors.New("--prune requires --bootstrap")
+	if c.Bool("prune-blobs") && !artifactMode {
+		return errors.New("--prune-blobs requires --bootstrap or --staging-dir")
 	}
-	if c.Uint("compact-max-layers") > 0 && !artifactMode {
-		return errors.New("--compact-max-layers requires --bootstrap")
+	if c.Uint("compact-max-blobs") > 0 && !artifactMode {
+		return errors.New("--compact-max-blobs requires --bootstrap or --staging-dir")
 	}
 	if c.String("output-bootstrap") != "" && !artifactMode {
-		return errors.New("--output-bootstrap requires --bootstrap")
+		return errors.New("--output-bootstrap requires --bootstrap or --staging-dir")
 	}
-	if cache := c.String("cache-dir"); cache != "" {
-		if err := validateCacheBootstrapOutput(cache, c.String("output-bootstrap")); err != nil {
+	if staging := c.String("staging-dir"); staging != "" {
+		if err := validateStagingBootstrapOutput(staging, c.String("output-bootstrap")); err != nil {
 			return err
 		}
 	}
@@ -309,11 +309,11 @@ func runConvert(c *cli.Context) error {
 	if !toOCI && !nydus.IsNydusCompressor(compressor) {
 		return errors.Errorf("unsupported --compressor %q, expected none, zstd, lz4, erofs-none, erofs-lz4, erofs-zstd, oci-gzip, oci-zstd or oci-tar", compressor)
 	}
-	if c.String("parent-cache-dir") != "" && c.String("cache-dir") == "" {
-		return errors.New("--parent-cache-dir requires --cache-dir")
+	if c.String("cache-dir") != "" && c.String("staging-dir") == "" {
+		return errors.New("--cache-dir requires --staging-dir")
 	}
-	if c.String("cache-dir") != "" && c.IsSet("compressor") {
-		return errors.New("--cache-dir uses the recorded compressor; --compressor cannot be overridden")
+	if c.String("staging-dir") != "" && c.IsSet("compressor") {
+		return errors.New("--staging-dir uses the recorded compressor; --compressor cannot be overridden")
 	}
 	if toOCI && len(manifestAnnotations) > 0 {
 		return errors.New("--manifest-annotation is only supported when converting to nydus")
@@ -358,7 +358,7 @@ func runConvert(c *cli.Context) error {
 			return errors.Wrapf(err, "create dir %q", d)
 		}
 	}
-	if c.String("cache-dir") != "" {
+	if c.String("staging-dir") != "" {
 		if err := validateOCILayoutBootstrapOutput(contentDir, c.String("output-bootstrap")); err != nil {
 			return err
 		}
@@ -445,11 +445,15 @@ func runConvert(c *cli.Context) error {
 			parents = append(parents, metadata)
 		}
 
-		logrus.Infof("packaging nydus artifacts from bootstrap %s", bootstrapPath)
+		if staging := c.String("staging-dir"); staging != "" {
+			logrus.Infof("encoding and packaging nydus artifacts from staging dir %s", staging)
+		} else {
+			logrus.Infof("packaging nydus artifacts from bootstrap %s", bootstrapPath)
+		}
 		artifactOptions := pipeline.ArtifactOption{
 			BuilderPath:       c.String("builder"),
-			CompactMaxLayers:  c.Uint("compact-max-layers"),
-			Prune:             c.Bool("prune"),
+			CompactMaxBlobs:   c.Uint("compact-max-blobs"),
+			PruneBlobs:        c.Bool("prune-blobs"),
 			WorkDir:           scratchDir,
 			CompactCompressor: compressor,
 			OpenCompactBlob: func(ctx context.Context, desc ocispec.Descriptor, requestedRange string) (io.ReadSeekCloser, error) {
@@ -468,17 +472,17 @@ func runConvert(c *cli.Context) error {
 			Annotations:       manifestAnnotations,
 			Platform:          platform,
 		}
-		if cache := c.String("cache-dir"); cache != "" {
-			config, closeBackend, err := pipeline.PrepareCacheRepack(ctx, artifactOptions, c.String("parent-cache-dir"))
+		if staging := c.String("staging-dir"); staging != "" {
+			config, closeBackend, err := pipeline.PrepareStagingRepack(ctx, artifactOptions, c.String("cache-dir"))
 			if err != nil {
-				return errors.Wrap(err, "prepare cache compact sources")
+				return errors.Wrap(err, "prepare staging compact sources")
 			}
-			bootstrapPath, uploadedBlobs, err = pipeline.EncodeCache(ctx, nydus.EncodeOption{
-				BuilderPath:      c.String("builder"),
-				CacheDir:         cache,
-				Prune:            artifactOptions.Prune,
-				CompactMaxLayers: artifactOptions.CompactMaxLayers,
-				ConfigPath:       config,
+			bootstrapPath, uploadedBlobs, err = pipeline.EncodeStaging(ctx, nydus.EncodeOption{
+				BuilderPath:     c.String("builder"),
+				StagingDir:      staging,
+				PruneBlobs:      artifactOptions.PruneBlobs,
+				CompactMaxBlobs: artifactOptions.CompactMaxBlobs,
+				ConfigPath:      config,
 			}, provider, target)
 			closeBackend()
 			if err != nil {
@@ -486,9 +490,9 @@ func runConvert(c *cli.Context) error {
 			}
 			artifactOptions.BootstrapPath = bootstrapPath
 			artifactOptions.UploadedBlobs = uploadedBlobs
-			// Cache encoding already pruned/compacted before streaming.
-			artifactOptions.Prune = false
-			artifactOptions.CompactMaxLayers = 0
+			// Staging encoding already pruned/compacted before streaming.
+			artifactOptions.PruneBlobs = false
+			artifactOptions.CompactMaxBlobs = 0
 		}
 		artifact, err := pipeline.ConvertNydusArtifacts(ctx, provider.ContentStore(), artifactOptions)
 		if err != nil {
@@ -498,7 +502,7 @@ func runConvert(c *cli.Context) error {
 		externalBlobs = artifact.ExternalBlobs
 		localBlobs = artifact.LocalBlobs
 		// The common no-compaction case already has the final input bootstrap.
-		if path := c.String("output-bootstrap"); c.String("cache-dir") != "" || path != "" && (artifact.Pruned || artifact.Compacted || path != bootstrapPath) {
+		if path := c.String("output-bootstrap"); c.String("staging-dir") != "" || path != "" && (artifact.Pruned || artifact.Compacted || path != bootstrapPath) {
 			outputBootstrap = artifact.BootstrapPath
 		}
 	} else if multiSource {
@@ -657,9 +661,13 @@ func runConvert(c *cli.Context) error {
 		}
 	}
 
-	if cache := c.String("cache-dir"); cache != "" {
-		if err := completeCachePublication(cache, outputBootstrap, c.String("output-bootstrap"), contentDir, *newDesc, uploadedBlobs); err != nil {
-			return errors.Wrap(err, "save cache publication result")
+	if staging := c.String("staging-dir"); staging != "" {
+		manifest, err := content.ReadBlob(ctx, provider.ContentStore(), *newDesc)
+		if err != nil {
+			return errors.Wrap(err, "read published image manifest")
+		}
+		if err := completeStagingPublication(staging, outputBootstrap, c.String("output-bootstrap"), contentDir, *newDesc, manifest); err != nil {
+			return errors.Wrap(err, "save staging publication result")
 		}
 	} else if path := c.String("output-bootstrap"); path != "" && outputBootstrap != "" {
 		if err := saveBootstrap(path, outputBootstrap); err != nil {

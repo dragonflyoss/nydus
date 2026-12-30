@@ -190,7 +190,7 @@ func mockPruneRepack(blobs ...string) func(context.Context, ArtifactOption, stri
 
 func mockCompactRepack(ctx context.Context, opt ArtifactOption, blobs, output string, prepare func(repackReport) error) (repackReport, error) {
 	report := repackReport{Version: 1, Phase: "result", Blobs: []string{mockOtherBlobDigest.Encoded(), mockBlobDigest.Encoded()}}
-	report.Compacted = opt.CompactMaxLayers > 0 && uint(len(report.Blobs)) > opt.CompactMaxLayers
+	report.Compacted = opt.CompactMaxBlobs > 0 && uint(len(report.Blobs)) > opt.CompactMaxBlobs
 	if err := prepare(report); err != nil || !report.Compacted {
 		return report, err
 	}
@@ -280,10 +280,10 @@ func TestConvertNydusArtifacts(t *testing.T) {
 	compactOption := func(limit uint) func(t *testing.T, cs content.Store) ArtifactOption {
 		return func(t *testing.T, cs content.Store) ArtifactOption {
 			return ArtifactOption{
-				BootstrapPath:    mockBootstrapFile(t),
-				BlobPaths:        []string{mockBlobFile(t, mockBlobDigest.Encoded(), mockBlobData)},
-				WorkDir:          t.TempDir(),
-				CompactMaxLayers: limit,
+				BootstrapPath:   mockBootstrapFile(t),
+				BlobPaths:       []string{mockBlobFile(t, mockBlobDigest.Encoded(), mockBlobData)},
+				WorkDir:         t.TempDir(),
+				CompactMaxBlobs: limit,
 				ParentImages: []ParentImageMetadata{{
 					Blobs: []ocispec.Descriptor{mockParentBlobDesc, {
 						MediaType:   nydus.MediaTypeNydusBlob,
@@ -318,7 +318,7 @@ func TestConvertNydusArtifacts(t *testing.T) {
 				BootstrapPath:     filepath.Join(pool, "image.boot"),
 				BuilderPath:       builder,
 				WorkDir:           t.TempDir(),
-				CompactMaxLayers:  1,
+				CompactMaxBlobs:   1,
 				CompactCompressor: compressor,
 				ParentImages:      []ParentImageMetadata{parent},
 				OpenCompactBlob: func(_ context.Context, desc ocispec.Descriptor, byteRange string) (io.ReadSeekCloser, error) {
@@ -355,7 +355,7 @@ func TestConvertNydusArtifacts(t *testing.T) {
 			BlobDir:           filepath.Dir(opt.BootstrapPath),
 			BuilderPath:       opt.BuilderPath,
 			WorkDir:           t.TempDir(),
-			CompactMaxLayers:  1,
+			CompactMaxBlobs:   1,
 			CompactCompressor: opt.CompactCompressor,
 		})
 		assert.NoError(err)
@@ -672,7 +672,7 @@ func TestConvertNydusArtifacts(t *testing.T) {
 			name: "reject invalid repack references",
 			run:  mockRepack(repackReport{Compacted: true, Blobs: []string{"invalid"}}),
 			opt: func(t *testing.T, cs content.Store) ArtifactOption {
-				return ArtifactOption{BootstrapPath: mockBootstrapFile(t), WorkDir: filepath.Join(t.TempDir(), "scratch"), Prune: true}
+				return ArtifactOption{BootstrapPath: mockBootstrapFile(t), WorkDir: filepath.Join(t.TempDir(), "scratch"), PruneBlobs: true}
 			},
 			expect: expectRepackFailure("invalid repack blob digest"),
 		},
@@ -680,7 +680,7 @@ func TestConvertNydusArtifacts(t *testing.T) {
 			name: "reject missing repack input",
 			run:  mockRepack(repackReport{Compacted: true, Blobs: []string{mockBlobDigest.Encoded()}}),
 			opt: func(t *testing.T, cs content.Store) ArtifactOption {
-				return ArtifactOption{BootstrapPath: mockBootstrapFile(t), WorkDir: filepath.Join(t.TempDir(), "scratch"), Prune: true}
+				return ArtifactOption{BootstrapPath: mockBootstrapFile(t), WorkDir: filepath.Join(t.TempDir(), "scratch"), PruneBlobs: true}
 			},
 			expect: expectRepackFailure("bootstrap references missing nydus blob"),
 		},
@@ -691,7 +691,7 @@ func TestConvertNydusArtifacts(t *testing.T) {
 				return ArtifactOption{
 					BootstrapPath: mockBootstrapFile(t),
 					WorkDir:       filepath.Join(t.TempDir(), "scratch"),
-					Prune:         true,
+					PruneBlobs:    true,
 					ParentImages:  []ParentImageMetadata{{Blobs: []ocispec.Descriptor{{Digest: mockBlobDigest, Size: int64(len(mockBlobData))}}}},
 				}
 			},
@@ -704,7 +704,7 @@ func TestConvertNydusArtifacts(t *testing.T) {
 				return ArtifactOption{
 					BootstrapPath: mockBootstrapFile(t),
 					WorkDir:       filepath.Join(t.TempDir(), "scratch"),
-					Prune:         true,
+					PruneBlobs:    true,
 					BlobPaths:     []string{mockFile(t, filepath.Join(t.TempDir(), mockBlobDigest.Encoded()), mockBlobData)},
 				}
 			},
@@ -717,7 +717,7 @@ func TestConvertNydusArtifacts(t *testing.T) {
 				return ArtifactOption{
 					BootstrapPath: mockBootstrapFile(t),
 					WorkDir:       filepath.Join(t.TempDir(), "scratch"),
-					Prune:         true,
+					PruneBlobs:    true,
 					BlobPaths:     []string{mockBlobFile(t, mockBlobDigest.Encoded(), []byte("different"))},
 					ParentImages:  []ParentImageMetadata{{Blobs: []ocispec.Descriptor{{Digest: mockBlobDigest, Size: int64(len(mockBlobData))}}}},
 				}
@@ -728,7 +728,7 @@ func TestConvertNydusArtifacts(t *testing.T) {
 			name: "reject empty compact result",
 			run:  mockRepack(repackReport{Compacted: true}),
 			opt: func(t *testing.T, cs content.Store) ArtifactOption {
-				return ArtifactOption{BootstrapPath: mockBootstrapFile(t), WorkDir: filepath.Join(t.TempDir(), "scratch"), Prune: true}
+				return ArtifactOption{BootstrapPath: mockBootstrapFile(t), WorkDir: filepath.Join(t.TempDir(), "scratch"), PruneBlobs: true}
 			},
 			expect: expectRepackFailure("compact produced 0 blobs, expected one"),
 		},
@@ -744,7 +744,7 @@ func TestConvertNydusArtifacts(t *testing.T) {
 				return report, nil
 			},
 			opt: func(t *testing.T, cs content.Store) ArtifactOption {
-				return ArtifactOption{BootstrapPath: mockBootstrapFile(t), WorkDir: filepath.Join(t.TempDir(), "scratch"), Prune: true}
+				return ArtifactOption{BootstrapPath: mockBootstrapFile(t), WorkDir: filepath.Join(t.TempDir(), "scratch"), PruneBlobs: true}
 			},
 			expect: expectRepackFailure("open blob"),
 		},
@@ -755,7 +755,7 @@ func TestConvertNydusArtifacts(t *testing.T) {
 				return ArtifactOption{
 					BootstrapPath: mockBootstrapFile(t),
 					WorkDir:       filepath.Join(t.TempDir(), "scratch"),
-					Prune:         true,
+					PruneBlobs:    true,
 					ParentImages:  []ParentImageMetadata{{Config: json.RawMessage(`invalid`)}},
 				}
 			},
@@ -769,7 +769,7 @@ func TestConvertNydusArtifacts(t *testing.T) {
 				return ArtifactOption{
 					BootstrapPath: mockBootstrapFile(t),
 					WorkDir:       t.TempDir(),
-					Prune:         true,
+					PruneBlobs:    true,
 					ParentImages: []ParentImageMetadata{{
 						Blobs: []ocispec.Descriptor{mockBlobDesc, {Digest: mockStaleBlobDigest, Size: 5, MediaType: nydus.MediaTypeNydusBlob}},
 						BlobMetas: []nydus.BlobMetaFile{
@@ -805,7 +805,7 @@ func TestConvertNydusArtifacts(t *testing.T) {
 				return ArtifactOption{
 					BootstrapPath: mockBootstrapFile(t),
 					WorkDir:       t.TempDir(),
-					Prune:         true,
+					PruneBlobs:    true,
 					ParentImages: []ParentImageMetadata{{
 						Blobs: []ocispec.Descriptor{mockBlobDesc, {Digest: mockStaleBlobDigest, Size: 5, MediaType: nydus.MediaTypeNydusBlob}},
 						BlobMetas: []nydus.BlobMetaFile{
@@ -888,10 +888,10 @@ func TestConvertNydusArtifacts(t *testing.T) {
 				mockFile(t, filepath.Join(dir, mockParentBlobMetaFile.Name), mockParentBlobMetaFile.Data)
 
 				return ArtifactOption{
-					BootstrapPath:    mockBootstrapFile(t),
-					BlobDir:          dir,
-					WorkDir:          t.TempDir(),
-					CompactMaxLayers: 1,
+					BootstrapPath:   mockBootstrapFile(t),
+					BlobDir:         dir,
+					WorkDir:         t.TempDir(),
+					CompactMaxBlobs: 1,
 					ParentImages: []ParentImageMetadata{{
 						Blobs:     []ocispec.Descriptor{mockParentBlobDesc},
 						BlobMetas: []nydus.BlobMetaFile{mockParentBlobMetaFile},
@@ -912,11 +912,11 @@ func TestConvertNydusArtifacts(t *testing.T) {
 			opt: func(t *testing.T, cs content.Store) ArtifactOption {
 				pool, _ := mockCompactPool(t, cs, builder)
 				return ArtifactOption{
-					BootstrapPath:    filepath.Join(pool, "image.boot"),
-					BlobDir:          pool,
-					BuilderPath:      builder,
-					WorkDir:          t.TempDir(),
-					CompactMaxLayers: 1,
+					BootstrapPath:   filepath.Join(pool, "image.boot"),
+					BlobDir:         pool,
+					BuilderPath:     builder,
+					WorkDir:         t.TempDir(),
+					CompactMaxBlobs: 1,
 				}
 			},
 			expect: func(t *testing.T, cs content.Store, opt ArtifactOption, result *ArtifactResult, err error) {
@@ -942,7 +942,7 @@ func TestConvertNydusArtifacts(t *testing.T) {
 					BlobDir:           pool,
 					BuilderPath:       builder,
 					WorkDir:           t.TempDir(),
-					CompactMaxLayers:  1,
+					CompactMaxBlobs:   1,
 					CompactCompressor: "none",
 				}
 			},

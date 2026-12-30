@@ -134,9 +134,9 @@ fn incremental_writer_cache_layout_prunes_retained_parent_device() {
     writer
         .replace_file(Path::new("data"), vec![2; 8192])
         .unwrap();
-    writer.commit_cache_to_dir().unwrap();
+    writer.commit_staging_to_dir().unwrap();
     let fixture = run_prune_fixture(
-        Some(&child.join("cache.boot")),
+        Some(&child.join("staging.boot")),
         Some(&parent.join("image.boot")),
         Some(&child.join("fixture.json")),
     );
@@ -145,13 +145,13 @@ fn incremental_writer_cache_layout_prunes_retained_parent_device() {
         "{}",
         String::from_utf8_lossy(&fixture.stdout)
     );
-    let original = fs::read(child.join("cache.boot")).unwrap();
+    let original = fs::read(child.join("staging.boot")).unwrap();
     let (result, _) = encode_cache_options(
         &child,
         nydus_core::EncodeOptions {
             compressor: None,
-            prune: true,
-            compact_max_layers: 2,
+            prune_blobs: true,
+            compact_max_blobs: 2,
             config: None,
         },
     );
@@ -165,7 +165,7 @@ fn incremental_writer_cache_layout_prunes_retained_parent_device() {
             .len(),
         1
     );
-    assert_eq!(fs::read(child.join("cache.boot")).unwrap(), original);
+    assert_eq!(fs::read(child.join("staging.boot")).unwrap(), original);
 }
 
 #[test]
@@ -179,21 +179,21 @@ fn incremental_writer_cache_layout_default_file_and_failure_cleanup() {
             .replace_file(Path::new("payload"), vec![42; 4097])
             .unwrap();
         if fail {
-            fs::create_dir(output.join("cache.boot")).unwrap();
+            fs::create_dir(output.join("staging.boot")).unwrap();
         }
-        let result = writer.commit_cache_to_dir();
+        let result = writer.commit_staging_to_dir();
         assert_eq!(result.is_err(), fail);
-        assert!(!output.join(".cache.data.tmp").exists());
+        assert!(!output.join(".staging.data.tmp").exists());
         if fail {
-            assert!(!output.join("cache.data").exists());
-            assert!(!output.join("cache.json").exists());
+            assert!(!output.join("staging.data").exists());
+            assert!(!output.join("staging.meta.json").exists());
             continue;
         }
-        let data = fs::read(output.join("cache.data")).unwrap();
+        let data = fs::read(output.join("staging.data")).unwrap();
         assert_eq!(data.len(), 8192);
         assert_eq!(&data[..4097], &vec![42; 4097]);
         assert!(data[4097..].iter().all(|byte| *byte == 0));
-        let file = fs::File::open(output.join("cache.data")).unwrap();
+        let file = fs::File::open(output.join("staging.data")).unwrap();
         let result = encode_test_layout(output);
         let id = result["blob"]["digest"]
             .as_str()
@@ -207,9 +207,9 @@ fn incremental_writer_cache_layout_default_file_and_failure_cleanup() {
                 .ino()
         );
         let writer = IncrementalWriter::create(cache_writer_options(output)).unwrap();
-        let plan = fs::read(output.join("cache.json")).unwrap();
-        assert!(writer.commit_cache_to_dir().is_err());
-        assert_eq!(fs::read(output.join("cache.json")).unwrap(), plan);
+        let plan = fs::read(output.join("staging.meta.json")).unwrap();
+        assert!(writer.commit_staging_to_dir().is_err());
+        assert_eq!(fs::read(output.join("staging.meta.json")).unwrap(), plan);
         assert_cache_layout_file(output, "payload", &vec![42; 4097]);
     }
 }
@@ -236,13 +236,13 @@ fn test_encode_cache<W: Write>(
     sink: W,
     options: nydus_core::EncodeOptions,
 ) -> nydus_error::Result<()> {
-    nydus_core::CacheLayout::open(output)?.encode(sink, options)
+    nydus_core::StagingLayout::open(output)?.encode(sink, options)
 }
 
 fn test_cache_result(output: &Path, stream: &[u8]) -> serde_json::Value {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::MetadataExt;
-    assert!(!output.join("image.json").exists());
+    assert!(!output.join("image.manifest.json").exists());
     let slots = |name: &str| {
         ErofsReader::open_metadata_only(&output.join(name))
             .unwrap()
@@ -250,11 +250,11 @@ fn test_cache_result(output: &Path, stream: &[u8]) -> serde_json::Value {
             .unwrap()
             .len()
     };
-    let pruned = slots("image.boot") < slots("cache.boot");
+    let pruned = slots("image.boot") < slots("staging.boot");
     let mut result = serde_json::json!({"version": 1, "pruned": pruned, "compacted": false});
     if !stream.is_empty() {
         let id = hex::encode(Sha256::digest(stream));
-        let source = fs::metadata(output.join("cache.data")).unwrap();
+        let source = fs::metadata(output.join("staging.data")).unwrap();
         let decoded = fs::metadata(output.join(format!("{id}.blob.data"))).unwrap();
         result["compacted"] = (source.ino() != decoded.ino()).into();
         result["blob"] =
@@ -293,14 +293,14 @@ fn incremental_writer_cache_layout_compressor() {
             child
                 .replace_file(Path::new("upper"), upper_bytes.clone())
                 .unwrap();
-            child.commit_cache_to_dir().unwrap();
-            let names = ["cache.json", "cache.boot", "cache.data"];
+            child.commit_staging_to_dir().unwrap();
+            let names = ["staging.meta.json", "staging.boot", "staging.data"];
             let before = names.map(|name| fs::read(output.join(name)).unwrap());
             let (result, stream) = encode_cache_options(
                 output,
                 nydus_core::EncodeOptions {
                     compressor: override_to,
-                    compact_max_layers: usize::from(compact),
+                    compact_max_blobs: usize::from(compact),
                     config: Some(local_config(output, &output.join("source-cache"))),
                     ..Default::default()
                 },
@@ -343,11 +343,11 @@ fn incremental_writer_cache_layout_retry_protects_sidecar_and_preserves_publicat
         child
             .replace_file(Path::new("upper"), b"upper".to_vec())
             .unwrap();
-        child.commit_cache_to_dir().unwrap();
+        child.commit_staging_to_dir().unwrap();
         let options = || nydus_core::EncodeOptions {
             compressor: None,
-            compact_max_layers: usize::from(compact),
-            prune: false,
+            compact_max_blobs: usize::from(compact),
+            prune_blobs: false,
             config: Some(local_config(output, &output.join("source-cache"))),
         };
         let (result, _) = encode_cache_options(output, options());
@@ -367,7 +367,7 @@ fn incremental_writer_cache_layout_retry_protects_sidecar_and_preserves_publicat
         assert_eq!(fs::read(&imported).unwrap(), b"old-sidecar-sentinel");
         assert_eq!(fs::read(&sidecar).unwrap(), original_sidecar);
 
-        let marker = output.join("image.json");
+        let marker = output.join("image.manifest.json");
         let old_boot = fs::read(output.join("image.boot")).unwrap();
         let mut published = result.clone();
         published["image"] = serde_json::json!({"digest": "sha256:published"});
@@ -420,8 +420,8 @@ fn incremental_writer_cache_layout_prunes_before_limit_without_parent_backend() 
             )
             .unwrap();
         }
-        child.commit_cache_to_dir().unwrap();
-        let before: Vec<_> = ["cache.boot", "cache.json", "cache.data"]
+        child.commit_staging_to_dir().unwrap();
+        let before: Vec<_> = ["staging.boot", "staging.meta.json", "staging.data"]
             .iter()
             .map(|name| fs::read(output.join(name)).unwrap())
             .collect();
@@ -430,8 +430,8 @@ fn incremental_writer_cache_layout_prunes_before_limit_without_parent_backend() 
             output,
             nydus_core::EncodeOptions {
                 compressor: None,
-                prune: true,
-                compact_max_layers: 1,
+                prune_blobs: true,
+                compact_max_blobs: 1,
                 config: Some(local_config(&output.join("missing-backend"), &unused_cache)),
             },
         );
@@ -458,7 +458,7 @@ fn incremental_writer_cache_layout_prunes_before_limit_without_parent_backend() 
             assert!(result.get("blob").is_none());
         }
         assert_cache_layout_file(output, "data", b"replacement-tail");
-        for (index, name) in ["cache.boot", "cache.json", "cache.data"]
+        for (index, name) in ["staging.boot", "staging.meta.json", "staging.data"]
             .iter()
             .enumerate()
         {
@@ -529,9 +529,9 @@ fn incremental_writer_cache_layout_compacts_parent_upper_alias_holes_and_tails()
                     .unwrap();
                 expected[..4096].fill(b'U');
             }
-            child.commit_cache_to_dir().unwrap();
+            child.commit_staging_to_dir().unwrap();
             // Make two inodes share the exact source chunk, including upper.
-            let boot = output.join("cache.boot");
+            let boot = output.join("staging.boot");
             let reader = ErofsReader::open_metadata_only(&boot).unwrap();
             let memory_nid = find_path(&reader, "memory");
             let memory_inode = reader.inode(memory_nid).unwrap();
@@ -631,7 +631,7 @@ fn incremental_writer_cache_layout_compacts_parent_upper_alias_holes_and_tails()
                     }
                 }
             }
-            let before: Vec<_> = ["cache.boot", "cache.json", "cache.data"]
+            let before: Vec<_> = ["staging.boot", "staging.meta.json", "staging.data"]
                 .iter()
                 .map(|name| fs::read(output.join(name)).unwrap())
                 .collect();
@@ -642,8 +642,8 @@ fn incremental_writer_cache_layout_compacts_parent_upper_alias_holes_and_tails()
             };
             let options = || nydus_core::EncodeOptions {
                 compressor: None,
-                prune: true,
-                compact_max_layers: 1,
+                prune_blobs: true,
+                compact_max_blobs: 1,
                 config: Some(local_config(output, &reader_cache)),
             };
             let mut invalid_options = options();
@@ -656,7 +656,7 @@ fn incremental_writer_cache_layout_compacts_parent_upper_alias_holes_and_tails()
             let previous_boot = fs::read(output.join("image.boot")).unwrap();
             assert!(test_encode_cache(output, FailedUpload, options(),).is_err());
             assert_eq!(fs::read(output.join("image.boot")).unwrap(), previous_boot);
-            assert!(!output.join("image.json").exists());
+            assert!(!output.join("image.manifest.json").exists());
             assert!(!fs::read_dir(output).unwrap().any(|entry| entry
                 .unwrap()
                 .file_name()
@@ -733,7 +733,7 @@ fn incremental_writer_cache_layout_compacts_parent_upper_alias_holes_and_tails()
             )
             .unwrap();
             assert!(map.is_all_ready());
-            for (index, name) in ["cache.boot", "cache.json", "cache.data"]
+            for (index, name) in ["staging.boot", "staging.meta.json", "staging.data"]
                 .iter()
                 .enumerate()
             {
@@ -817,18 +817,19 @@ fn incremental_writer_cache_layout_encodes_exact_cache_layout_without_rewrite() 
             writer
                 .replace_file(Path::new("state.json"), b"state".to_vec())
                 .unwrap();
-            writer.commit_cache_to_dir().unwrap();
+            writer.commit_staging_to_dir().unwrap();
             assert!(!output.join("image.boot").exists());
             let plan: serde_json::Value =
-                serde_json::from_slice(&fs::read(output.join("cache.json")).unwrap()).unwrap();
+                serde_json::from_slice(&fs::read(output.join("staging.meta.json")).unwrap())
+                    .unwrap();
             assert!(plan.get("device_index").is_none());
             assert_eq!(plan["compressor"], compressor.to_string());
-            let before = fs::read(output.join("cache.data")).unwrap();
-            let inode_before = fs::metadata(output.join("cache.data")).unwrap().ino();
-            let original_bootstrap = fs::read(output.join("cache.boot")).unwrap();
+            let before = fs::read(output.join("staging.data")).unwrap();
+            let inode_before = fs::metadata(output.join("staging.data")).unwrap().ino();
+            let original_bootstrap = fs::read(output.join("staging.boot")).unwrap();
             let result = encode_test_layout(output);
             assert_eq!(
-                fs::read(output.join("cache.boot")).unwrap(),
+                fs::read(output.join("staging.boot")).unwrap(),
                 original_bootstrap
             );
             assert_eq!(
@@ -838,9 +839,9 @@ fn incremental_writer_cache_layout_encodes_exact_cache_layout_without_rewrite() 
                 .chunk_group_count(),
                 plan["chunk_groups"].as_array().unwrap().len()
             );
-            assert_eq!(fs::read(output.join("cache.data")).unwrap(), before);
+            assert_eq!(fs::read(output.join("staging.data")).unwrap(), before);
             assert_eq!(
-                fs::metadata(output.join("cache.data")).unwrap().ino(),
+                fs::metadata(output.join("staging.data")).unwrap().ino(),
                 inode_before
             );
             assert_cache_layout_file(output, "memory.bin", &memory);
@@ -863,8 +864,8 @@ fn incremental_writer_cache_layout_uuid_uses_final_blob_digest() {
                 vec![byte; EROFS_BLOCK_SIZE as usize],
             )
             .unwrap();
-        writer.commit_cache_to_dir().unwrap();
-        let provisional = fs::read(output.join("cache.boot")).unwrap();
+        writer.commit_staging_to_dir().unwrap();
+        let provisional = fs::read(output.join("staging.boot")).unwrap();
         let result = encode_test_layout(output);
         let encoded = fs::read(output.join("image.boot")).unwrap();
         let uuid = ErofsSuperblock::from_bytes(&encoded[EROFS_SUPER_OFFSET as usize..])
@@ -898,7 +899,7 @@ fn incremental_writer_cache_layout_captures_full_memory_chunks() {
             CreateFileOptions::default(),
         )
         .unwrap();
-    // SAFETY: memory remains immutable and live until commit_cache_to_dir returns.
+    // SAFETY: memory remains immutable and live until commit_staging_to_dir returns.
     unsafe {
         writer
             .write_memory_range(
@@ -909,7 +910,7 @@ fn incremental_writer_cache_layout_captures_full_memory_chunks() {
             )
             .unwrap();
     }
-    writer.commit_cache_to_dir().unwrap();
+    writer.commit_staging_to_dir().unwrap();
     encode_test_layout(output);
     assert_cache_layout_file(output, "memory", &memory);
 }
@@ -942,7 +943,7 @@ fn incremental_writer_cache_layout_parent_zero_partial_and_new_file() {
     child
         .replace_file(Path::new("new"), b"new-file".to_vec())
         .unwrap();
-    child.commit_cache_to_dir().unwrap();
+    child.commit_staging_to_dir().unwrap();
     encode_test_layout(output);
     let mut expected = vec![0; 4096];
     expected.extend(vec![b'P'; 4096]);
@@ -954,7 +955,7 @@ fn incremental_writer_cache_layout_parent_zero_partial_and_new_file() {
 
 #[test]
 fn incremental_writer_cache_layout_empty_upper_and_parent_only() {
-    for (has_parent, prune, compact_max_layers) in [
+    for (has_parent, prune_blobs, compact_max_blobs) in [
         (false, false, 0),
         (false, true, 0),
         (false, false, 2),
@@ -979,14 +980,14 @@ fn incremental_writer_cache_layout_empty_upper_and_parent_only() {
         writer
             .replace_file(Path::new("zero"), vec![0; 4096])
             .unwrap();
-        writer.commit_cache_to_dir().unwrap();
+        writer.commit_staging_to_dir().unwrap();
         let stream = Arc::new(Mutex::new(Vec::new()));
         test_encode_cache(
             output,
             TestStreamSink(stream.clone()),
             nydus_core::EncodeOptions {
-                prune,
-                compact_max_layers,
+                prune_blobs,
+                compact_max_blobs,
                 ..Default::default()
             },
         )
@@ -1019,8 +1020,8 @@ fn incremental_writer_cache_layout_accepts_large_bootstrap() {
     writer
         .replace_file(Path::new("zero"), vec![0; 4096])
         .unwrap();
-    writer.commit_cache_to_dir().unwrap();
-    let bootstrap = output.join("cache.boot");
+    writer.commit_staging_to_dir().unwrap();
+    let bootstrap = output.join("staging.boot");
     let original = fs::read(&bootstrap).unwrap();
     // Padding keeps this valid EROFS metadata larger than the JSON plan limit.
     let size = 64 * 1024 * 1024 + u64::from(EROFS_BLOCK_SIZE);
@@ -1048,8 +1049,8 @@ fn incremental_writer_cache_layout_rejects_truncated_cache_and_invalid_table_bef
             [vec![b'D'; 4096], vec![b'E'; 4096]].concat(),
         )
         .unwrap();
-    writer.commit_cache_to_dir().unwrap();
-    let path = output.join("cache.json");
+    writer.commit_staging_to_dir().unwrap();
+    let path = output.join("staging.meta.json");
     let plan = fs::read(&path).unwrap();
     let mut invalid: serde_json::Value = serde_json::from_slice(&plan).unwrap();
     // Keep the total block count unchanged while splitting the group below the stride.
@@ -1083,7 +1084,7 @@ fn incremental_writer_cache_layout_rejects_truncated_cache_and_invalid_table_bef
             "/chunk_groups/0/chunk_lengths",
             serde_json::json!(vec![4096; 9]),
         ),
-        ("/chunk_group_minimum_size", serde_json::json!(4095)),
+        ("/chunk_group_min_size", serde_json::json!(4095)),
     ] {
         let mut invalid: serde_json::Value = serde_json::from_slice(&plan).unwrap();
         *invalid.pointer_mut(pointer).unwrap() = value;
@@ -1094,13 +1095,13 @@ fn incremental_writer_cache_layout_rejects_truncated_cache_and_invalid_table_bef
             "accepted invalid {pointer}"
         );
         assert!(stream.is_empty());
-        assert!(!output.join("image.json").exists());
+        assert!(!output.join("image.manifest.json").exists());
     }
     fs::write(&path, &plan).unwrap();
     let mut stream = Vec::new();
-    fs::rename(output.join("cache.data"), output.join("held.data")).unwrap();
+    fs::rename(output.join("staging.data"), output.join("held.data")).unwrap();
     assert!(test_encode_cache(output, &mut stream, Default::default(),).is_err());
-    fs::rename(output.join("held.data"), output.join("cache.data")).unwrap();
+    fs::rename(output.join("held.data"), output.join("staging.data")).unwrap();
     assert!(stream.is_empty());
     for compressor in ["lz4hc", "deflate", "zlib", "erofs-zstd", "unknown"] {
         let mut invalid: serde_json::Value = serde_json::from_slice(&plan).unwrap();
@@ -1119,7 +1120,7 @@ fn incremental_writer_cache_layout_rejects_truncated_cache_and_invalid_table_bef
         assert!(!output.join("image.boot").exists());
     }
     fs::write(&path, plan).unwrap();
-    let bootstrap = output.join("cache.boot");
+    let bootstrap = output.join("staging.boot");
     let valid = fs::read(&bootstrap).unwrap();
     for truncated in [true, false] {
         let mut invalid = valid.clone();
@@ -1139,12 +1140,12 @@ fn incremental_writer_cache_layout_rejects_truncated_cache_and_invalid_table_bef
     fs::write(&bootstrap, valid).unwrap();
     fs::OpenOptions::new()
         .write(true)
-        .open(output.join("cache.data"))
+        .open(output.join("staging.data"))
         .unwrap()
         .set_len(8191)
         .unwrap();
     assert!(test_encode_cache(output, io::sink(), Default::default()).is_err());
-    assert!(!output.join("image.json").exists());
+    assert!(!output.join("image.manifest.json").exists());
 }
 
 use std::collections::HashSet;
@@ -1233,7 +1234,7 @@ fn incremental_writer_options_match_build_defaults() {
     assert_eq!(options.chunk_group_min_size, DEFAULT_CHUNK_GROUP_MIN_SIZE);
     assert_eq!(options.compressor, BlobMetadataCompressor::Zstd);
     assert_eq!(options.digester, Some(BlobMetadataDigester::Blake3));
-    assert!(!options.prune);
+    assert!(!options.prune_blobs);
 }
 
 fn local_config(blob_dir: &Path, cache_dir: &Path) -> Config {
@@ -1963,7 +1964,7 @@ fn incremental_writer_prune_is_opt_in() {
         let chunk = DEFAULT_NYDUS_BLOB_METADATA_CHUNK_SIZE as usize;
         let (parent, _) = build_parent_blob(&temp, &vec![b'A'; chunk]);
         let mut options = writer_options(temp.path().join("child"));
-        options.prune = prune;
+        options.prune_blobs = prune;
         let output = options.output_dir.clone();
         let mut writer = IncrementalWriter::open_metadata_only(&parent, options).unwrap();
         writer
@@ -2009,7 +2010,7 @@ fn incremental_writer_repack_prunes_without_blob_data_before_compact_limit() {
     for (prune, limit, expected) in [(false, 0, false), (true, 0, true), (false, 1, true)] {
         let output = temp.path().join(format!("repack-{prune}-{limit}"));
         let mut options = writer_options(output.clone());
-        options.prune = prune;
+        options.prune_blobs = prune;
         let result = core
             .repack(options, limit, |plan| {
                 assert_eq!(plan.pruned, expected);
@@ -2032,7 +2033,7 @@ fn incremental_writer_repack_prunes_without_blob_data_before_compact_limit() {
 fn open_pruning_writer(temp: &tempfile::TempDir, bootstrap: &Path) -> (IncrementalWriter, PathBuf) {
     let output_dir = temp.path().to_path_buf();
     let mut options = writer_options(output_dir.clone());
-    options.prune = true;
+    options.prune_blobs = true;
     let writer = IncrementalWriter::open_metadata_only(bootstrap, options).unwrap();
     (writer, output_dir)
 }

@@ -83,7 +83,7 @@ func fetchRepackBlob(t *testing.T, url, byteRange string) (int, string) {
 	return resp.StatusCode, string(body)
 }
 
-func TestPrepareCacheRepack(t *testing.T) {
+func TestPrepareStagingRepack(t *testing.T) {
 	for _, mode := range []string{"disabled", "scratch", "shared"} {
 		t.Run(mode, func(t *testing.T) {
 			work := t.TempDir()
@@ -110,9 +110,9 @@ func TestPrepareCacheRepack(t *testing.T) {
 				},
 			}
 			if mode != "disabled" {
-				opt.CompactMaxLayers = 1
+				opt.CompactMaxBlobs = 1
 			}
-			config, closeBackend, err := PrepareCacheRepack(context.Background(), opt, parentCache)
+			config, closeBackend, err := PrepareStagingRepack(context.Background(), opt, parentCache)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -165,14 +165,14 @@ func TestPrepareCacheRepack(t *testing.T) {
 	}
 }
 
-func TestPrepareCacheRepackSkipsImpossibleCompact(t *testing.T) {
+func TestPrepareStagingRepackSkipsImpossibleCompact(t *testing.T) {
 	for _, limit := range []uint{0, 2, 32} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			work := filepath.Join(t.TempDir(), "must-not-be-created")
-			config, cleanup, err := PrepareCacheRepack(context.Background(), ArtifactOption{
-				WorkDir:          work,
-				CompactMaxLayers: limit,
-				ParentImages:     []ParentImageMetadata{{Blobs: []ocispec.Descriptor{{Digest: digest.FromString("parent"), Size: 1}}}},
+			config, cleanup, err := PrepareStagingRepack(context.Background(), ArtifactOption{
+				WorkDir:         work,
+				CompactMaxBlobs: limit,
+				ParentImages:    []ParentImageMetadata{{Blobs: []ocispec.Descriptor{{Digest: digest.FromString("parent"), Size: 1}}}},
 			}, "")
 			if err != nil || config != "" {
 				t.Fatalf("impossible compact prepared backend: %q %v", config, err)

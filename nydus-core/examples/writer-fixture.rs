@@ -14,11 +14,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bootstrap = None;
     let mut blob_dir = None;
     let mut output_dir = None;
-    let mut use_cache_layout = false;
+    let mut use_staging_layout = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(flag) = args.next() {
-        if flag == "--cache-layout" {
-            use_cache_layout = true;
+        if flag == "--staging-layout" {
+            use_staging_layout = true;
             continue;
         }
         let slot = match flag.to_str() {
@@ -47,12 +47,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ))?;
         let core = NydusCore::new(&bootstrap, config, None)?;
         core.writer(options)?
-    } else if use_cache_layout {
+    } else if use_staging_layout {
         let mut writer = IncrementalWriter::create(options)?;
         writer.replace_file(Path::new("unchanged"), b"capture unchanged\n".to_vec())?;
         writer
     } else {
-        return Err("--bootstrap is required unless --cache-layout is used".into());
+        return Err("--bootstrap is required unless --staging-layout is used".into());
     };
 
     // Write the child: keep `unchanged`, replace `changed`, create `created`.
@@ -65,8 +65,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     writer.replace_file(Path::new("changed"), changed.to_vec())?;
     let data = b"child created\n";
     writer.replace_file(Path::new("created"), data.to_vec())?;
-    if use_cache_layout {
-        writer.commit_cache_to_dir()?;
+    if use_staging_layout {
+        writer.commit_staging_to_dir()?;
     } else {
         writer.commit()?;
     }

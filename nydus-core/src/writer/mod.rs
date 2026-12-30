@@ -1,6 +1,6 @@
-mod cache_layout;
 mod compact;
-pub use cache_layout::{CacheLayout, EncodeOptions};
+mod staging_layout;
+pub use staging_layout::{EncodeOptions, StagingLayout};
 
 pub(crate) use compact::RepackBackend;
 pub use compact::RepackResult;
@@ -68,8 +68,8 @@ pub struct IncrementalWriterOptions {
     /// Per-group digest algorithm recorded in the blob metadata. Defaults to
     /// BLAKE3 in [`Self::new`].
     pub digester: Option<BlobMetadataDigester>,
-    /// Remove unreferenced parent devices on commit. Disabled by default.
-    pub prune: bool,
+    /// Remove unreferenced parent blob references on commit. Disabled by default.
+    pub prune_blobs: bool,
 }
 
 impl IncrementalWriterOptions {
@@ -82,7 +82,7 @@ impl IncrementalWriterOptions {
             chunk_group_min_size: DEFAULT_CHUNK_GROUP_MIN_SIZE,
             compressor: BlobMetadataCompressor::Zstd,
             digester: Some(BlobMetadataDigester::Blake3),
-            prune: false,
+            prune_blobs: false,
         }
     }
 
@@ -263,11 +263,11 @@ pub struct IncrementalWriter {
     upper_blob_temp_path: Option<PathBuf>,
     compact_artifacts: Option<compact::CompactArtifacts>,
     chunk_size: u32,
-    cache_layout: Option<Arc<Mutex<cache_layout::CacheLayoutState>>>,
+    staging_layout: Option<Arc<Mutex<staging_layout::StagingLayoutState>>>,
     chunk_group_min_size: u32,
     compressor: BlobMetadataCompressor,
     digester: Option<BlobMetadataDigester>,
-    prune: bool,
+    prune_blobs: bool,
     epoch: u64,
 }
 
@@ -371,11 +371,11 @@ impl IncrementalWriter {
             upper_blob_temp_path: None,
             compact_artifacts: None,
             chunk_size: options.chunk_size,
-            cache_layout: None,
+            staging_layout: None,
             chunk_group_min_size: options.chunk_group_min_size,
             compressor: options.compressor,
             digester: options.digester,
-            prune: options.prune,
+            prune_blobs: options.prune_blobs,
             epoch: 0,
         })
     }
@@ -456,11 +456,11 @@ impl IncrementalWriter {
             compact_artifacts: matches!(mode, ParentMode::Compact)
                 .then(compact::CompactArtifacts::default),
             chunk_size: options.chunk_size,
-            cache_layout: None,
+            staging_layout: None,
             chunk_group_min_size: options.chunk_group_min_size,
             compressor: options.compressor,
             digester: options.digester,
-            prune: options.prune,
+            prune_blobs: options.prune_blobs,
             epoch,
         })
     }
@@ -1028,7 +1028,7 @@ impl IncrementalWriter {
             self.ensure_blob_writer()?;
         }
         self.finish_current_blob(keep_empty_blob)?;
-        let device_ids = if self.prune {
+        let device_ids = if self.prune_blobs {
             self.prune_parent_devices(parent_device_count)?
         } else {
             None
@@ -1192,10 +1192,10 @@ impl IncrementalWriter {
             })?;
             blob_writer.resolve_chunk_addr_for_device(entry, device_id)?;
         }
-        if self.cache_layout.is_some() {
+        if self.staging_layout.is_some() {
             self.device_slots.push(ErofsDeviceSlot::with_blob_id(
                 blob_writer.total_block_count(),
-                &cache_layout::CacheLayout::BLOB_ID,
+                &staging_layout::StagingLayout::BLOB_ID,
             )?);
             return Ok(());
         }
@@ -1300,7 +1300,7 @@ impl IncrementalWriter {
             return Ok(());
         }
         let (blob_path, output): (Option<PathBuf>, Box<dyn Write + Send>) =
-            if self.cache_layout.is_some() {
+            if self.staging_layout.is_some() {
                 (None, Box::new(std::io::sink()))
             } else {
                 fs::create_dir_all(&self.output_dir).with_context(|| {
@@ -1322,11 +1322,11 @@ impl IncrementalWriter {
                 chunk_group_min_size: self.chunk_group_min_size,
             },
         )?;
-        if let Some(cache_layout) = self.cache_layout.as_ref().cloned() {
+        if let Some(staging_layout) = self.staging_layout.as_ref().cloned() {
             blob_writer.set_cache_output(move |first_block, lengths, payload| {
-                let mut state = cache_layout
-                    .lock()
-                    .map_err(|_| Error::Runtime("cache layout state lock poisoned".to_string()))?;
+                let mut state = staging_layout.lock().map_err(|_| {
+                    Error::Runtime("staging layout state lock poisoned".to_string())
+                })?;
                 state.write_chunk_group(first_block, lengths, payload)
             });
         }
@@ -1367,7 +1367,7 @@ impl IncrementalWriter {
                         device_id: 0,
                     });
                 }
-                if self.cache_layout.is_some() {
+                if self.staging_layout.is_some() {
                     return self.write_nonzero_upper_chunk(source);
                 }
                 self.write_upper_chunk_addr_from_source(len, false, |data| {
@@ -2791,7 +2791,7 @@ mod truncate_tests {
             let parent_blobs = parent.blob_infos().unwrap();
             assert_eq!(parent_blobs.len(), 2);
             let mut settings = options(root.path());
-            settings.prune = prune;
+            settings.prune_blobs = prune;
             let mut writer =
                 IncrementalWriter::from_parent_reader(parent.clone(), settings).unwrap();
             crate::build::inode::set_root_prefetch_blobs_xattr(&mut writer.inodes[0], &[1, 2])
@@ -2822,7 +2822,7 @@ mod truncate_tests {
             assert_eq!(contents(&original), pattern(8192));
 
             let mut settings = options(root.path());
-            settings.prune = prune;
+            settings.prune_blobs = prune;
             let mut writer = IncrementalWriter::from_parent_reader(child, settings).unwrap();
             writer.truncate_file(Path::new(FILE), 8192).unwrap();
             writer.write_at(Path::new(FILE), 6000, &[9]).unwrap();
@@ -2851,7 +2851,7 @@ mod truncate_tests {
                     let initial = pattern(8192);
                     let parent = seed(root.path(), &initial);
                     let mut settings = options(root.path());
-                    settings.prune = prune;
+                    settings.prune_blobs = prune;
                     let mut writer =
                         IncrementalWriter::from_parent_reader(parent.clone(), settings).unwrap();
                     writer.truncate_file(Path::new(FILE), 0).unwrap();
@@ -2870,7 +2870,7 @@ mod truncate_tests {
                     );
                     assert_eq!(contents(&parent), initial);
                     let mut settings = options(root.path());
-                    settings.prune = prune;
+                    settings.prune_blobs = prune;
                     let mut writer =
                         IncrementalWriter::from_parent_reader(child, settings).unwrap();
                     writer.truncate_file(Path::new(FILE), size + 4096).unwrap();

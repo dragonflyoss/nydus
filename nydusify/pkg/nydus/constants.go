@@ -62,6 +62,24 @@ const (
 	LayerAnnotationUncompressed = "containerd.io/uncompressed"
 )
 
+// Staging layout file names written before and after deferred encoding.
+const (
+	// StagingBootstrapFile is the provisional bootstrap in a staging directory.
+	StagingBootstrapFile = "staging.boot"
+
+	// StagingDataFile is the decoded data file in a staging directory.
+	StagingDataFile = "staging.data"
+
+	// StagingMetaFile is the chunk group metadata table in a staging directory.
+	StagingMetaFile = "staging.meta.json"
+
+	// ImageBootstrapFile is the finalized mountable bootstrap written by nydus encode.
+	ImageBootstrapFile = "image.boot"
+
+	// ImageManifestFile is the published OCI image manifest written by nydusify.
+	ImageManifestFile = "image.manifest.json"
+)
+
 // Default conversion parameters applied when the corresponding option is zero.
 const (
 	// DefaultChunkSize is the default nydus chunk size in bytes: the largest

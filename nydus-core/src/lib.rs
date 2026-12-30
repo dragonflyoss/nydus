@@ -46,8 +46,8 @@ pub use nydus_storage::ondemand::OndemandRecorder;
 pub use nydus_telemetry::metrics::Metrics;
 pub use reader::ErofsReader;
 pub use writer::{
-    CacheLayout, CreateFileOptions, EncodeOptions, IncrementalWriter, IncrementalWriterOptions,
-    RepackResult,
+    CreateFileOptions, EncodeOptions, IncrementalWriter, IncrementalWriterOptions, RepackResult,
+    StagingLayout,
 };
 
 use std::fs::{File, OpenOptions};
@@ -260,14 +260,14 @@ impl NydusCore {
     }
 
     /// Prune metadata and compact only when the live blob count exceeds the limit.
-    /// A zero limit disables compact; `options.prune` controls prune-only use.
+    /// A zero limit disables compact; `options.prune_blobs` controls prune-only use.
     /// The callback receives the live source digests before any data is read,
     /// and may populate the backend. The same loaded inode tree is then used
     /// to write at most one final bootstrap. A no-op writes nothing.
     pub fn repack(
         &self,
         options: IncrementalWriterOptions,
-        compact_max_layers: usize,
+        compact_max_blobs: usize,
         prepare: impl FnOnce(&RepackResult) -> Result<()>,
     ) -> Result<RepackResult> {
         IncrementalWriter::repack_from_reader(
@@ -275,7 +275,7 @@ impl NydusCore {
             &self.repack_backend(),
             &self.address_layout,
             options,
-            compact_max_layers,
+            compact_max_blobs,
             prepare,
         )
     }

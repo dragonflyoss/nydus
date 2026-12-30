@@ -8,25 +8,14 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/dragonflyoss/nydus/nydusify/internal/pipeline"
+	"github.com/dragonflyoss/nydus/nydusify/pkg/nydus"
 	digest "github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
-type cacheImageBlob struct {
-	Digest digest.Digest `json:"digest"`
-	Size   int64         `json:"size"`
-}
-
-type cacheImageResult struct {
-	Version uint32              `json:"version"`
-	Blob    *cacheImageBlob     `json:"blob,omitempty"`
-	Image   *ocispec.Descriptor `json:"image"`
-}
-
-func writeCacheFile(path string, write func(*os.File) error) error {
-	file, err := os.CreateTemp(filepath.Dir(path), ".cache-output-*")
+func writeStagingFile(path string, write func(*os.File) error) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".staging-output-*")
 	if err != nil {
 		return err
 	}
@@ -53,13 +42,13 @@ func writeCacheFile(path string, write func(*os.File) error) error {
 }
 
 // Reject exports that would replace inputs or managed outputs of this layout.
-func validateCacheBootstrapOutput(cacheDir, output string) error {
+func validateStagingBootstrapOutput(stagingDir, output string) error {
 	if output == "" {
 		return nil
 	}
 	parentDir, name := filepath.Split(output)
 	switch name {
-	case "cache.boot", "cache.data", "cache.json", "image.json":
+	case nydus.StagingBootstrapFile, nydus.StagingDataFile, nydus.StagingMetaFile, nydus.ImageManifestFile:
 		// Reserved layout file.
 	default:
 		id, suffix, ok := strings.Cut(name, ".")
@@ -72,7 +61,7 @@ func validateCacheBootstrapOutput(cacheDir, output string) error {
 			return nil
 		}
 	}
-	cache, err := os.Stat(cacheDir)
+	staging, err := os.Stat(stagingDir)
 	if err != nil {
 		return err
 	}
@@ -83,8 +72,8 @@ func validateCacheBootstrapOutput(cacheDir, output string) error {
 	if err != nil {
 		return err
 	}
-	if os.SameFile(cache, parent) {
-		return fmt.Errorf("--output-bootstrap would overwrite cache layout file %q", output)
+	if os.SameFile(staging, parent) {
+		return fmt.Errorf("--output-bootstrap would overwrite staging layout file %q", output)
 	}
 	return nil
 }
@@ -132,14 +121,17 @@ func validateOCILayoutBootstrapOutput(contentDir, output string) error {
 	return nil
 }
 
-func completeCachePublication(cacheDir, bootstrap, output, contentDir string, image ocispec.Descriptor, blobs []pipeline.UploadedBlob) error {
-	if err := validateCacheBootstrapOutput(cacheDir, output); err != nil {
+func completeStagingPublication(stagingDir, bootstrap, output, contentDir string, image ocispec.Descriptor, manifest []byte) error {
+	if err := validateStagingBootstrapOutput(stagingDir, output); err != nil {
 		return err
 	}
 	if err := validateOCILayoutBootstrapOutput(contentDir, output); err != nil {
 		return err
 	}
-	local := filepath.Join(cacheDir, "image.boot")
+	if len(manifest) == 0 || digest.FromBytes(manifest) != image.Digest || int64(len(manifest)) != image.Size {
+		return fmt.Errorf("published manifest bytes do not match descriptor %s", image.Digest)
+	}
+	local := filepath.Join(stagingDir, nydus.ImageBootstrapFile)
 	if filepath.Clean(bootstrap) != filepath.Clean(local) {
 		if err := saveBootstrap(local, bootstrap); err != nil {
 			return fmt.Errorf("save checkpoint bootstrap: %w", err)
@@ -152,22 +144,18 @@ func completeCachePublication(cacheDir, bootstrap, output, contentDir string, im
 	}
 	// Expose the existing metadata blobs as an OCI layout, without copying
 	// streamed data blobs into the local content store.
-	if err := writeCacheFile(filepath.Join(contentDir, ocispec.ImageLayoutFile), func(f *os.File) error {
+	if err := writeStagingFile(filepath.Join(contentDir, ocispec.ImageLayoutFile), func(f *os.File) error {
 		return json.NewEncoder(f).Encode(ocispec.ImageLayout{Version: ocispec.ImageLayoutVersion})
 	}); err != nil {
 		return err
 	}
-	if err := writeCacheFile(filepath.Join(contentDir, ocispec.ImageIndexFile), func(f *os.File) error {
+	if err := writeStagingFile(filepath.Join(contentDir, ocispec.ImageIndexFile), func(f *os.File) error {
 		return json.NewEncoder(f).Encode(ocispec.Index{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex, Manifests: []ocispec.Descriptor{image}})
 	}); err != nil {
 		return err
 	}
-	result := cacheImageResult{Version: 1, Image: &image}
-	if len(blobs) == 1 {
-		desc := blobs[0].Descriptor
-		result.Blob = &cacheImageBlob{Digest: desc.Digest, Size: desc.Size}
-	}
-	return writeCacheFile(filepath.Join(cacheDir, "image.json"), func(file *os.File) error {
-		return json.NewEncoder(file).Encode(result)
+	return writeStagingFile(filepath.Join(stagingDir, nydus.ImageManifestFile), func(file *os.File) error {
+		_, err := file.Write(manifest)
+		return err
 	})
 }

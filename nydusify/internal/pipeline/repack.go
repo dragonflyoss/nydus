@@ -51,13 +51,13 @@ var runArtifactRepack = executeArtifactRepack
 // One child process retains the parsed bootstrap across the preparation callback.
 func executeArtifactRepack(ctx context.Context, opt ArtifactOption, blobs, output string, prepare func(repackReport) error) (result repackReport, err error) {
 	args := []string{"repack", "--bootstrap", opt.BootstrapPath, "--blob-dir", blobs,
-		"--output-dir", output, "--compact-max-layers", fmt.Sprint(opt.CompactMaxLayers),
+		"--output-dir", output, "--compact-max-blobs", fmt.Sprint(opt.CompactMaxBlobs),
 		"--compressor", cmp.Or(opt.CompactCompressor, nydus.DefaultCompressor), "--prepare-stdio"}
 	if opt.repackConfig != "" {
 		args = append(args, "--config", opt.repackConfig)
 	}
-	if opt.Prune {
-		args = append(args, "--prune")
+	if opt.PruneBlobs {
+		args = append(args, "--prune-blobs")
 	}
 	cmd := exec.CommandContext(ctx, cmp.Or(opt.BuilderPath, nydus.DefaultBuilder), args...)
 	var stderr bytes.Buffer
@@ -152,8 +152,8 @@ func repackArtifact(ctx context.Context, opt ArtifactOption, sourceBlobCount int
 	if err = os.Mkdir(blobs, 0700); err != nil {
 		return report, work, err
 	}
-	if opt.OpenCompactBlob != nil && opt.CompactMaxLayers > 0 &&
-		len(opt.ParentImages) > 0 && uint(sourceBlobCount) > opt.CompactMaxLayers {
+	if opt.OpenCompactBlob != nil && opt.CompactMaxBlobs > 0 &&
+		len(opt.ParentImages) > 0 && uint(sourceBlobCount) > opt.CompactMaxBlobs {
 		config, closeBackend, startErr := startRepackBackend(ctx, opt, blobs, work, "")
 		if startErr != nil {
 			return report, work, startErr

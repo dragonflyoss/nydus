@@ -75,7 +75,13 @@ pub enum Command {
     )]
     Repack(repack::RepackCommand),
 
-    #[command(name = "encode", about = "Encode a cache layout into a blob stream")]
+    #[command(
+        name = "encode",
+        author,
+        version,
+        about = "Encode a staging layout into a blob stream",
+        long_about = "Encode a staging layout (staging.boot, staging.data, staging.meta.json) into a nydus blob stream written to stdout or --output, publishing image.boot and ready decoded cache files."
+    )]
     Encode(encode::EncodeCommand),
 
     #[command(

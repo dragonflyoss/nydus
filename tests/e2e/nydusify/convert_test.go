@@ -386,7 +386,7 @@ func TestConvertArtifact(t *testing.T) {
 
 		prunedRef := reg.Ref("artifact", "pruned")
 
-		nydusify(t, "convert", "--bootstrap", boot, "--blob", parentBlob, "--prune",
+		nydusify(t, "convert", "--bootstrap", boot, "--blob", parentBlob, "--prune-blobs",
 			"--output-bootstrap", boot, "--target", prunedRef)
 
 		published := ref(prunedRef).image(t)
@@ -454,7 +454,7 @@ func TestConvertArtifact(t *testing.T) {
 			start := len(reg.Faults.Requests())
 
 			nydusify(t, "convert", "--bootstrap", boot, "--blob-dir", childDir, "--parent-image", parentRef,
-				"--compact-max-layers", tc.limit, "--output-bootstrap", export, "--target", target)
+				"--compact-max-blobs", tc.limit, "--output-bootstrap", export, "--target", target)
 
 			var parentReads []registry.Request
 

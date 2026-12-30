@@ -305,9 +305,10 @@ Nydus uses three on-disk layouts:
 	before its bootstrap exists: per-layer builds write blobs first and
 	`nydus merge` derives the merged bootstrap afterwards.
 
-- **Cache layout (`--cache-dir`)** — a provisional bootstrap, decoded
-  blob data, and a chunk group table. Use `nydus encode` to produce the
-  encoded blob and final bootstrap. The provisional bootstrap is not mountable.
+- **Staging layout (`--staging-dir`)** — a provisional bootstrap, decoded
+  blob data, and a chunk group table (`staging.boot`, `staging.data`,
+  `staging.meta.json`). Use `nydus encode` to produce the encoded blob and final
+  bootstrap. The provisional bootstrap is not mountable.
 
 ### Build
 
@@ -3119,19 +3120,19 @@ library crates layer.
 
 ## Artifact Pruning And Compaction
 
-Writer pruning is opt-in: `IncrementalWriterOptions::prune` defaults to
+Writer pruning is opt-in: `IncrementalWriterOptions::prune_blobs` defaults to
 `false`. Set it to `true` to remove unreferenced parent devices during
 commit. Pruning changes only the final device table, chunk device IDs and
 prefetch references; it does not read parent blob data.
 
 For checkpoints produced by writers without pruning support, use
-`nydusify convert --bootstrap image.boot --parent-image <parent> --target <child> --prune`
+`nydusify convert --bootstrap image.boot --parent-image <parent> --target <child> --prune-blobs`
 (with local upper blobs supplied as usual). Packaging prunes the final
 filesystem view itself, without requiring an updated writer library in the
 snapshot producer. Pure pruning does not download source blob data.
 
-`nydusify convert --bootstrap image.boot --blob <upper-digest> --parent-image <parent> --target <child> --compact-max-layers 8`
-merges all live data blobs into one when the post-prune data-layer count exceeds
+`nydusify convert --bootstrap image.boot --blob <upper-digest> --parent-image <parent> --target <child> --compact-max-blobs 8`
+merges all live data blobs into one when the post-prune data-blob count exceeds
 8. The bootstrap layer is excluded from the limit; 0 (the default) disables
 compaction. At or below the limit, parent blobs remain metadata-only references.
 A nonzero limit also enables pruning before counting live unique data blobs.
@@ -3166,12 +3167,12 @@ after compact; only output artifacts remain available for upload.
 Failed attempts remove their temporary directories without changing inputs.
 
 The combined core operation is
-`NydusCore::repack(IncrementalWriterOptions, compact_max_layers, prepare)`.
+`NydusCore::repack(IncrementalWriterOptions, compact_max_blobs, prepare)`.
 The preparation callback receives live blob IDs and the pruning/compaction
 decision before any source blob data is read. A zero limit disables
 compaction; the writer option still enables prune-only processing.
 A no-op produces no bootstrap. To merge all live data blobs into one, use
-`nydus repack --compact-max-layers 1` or pass a limit of one to
+`nydus repack --compact-max-blobs 1` or pass a limit of one to
 `NydusCore::repack`; a single-blob image is already compact and is not
 rewritten. Compaction allows
 in-place output: the new bootstrap is atomically renamed into place only after
@@ -3306,61 +3307,64 @@ For a different target repository, it first tries a registry-side blob mount;
 if that is unavailable, it downloads and uploads the parent blob. It then
 uploads local upper blobs and writes a new bootstrap layer, config and manifest.
 
-### Deferred Cache Encoding
+### Deferred Staging Encoding
 
-A caller can write decoded data first and encode it later. The cache layout
+A caller can write decoded data first and encode it later. The staging layout
 holds three immutable inputs:
 
 | File | Contents |
 | --- | --- |
-| `cache.boot` | Provisional bootstrap with a reserved zero-ID slot for the new blob |
-| `cache.data` | Decoded bytes arranged at their logical block offsets |
-| `cache.json` | Versioned chunk group table |
+| `staging.boot` | Provisional bootstrap with a reserved zero-ID slot for the new blob |
+| `staging.data` | Decoded bytes arranged at their logical block offsets |
+| `staging.meta.json` | Versioned staging metadata and chunk group table |
 
-`IncrementalWriter::commit_cache_to_dir()` writes all three files without
+`IncrementalWriter::commit_staging_to_dir()` writes all three files without
 compressing or hashing payloads or syncing files. The caller is responsible
 for crash durability.
 
-The table records `chunk_size`, `chunk_group_minimum_size`, `compressor`,
+`staging.meta.json` records `chunk_size`, `chunk_group_min_size`, `compressor`,
 `digester` (`blake3` or `none`), and `chunk_groups`, each with a
 `chunk_lengths` array. Logical block offsets and the new device slot
 are derived, not stored.
 
-`CacheLayout::open(dir)?.encode(writer, options)` validates and encodes a
-layout. The CLI writes the encoded blob to stdout:
+`StagingLayout::open(dir)?.encode(writer, options)` validates and encodes a
+layout. The CLI writes the encoded blob to stdout by default, or to a file
+with `-o` / `--output`:
 
-    nydus encode --cache-dir ./layout [--prune] [--compact-max-layers 2] \
-                 [--config reader.yaml] [--compressor none|zstd|lz4] > blob
+    nydus encode --staging-dir ./staging [-o blob] [--prune-blobs] \
+                 [--compact-max-blobs 2] [--config reader.yaml] \
+                 [--compressor none|zstd|lz4]
 
 Without an override, the encoder uses the compressor recorded in
-`cache.json`. It writes `image.boot`, and for a newly encoded blob writes
+`staging.meta.json`. It writes `image.boot`, and for a newly encoded blob writes
 `<digest>.blob.data`, `<digest>.blob.meta`, and `<digest>.group.map`.
-Without compaction the decoded output is a hard link to `cache.data`; with
+Without compaction the decoded output is a hard link to `staging.data`; with
 compaction it is a new decoded file. A layout that only retains parent
 blobs can emit no new bytes.
 
 To stream the blob to a registry without retaining a compressed copy:
 
-    nydusify convert --cache-dir ./layout --work-dir ./publish \
+    nydusify convert --staging-dir ./staging --work-dir ./publish \
         --parent-image registry.example.com/ns/image:v1 \
-        --parent-cache-dir /var/lib/nydus/cache --prune \
-        --compact-max-layers 2 --target registry.example.com/ns/image:v2
+        --cache-dir /var/lib/nydus/cache --prune-blobs \
+        --compact-max-blobs 2 --target registry.example.com/ns/image:v2
 
-`--cache-dir` cannot be combined with `--source`, `--bootstrap`, `--blob`,
+`--staging-dir` cannot be combined with `--source`, `--bootstrap`, `--blob`,
 `--blob-dir`, or an explicit `--compressor`. The parent flags are optional.
-Prune removes unreferenced devices without reading payloads. When the live
-blob count exceeds the compact limit, the normal reader reads parent data.
-Nydusify sets its `storage.dir` to `--parent-cache-dir` if provided, otherwise
+Prune removes unreferenced blob references without reading payloads. When the
+live blob count exceeds the compact limit, the normal reader reads parent data.
+Nydusify sets its `storage.dir` to `--cache-dir` if provided, otherwise
 to a temporary cache. Shared cache misses fill the same directory.
 A local blob backend still needs parent blobs to inspect their footers.
 
-Only nydusify writes `image.json`, after successful image publication:
-`version: 1`, the OCI `image` descriptor, and optional `blob: {digest, size}`.
-The caller can then import the decoded files. Use an explicit `--work-dir`
-to retain `<work-dir>/content` for OCI metadata import; otherwise the
-temporary work directory is removed as for other convert modes. Its
-`oci-layout`, `index.json`, and manifest/config/bootstrap blobs do not
-include the streamed data blobs, which are available from the registry.
+Only nydusify writes `image.manifest.json`, after successful image publication:
+the exact standard OCI image manifest bytes pushed to the registry (its SHA256
+is the manifest digest). The caller can then import the decoded files matching
+its layers. Use an explicit `--work-dir` to retain `<work-dir>/content` for OCI
+metadata import; otherwise the temporary work directory is removed as for other
+convert modes. Its `oci-layout`, `index.json`, and manifest/config/bootstrap
+blobs do not include the streamed data blobs, which are available from the
+registry.
 
 Uploads buffer one chunk at a time, negotiate the registry's minimum chunk
 length, and use Content-Range. After an interrupted PATCH, the uploader queries
@@ -3369,8 +3373,8 @@ On an uncertain final PUT, it checks whether the registry already has the blob
 before retrying.
 
 Run one conversion per layout directory. Retry unpublished failures using
-the unchanged input files. A layout with `image.json` is already published
-and will not be encoded again. Retries replace output inodes without
+the unchanged input files. A layout with `image.manifest.json` is already
+published and will not be encoded again. Retries replace output inodes without
 truncating files that an existing cache may have hard-linked.
 
 ## Merge Design

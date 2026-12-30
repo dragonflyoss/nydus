@@ -225,14 +225,14 @@ impl IncrementalWriter {
         backend: &dyn Backend,
         layout: &FlatLayout,
         options: IncrementalWriterOptions,
-        compact_max_layers: usize,
+        compact_max_blobs: usize,
         prepare: impl FnOnce(&RepackResult) -> Result<()>,
     ) -> Result<RepackResult> {
         options.validate()?;
-        let limit = compact_max_layers;
+        let limit = compact_max_blobs;
         let mut writer = Self::from_reader(reader.clone(), options, ParentMode::Compact)?;
         let device_count = writer.device_slots.len();
-        let device_ids = if writer.prune || limit > 0 {
+        let device_ids = if writer.prune_blobs || limit > 0 {
             writer.prune_parent_devices(device_count)?
         } else {
             None

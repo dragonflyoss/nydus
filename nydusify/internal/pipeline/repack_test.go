@@ -302,7 +302,7 @@ func TestRepackArtifact(t *testing.T) {
 		{
 			name: "skip backend for local blobs only",
 			opt: func(t *testing.T) ArtifactOption {
-				return ArtifactOption{WorkDir: t.TempDir(), CompactMaxLayers: 1, OpenCompactBlob: mockUnavailableBlob}
+				return ArtifactOption{WorkDir: t.TempDir(), CompactMaxBlobs: 1, OpenCompactBlob: mockUnavailableBlob}
 			},
 			count: 2,
 			run:   mockEmptyRepack,
@@ -317,10 +317,10 @@ func TestRepackArtifact(t *testing.T) {
 			name: "skip backend below compact threshold",
 			opt: func(t *testing.T) ArtifactOption {
 				return ArtifactOption{
-					WorkDir:          t.TempDir(),
-					CompactMaxLayers: 1,
-					ParentImages:     []ParentImageMetadata{{Blobs: []ocispec.Descriptor{{Digest: mockOtherBlobDigest}}}},
-					OpenCompactBlob:  mockUnavailableBlob,
+					WorkDir:         t.TempDir(),
+					CompactMaxBlobs: 1,
+					ParentImages:    []ParentImageMetadata{{Blobs: []ocispec.Descriptor{{Digest: mockOtherBlobDigest}}}},
+					OpenCompactBlob: mockUnavailableBlob,
 				}
 			},
 			count: 1,
@@ -336,10 +336,10 @@ func TestRepackArtifact(t *testing.T) {
 			name: "start backend above compact threshold",
 			opt: func(t *testing.T) ArtifactOption {
 				return ArtifactOption{
-					WorkDir:          t.TempDir(),
-					CompactMaxLayers: 1,
-					ParentImages:     []ParentImageMetadata{{Blobs: []ocispec.Descriptor{{Digest: mockOtherBlobDigest}}}},
-					OpenCompactBlob:  mockUnavailableBlob,
+					WorkDir:         t.TempDir(),
+					CompactMaxBlobs: 1,
+					ParentImages:    []ParentImageMetadata{{Blobs: []ocispec.Descriptor{{Digest: mockOtherBlobDigest}}}},
+					OpenCompactBlob: mockUnavailableBlob,
 				}
 			},
 			count: 2,
@@ -453,10 +453,10 @@ func TestRepackArtifact(t *testing.T) {
 			name: "reject exhausted backend listener",
 			opt: func(t *testing.T) ArtifactOption {
 				return ArtifactOption{
-					WorkDir:          t.TempDir(),
-					CompactMaxLayers: 1,
-					ParentImages:     []ParentImageMetadata{{}},
-					OpenCompactBlob:  mockUnavailableBlob,
+					WorkDir:         t.TempDir(),
+					CompactMaxBlobs: 1,
+					ParentImages:    []ParentImageMetadata{{}},
+					OpenCompactBlob: mockUnavailableBlob,
 				}
 			},
 			count: 2,

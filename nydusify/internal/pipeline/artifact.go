@@ -33,10 +33,10 @@ import (
 // nydusify, such as an incremental writer that already emitted image.boot and
 // the full blob files referenced by that bootstrap.
 type ArtifactOption struct {
-	// Prune removes unreferenced bootstrap devices without reading blob data.
-	Prune bool
-	// CompactMaxLayers is the data-blob threshold; zero disables compaction.
-	CompactMaxLayers uint
+	// PruneBlobs removes unreferenced bootstrap blob references without reading blob data.
+	PruneBlobs bool
+	// CompactMaxBlobs is the data-blob threshold; zero disables compaction.
+	CompactMaxBlobs uint
 	// WorkDir retains compacted artifacts until the caller finishes uploading them.
 	WorkDir           string
 	CompactCompressor string
@@ -198,7 +198,7 @@ func ConvertNydusArtifacts(ctx context.Context, cs content.Store, opt ArtifactOp
 			externalBlobs = append(externalBlobs, desc)
 		}
 		// Preserve local data sources independently of which descriptors need upload.
-		if opt.Prune || opt.CompactMaxLayers > 0 {
+		if opt.PruneBlobs || opt.CompactMaxBlobs > 0 {
 			compactPaths = make(map[digest.Digest]string, len(localBlobs))
 			for _, blob := range localBlobs {
 				compactPaths[blob.Descriptor.Digest] = blob.Path
@@ -219,7 +219,7 @@ func ConvertNydusArtifacts(ctx context.Context, cs content.Store, opt ArtifactOp
 	}
 
 	var compacted, pruned bool
-	if opt.Prune || opt.CompactMaxLayers > 0 {
+	if opt.PruneBlobs || opt.CompactMaxBlobs > 0 {
 		// The number of supplied blobs bounds the live count before pruning.
 		// Avoid starting a remote backend when compaction cannot trigger.
 		sourceBlobCount := len(blobPaths) + len(opt.UploadedBlobs)
