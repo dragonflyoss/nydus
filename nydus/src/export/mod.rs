@@ -193,7 +193,8 @@ impl Unpacker<'_> {
     }
 
     /// Collect PAX records for xattrs and sub-second mtime, dropping the
-    /// `trusted.nydus.*` xattrs that only exist to drive the nydus runtime.
+    /// internal `trusted.nydus.*` and ishare fingerprint xattrs that only
+    /// exist to drive the nydus runtime.
     fn pax_records(
         &self,
         nid: u64,
@@ -202,7 +203,7 @@ impl Unpacker<'_> {
     ) -> Result<Vec<(String, Vec<u8>)>> {
         let mut records = Vec::new();
         for entry in self.reader.read_xattrs(nid, inode)? {
-            if entry.is_nydus() {
+            if entry.is_internal() {
                 continue;
             }
             match String::from_utf8(entry.name()) {

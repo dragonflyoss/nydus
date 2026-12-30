@@ -9,7 +9,7 @@ use std::path::Path;
 
 use nydus_error::{Context, Result};
 
-use crate::mount::path_cstring;
+use crate::mount::{path_cstring, ErofsMountOptions};
 
 /// Mount the exported image file at `mountpoint` as read-only EROFS.
 ///
@@ -27,11 +27,20 @@ use crate::mount::path_cstring;
 /// intervening readahead, and nothing on warm reads. Metadata is unaffected
 /// either way: `erofs_bread` resolves it through `read_mapping_folio`, which
 /// the option does not touch.
-pub fn mount_image_file(image: &Path, mountpoint: &Path, direct_io: bool) -> Result<()> {
+///
+/// `erofs_options` is the validated admin-supplied option list, e.g.
+/// `inode_share,domain_id=example`; an explicit `directio`/`nodirectio` there
+/// wins over the `direct_io` default.
+pub fn mount_image_file(
+    image: &Path,
+    mountpoint: &Path,
+    direct_io: bool,
+    erofs_options: &ErofsMountOptions,
+) -> Result<()> {
     let source = path_cstring(image, "image file")?;
     let target = path_cstring(mountpoint, "mountpoint")?;
     let fs_type = CString::new("erofs").expect("erofs has no interior NUL");
-    let options = direct_io.then(|| CString::new("directio").expect("static option has no NUL"));
+    let options = build_options(direct_io, erofs_options)?;
 
     let ret = unsafe {
         libc::mount(
@@ -54,4 +63,83 @@ pub fn mount_image_file(image: &Path, mountpoint: &Path, direct_io: bool) -> Res
         });
     }
     Ok(())
+}
+
+/// Builds the mount(2) data from the validated options, resolving `directio`
+/// against the flag so an explicit `directio`/`nodirectio` in the option list
+/// wins. `None` means no option data at all, which is what an EROFS mount
+/// without any option expects.
+fn build_options(direct_io: bool, erofs_options: &ErofsMountOptions) -> Result<Option<CString>> {
+    let options = erofs_options.render(direct_io.then_some(true))?;
+    if options.is_empty() {
+        return Ok(None);
+    }
+
+    CString::new(options).map(Some).map_err(|_| {
+        nydus_error::Error::InvalidParameter(
+            "EROFS mount options contain an interior NUL byte".to_string(),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(input: &str) -> ErofsMountOptions {
+        ErofsMountOptions::parse(Some(input)).unwrap()
+    }
+
+    #[test]
+    fn options_render_directio_and_admin_options() {
+        assert_eq!(
+            build_options(false, &ErofsMountOptions::default()).unwrap(),
+            None
+        );
+        assert_eq!(
+            build_options(true, &ErofsMountOptions::default()).unwrap(),
+            Some(CString::new("directio").unwrap())
+        );
+        assert_eq!(
+            build_options(true, &parse("inode_share,domain_id=example")).unwrap(),
+            Some(CString::new("directio,inode_share,domain_id=example").unwrap())
+        );
+        assert_eq!(
+            build_options(false, &parse("inode_share,domain_id=example")).unwrap(),
+            Some(CString::new("inode_share,domain_id=example").unwrap())
+        );
+    }
+
+    #[test]
+    fn explicit_directio_option_wins_over_the_flag() {
+        assert_eq!(
+            build_options(true, &parse("nodirectio")).unwrap(),
+            Some(CString::new("nodirectio").unwrap())
+        );
+        assert_eq!(
+            build_options(false, &parse("directio")).unwrap(),
+            Some(CString::new("directio").unwrap())
+        );
+    }
+
+    #[test]
+    fn options_reject_reserved_and_malformed_options() {
+        for input in [
+            "device=/tmp/x",
+            "source=/tmp/x",
+            "dax",
+            "superblock_share",
+            "fsoffset=1",
+            "rw",
+            "remount",
+            "inode_share",
+            "inode_share, domain_id=example",
+            "domain_id=a,domain_id=b",
+        ] {
+            assert!(
+                ErofsMountOptions::parse(Some(input)).is_err(),
+                "options should be rejected: {input:?}"
+            );
+        }
+    }
 }

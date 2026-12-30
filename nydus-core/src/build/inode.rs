@@ -400,12 +400,32 @@ pub fn build_tree<W: Write>(
     chunk_size: u32,
     excludes: &HashSet<PathBuf>,
 ) -> Result<Vec<InodeInfo>> {
+    build_tree_with_fingerprint(source, blob_writer, chunk_size, excludes, false)
+}
+
+/// Same as [`build_tree`], optionally adding the ishare fingerprint xattr
+/// (`trusted.erofs.fingerprint`) holding the SHA-256 of every regular file's
+/// plaintext content.
+pub fn build_tree_with_fingerprint<W: Write>(
+    source: &Path,
+    blob_writer: &mut BlobWriter<W>,
+    chunk_size: u32,
+    excludes: &HashSet<PathBuf>,
+    fingerprint: bool,
+) -> Result<Vec<InodeInfo>> {
+    blob_writer.enable_fingerprinting(fingerprint);
     let mut ctx = FsBuildContext {
         blob_writer,
         chunk_size,
         excludes,
+        fingerprint,
     };
     let mut inodes = flatten_tree(FsTreeNode::new(source.to_path_buf())?, &mut ctx)?;
+    if fingerprint {
+        // The no-xattr marker tells readers to skip xattr parsing, which would
+        // hide the fingerprints, so it is never set on a fingerprint image.
+        set_root_no_xattr_marker(&mut inodes[0], false);
+    }
 
     // The root directory is created by whatever staged the layer, so its mtime
     // is the moment of the build and its mode is that tool's umask (e.g. 0700
@@ -471,6 +491,13 @@ pub trait TreeNode<C>: Sized {
     /// Type-specific data for a non-directory node; called exactly once per
     /// inode (regular-file contents are chunked into the blob here).
     fn leaf_data(&mut self, ctx: &mut C) -> Result<InodeData>;
+
+    /// SHA-256 of the regular file's plaintext content, when fingerprinting was
+    /// requested and computed during [`Self::leaf_data`]. Returned once, right
+    /// after `leaf_data`.
+    fn take_fingerprint(&mut self) -> Option<[u8; 32]> {
+        None
+    }
 
     /// Observe the final inode index assigned to this node. Called for both
     /// newly flattened nodes and later hardlink references that reuse an
@@ -602,6 +629,12 @@ fn flatten_tree_node<C, N: TreeNode<C>>(
         }
     } else {
         let data = node.leaf_data(ctx)?;
+        let mut xattrs = attrs.xattrs;
+        if let Some(fingerprint) = node.take_fingerprint() {
+            xattrs.retain(|entry| !entry.is_erofs_fingerprint());
+            xattrs.push(XattrEntry::new_fingerprint(fingerprint));
+            XattrEntry::sort(&mut xattrs);
+        }
         let size = match &data {
             InodeData::RegularFile { .. } | InodeData::ZFile { .. } | InodeData::ZPending(_) => {
                 attrs.size
@@ -626,7 +659,7 @@ fn flatten_tree_node<C, N: TreeNode<C>>(
             meta_offset: 0,
             is_extended: ErofsInodeExtended::is_needed(size, attrs.uid, attrs.gid, nlink as u64),
             data,
-            xattrs: attrs.xattrs,
+            xattrs,
         });
     }
 
@@ -644,6 +677,7 @@ struct FsBuildContext<'a, W> {
     blob_writer: &'a mut BlobWriter<W>,
     chunk_size: u32,
     excludes: &'a HashSet<PathBuf>,
+    fingerprint: bool,
 }
 
 /// A host filesystem object: its path plus the (symlink-aware) metadata,
@@ -651,13 +685,19 @@ struct FsBuildContext<'a, W> {
 struct FsTreeNode {
     path: PathBuf,
     meta: fs::Metadata,
+    /// SHA-256 of the file content, filled by `leaf_data` when fingerprinting.
+    fingerprint: Option<[u8; 32]>,
 }
 
 impl FsTreeNode {
     fn new(path: PathBuf) -> Result<Self> {
         let meta = fs::symlink_metadata(&path)
             .with_context(|| format!("failed to stat source entry: {}", path.display()))?;
-        Ok(Self { path, meta })
+        Ok(Self {
+            path,
+            meta,
+            fingerprint: None,
+        })
     }
 }
 
@@ -710,17 +750,24 @@ impl<'a, W: Write> TreeNode<FsBuildContext<'a, W>> for FsTreeNode {
     fn leaf_data(&mut self, ctx: &mut FsBuildContext<'a, W>) -> Result<InodeData> {
         let ft = self.meta.file_type();
         if ft.is_file() {
-            if ctx.blob_writer.z_erofs_enabled() {
+            let data = if ctx.blob_writer.z_erofs_enabled() {
                 let zfile = ctx.blob_writer.write_file_z(&self.path, self.meta.size())?;
-                return Ok(InodeData::ZPending(zfile));
+                InodeData::ZPending(zfile)
+            } else {
+                let chunk_index_entries = ctx
+                    .blob_writer
+                    .write_file_chunks(&self.path, self.meta.size())?;
+                InodeData::RegularFile {
+                    chunk_index_entries,
+                    chunk_size_bits: ctx.chunk_size.trailing_zeros(),
+                }
+            };
+            // The digest covers exactly the plaintext the blob writer consumed;
+            // an empty file carries none (it shares no data pages).
+            if ctx.fingerprint {
+                self.fingerprint = ctx.blob_writer.take_last_fingerprint();
             }
-            let chunk_index_entries = ctx
-                .blob_writer
-                .write_file_chunks(&self.path, self.meta.size())?;
-            Ok(InodeData::RegularFile {
-                chunk_index_entries,
-                chunk_size_bits: ctx.chunk_size.trailing_zeros(),
-            })
+            Ok(data)
         } else if ft.is_symlink() {
             let target = fs::read_link(&self.path)
                 .with_context(|| format!("failed to read symlink: {}", self.path.display()))?
@@ -740,6 +787,10 @@ impl<'a, W: Write> TreeNode<FsBuildContext<'a, W>> for FsTreeNode {
                 Ok(InodeData::FifoOrSocket)
             }
         }
+    }
+
+    fn take_fingerprint(&mut self) -> Option<[u8; 32]> {
+        self.fingerprint.take()
     }
 }
 

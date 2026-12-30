@@ -23,8 +23,11 @@ pub use inode::{ErofsInode, ErofsInodeChunkFormat, ErofsInodeCompact, ErofsInode
 pub use lcluster::ZErofsLclusterIndex;
 pub use superblock::ErofsSuperblock;
 pub use xattr::{
-    XattrEntry, NYDUS_ACL_ACCESS_BIT, NYDUS_ACL_DEFAULT_BIT, NYDUS_XATTR_MERGE_ACL_CLEAR,
-    NYDUS_XATTR_MERGE_ACL_INHERITED, NYDUS_XATTR_MERGE_DIR_IMPLICIT,
+    fingerprint_prefix_record, is_fingerprint_name, short_prefix, XattrEntry,
+    EROFS_FINGERPRINT_SIZE, EROFS_FINGERPRINT_XATTR_BASE_INDEX, EROFS_FINGERPRINT_XATTR_INFIX,
+    EROFS_FINGERPRINT_XATTR_NAME, EROFS_FINGERPRINT_XATTR_PREFIX_ID, EROFS_XATTR_LONG_PREFIX,
+    EROFS_XATTR_LONG_PREFIX_MASK, NYDUS_ACL_ACCESS_BIT, NYDUS_ACL_DEFAULT_BIT,
+    NYDUS_XATTR_MERGE_ACL_CLEAR, NYDUS_XATTR_MERGE_ACL_INHERITED, NYDUS_XATTR_MERGE_DIR_IMPLICIT,
     NYDUS_XATTR_MERGE_DIR_PROMOTED, NYDUS_XATTR_MERGE_DIR_WHITEOUT, NYDUS_XATTR_MERGE_GID_INHERIT,
     NYDUS_XATTR_MERGE_LINK_ORIGIN, NYDUS_XATTR_MERGE_PREFIX, NYDUS_XATTR_MERGE_TAR_ORDER,
     NYDUS_XATTR_MERGE_UID_INHERIT, NYDUS_XATTR_NO_XATTR, NYDUS_XATTR_PREFETCH_BLOBS,
@@ -67,6 +70,12 @@ pub const EROFS_FEATURE_COMPAT_SB_CHKSUM: u32 = 0x0000_0001;
 /// Inodes carry real mtimes instead of the superblock build time.
 pub const EROFS_FEATURE_COMPAT_MTIME: u32 = 0x0000_0002;
 
+/// The long xattr name prefix table uses the plain metadata layout.
+pub const EROFS_FEATURE_COMPAT_PLAIN_XATTR_PFX: u32 = 0x0000_0010;
+
+/// The on-disk ishare fingerprint xattr prefix is declared in the superblock.
+pub const EROFS_FEATURE_COMPAT_ISHARE_XATTRS: u32 = 0x0000_0020;
+
 /// RAFS v6 marker: RAFS v6 bootstraps embed a private extension superblock
 /// and always set this compat bit; pure-EROFS nydus (rafs v7) bootstraps
 /// never do. This crate does not read RAFS v6 images, the bit exists only
@@ -78,6 +87,9 @@ pub const EROFS_FEATURE_INCOMPAT_CHUNKED_FILE: u32 = 0x0000_0004;
 
 /// A device table of [`ErofsDeviceSlot`] entries follows the superblock.
 pub const EROFS_FEATURE_INCOMPAT_DEVICE_TABLE: u32 = 0x0000_0008;
+
+/// The superblock points at a long xattr name prefix table.
+pub const EROFS_FEATURE_INCOMPAT_XATTR_PREFIXES: u32 = 0x0000_0040;
 
 /// Small files (and file tails) live in the packed inode referenced by the
 /// superblock's `packed_nid` (kernel 6.1+).

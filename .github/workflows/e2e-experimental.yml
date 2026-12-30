@@ -112,6 +112,10 @@ jobs:
       - name: Run E2E test
         run: make e2e-run E2E_PKG=./experimental/${{ matrix.transport }}/... E2E_TIMEOUT=4m E2E_PARALLEL=${{ matrix.transport == 'ublk' && 2 || 8 }}
 
+      - name: Run mount options test
+        if: ${{ matrix.transport == 'fanotify' }}
+        run: make e2e-run E2E_PKG=./mountoptions/... E2E_TIMEOUT=4m
+
       - name: Run conformance test
         if: ${{ matrix.transport != 'uffd' }}
         run: make e2e-run E2E_PKG=./conformance/... E2E_RUN='(?i)^Test${{ matrix.transport }}$$' E2E_TIMEOUT=4m E2E_PARALLEL=${{ matrix.transport == 'ublk' && 2 || 8 }}

@@ -138,8 +138,19 @@ sudo nydus fileio \
   --bootstrap ./image.boot \
   --config ./storage.yaml \
   --export-dir /run/nydus/fileio \
-  --mountpoint /mnt/nydus
+  --mountpoint /mnt/nydus \
+  --erofs-mount-options inode_share,domain_id=example
 ```
+
+`--erofs-mount-options` adds options to the EROFS mount. Only
+`inode_share`, `domain_id=<id>`, `directio` and `nodirectio` are accepted,
+and `inode_share` requires `domain_id`; anything else, such as `device=` or
+`rw`, is rejected before the daemon starts. `directio` has the daemon read
+the exported image without filling the page cache with it a second time,
+and is the default; `nodirectio` turns it off. Page cache sharing across
+images needs a kernel of 7.4 or newer and images built with
+`nydus build --fingerprint`, see
+[docs/design/erofs.md](../design/erofs.md#11-page-cache-sharing).
 
 ### fanotify
 
@@ -147,8 +158,13 @@ sudo nydus fileio \
 sudo nydus fanotify \
   --bootstrap ./image.boot \
   --config ./storage.yaml \
-  --mountpoint /mnt/nydus
+  --mountpoint /mnt/nydus \
+  --erofs-mount-options inode_share,domain_id=example
 ```
+
+`--erofs-mount-options` takes the same options as `nydus fileio` does, above.
+`--direct-io` mounts with `directio`, so the blob cache files leave no copy
+of their bytes in the page cache; it is off by default.
 
 See [docs/design/fanotify.md](../design/fanotify.md).
 

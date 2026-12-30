@@ -68,6 +68,10 @@ type daemon struct {
 	// mountpoint is <rootDir>/mnt.
 	mountpoint string
 
+	// exportDir is <rootDir>/export, the FUSE export directory of the fileio
+	// driver, which serves the flattened image file mounted at mountpoint.
+	exportDir string
+
 	// logDir is <rootDir>/log.
 	logDir string
 
@@ -89,6 +93,7 @@ func (f *fileSystem) newDaemon(cfg *config.Config, id daemonID) *daemon {
 		notifySocketPath: cfg.DaemonNotifySocketPath(string(id)),
 		bootstrapPath:    filepath.Join(rootDir, bootstrapFile),
 		mountpoint:       filepath.Join(rootDir, "mnt"),
+		exportDir:        filepath.Join(rootDir, "export"),
 		logDir:           cfg.DaemonLogDir(string(id)),
 		logLevel:         cfg.Nydusd.Log.Level,
 	}
@@ -271,7 +276,7 @@ func (f *fileSystem) prepareDaemon(cfg *config.Config, d *daemon, image *Image) 
 		return fmt.Errorf("remove stale api socket: %w", err)
 	}
 
-	for _, dir := range []string{d.rootDir, d.mountpoint, d.logDir, d.runtimeDir} {
+	for _, dir := range []string{d.rootDir, d.mountpoint, d.exportDir, d.logDir, d.runtimeDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("create %s: %w", dir, err)
 		}
@@ -441,13 +446,15 @@ func (f *fileSystem) newDaemonProcess(cfg *config.Config, d *daemon) (*cgroup.Pr
 	}
 
 	args := append([]string{binary}, f.driver.Args(driver.Options{
-		BootstrapPath: d.bootstrapPath,
-		ConfigPath:    d.configPath,
-		Mountpoint:    d.mountpoint,
-		SocketPath:    d.socketPath,
-		LogLevel:      d.logLevel,
-		LogDir:        d.logDir,
-		FSName:        "nydus-" + d.id.Short(),
+		BootstrapPath:     d.bootstrapPath,
+		ConfigPath:        d.configPath,
+		Mountpoint:        d.mountpoint,
+		SocketPath:        d.socketPath,
+		LogLevel:          d.logLevel,
+		LogDir:            d.logDir,
+		FSName:            "nydus-" + d.id.Short(),
+		ExportDir:         d.exportDir,
+		EROFSMountOptions: cfg.Nydusd.ErofsMountOptions,
 	})...)
 
 	return cgroup.NewProcess(

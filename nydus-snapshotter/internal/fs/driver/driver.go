@@ -37,10 +37,18 @@ type Options struct {
 
 	// FSName is the filesystem source name shown in mountinfo.
 	FSName string
+
+	// ExportDir is the FUSE export directory of the fileio driver, where the
+	// flattened image file is served.
+	ExportDir string
+
+	// EROFSMountOptions is the extra EROFS mount option list of the fileio and
+	// fanotify drivers; empty means the daemon's defaults.
+	EROFSMountOptions string
 }
 
 // Driver is how a v3 daemon mounts an image, the seam where further nydus
-// mount modes plug in; fuse is the one implemented.
+// mount modes plug in; fuse, fileio and fanotify are implemented.
 type Driver interface {
 	// Args returns the daemon's arguments after the nydus binary.
 	Args(opts Options) []string
@@ -59,6 +67,10 @@ func New(name string) (Driver, error) {
 	switch name {
 	case config.DriverFUSE:
 		return &fuseDriver{}, nil
+	case config.DriverFileio:
+		return &fileioDriver{}, nil
+	case config.DriverFanotify:
+		return &fanotifyDriver{}, nil
 	default:
 		return nil, fmt.Errorf("unsupported driver %q", name)
 	}

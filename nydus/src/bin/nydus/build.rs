@@ -116,6 +116,13 @@ pub struct BuildCommand {
 
     #[arg(
         long,
+        env = "NYDUS_BUILD_FINGERPRINT",
+        help = "Write the EROFS ishare fingerprint xattr (trusted.erofs.fingerprint, the SHA-256 of each regular file's plaintext content) on every regular file, plus the long xattr prefix table in the superblock, so mounts with -o inode_share,domain_id=<id> can share page cache across images"
+    )]
+    fingerprint: bool,
+
+    #[arg(
+        long,
         help = "Specify the absolute or current-working-directory-relative paths to exclude. May be specified multiple times. Entries inside the source tree are omitted from the blob and the resulting filesystem tree entirely"
     )]
     exclude: Vec<PathBuf>,
@@ -387,7 +394,7 @@ impl BuildCommand {
         if let Some(layout) = self.compressor.native() {
             // Chunk groups and digests do not apply; the geometry is only
             // checked, and the chunk size cuts erofs-none files.
-            return BuildImageOptions::new(
+            return Ok(BuildImageOptions::new(
                 source,
                 chunk_size,
                 BlobMetadataCompressor::None,
@@ -396,7 +403,8 @@ impl BuildCommand {
             )?
             .with_digester(None)
             .with_blob_id(self.blob_id)
-            .with_native(layout, erofs_data_alignment);
+            .with_native(layout, erofs_data_alignment)?
+            .with_fingerprint(self.fingerprint));
         }
 
         let options = BuildImageOptions::new(
@@ -408,7 +416,8 @@ impl BuildCommand {
         )?
         .with_digester(self.digester.blob_metadata_digester())
         .with_blob_id(self.blob_id)
-        .with_threads(self.threads);
+        .with_threads(self.threads)
+        .with_fingerprint(self.fingerprint);
         let options = match self.chunk_group_min_size {
             Some(chunk_group_min_size) => {
                 let chunk_group_min_size =

@@ -770,7 +770,17 @@ installer:
     enable: false
 
 nydusd:
+  # How a daemon mounts an image: fuse (the default), fileio or fanotify. The
+  # last two mount an in-kernel EROFS and need a supporting kernel (fileio:
+  # Linux 6.12 with CONFIG_EROFS_FS_BACKED_BY_FILE, fanotify: Linux 6.15).
   driver: fuse
+  # EROFS mount options the fileio and fanotify drivers pass to the kernel:
+  # a comma-separated list of inode_share, domain_id=<id>, directio and
+  # nodirectio. inode_share needs domain_id and shares page cache between
+  # the images mounted into one domain, so it belongs to the administrator
+  # alone; nothing takes it from an image. Other options are rejected when
+  # the snapshotter loads its configuration.
+  # erofs_mount_options: inode_share,domain_id=example
   binary: /opt/nydus-snapshotter/bin/current/nydus
   log:
     # Log level of a daemon, one of trace, debug, info, warn or error. A daemon

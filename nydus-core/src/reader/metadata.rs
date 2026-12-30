@@ -4,7 +4,7 @@ use nydus_format::erofs::{
     ErofsDirent, ErofsInode, XattrEntry, EROFS_BLOCK_SIZE, EROFS_DIRENT_SIZE, EROFS_FT_REG_FILE,
     EROFS_FT_SYMLINK, EROFS_INODE_COMPACT_SIZE, EROFS_INODE_EXTENDED_SIZE, EROFS_INODE_FLAT_INLINE,
     EROFS_INODE_FLAT_PLAIN, EROFS_INODE_LAYOUT_COMPACT, EROFS_I_VERSION_BIT,
-    EROFS_XATTR_ENTRY_HEADER_SIZE, EROFS_XATTR_IBODY_HEADER_SIZE,
+    EROFS_XATTR_ENTRY_HEADER_SIZE, EROFS_XATTR_IBODY_HEADER_SIZE, EROFS_XATTR_LONG_PREFIX,
 };
 use nydus_format::utils::align_up_usize;
 
@@ -411,8 +411,43 @@ impl ErofsReader {
         self.read_flat_data_vec(nid, inode, 0, size as usize)
     }
 
+    /// Reads the long xattr name prefix table declared by the superblock, as
+    /// full xattr names in table order. Each record is `[le16 payload_len]
+    /// [u8 base_index][infix]`, padded to 4 bytes; the payload length excludes
+    /// both the length field and the padding.
+    pub fn read_xattr_prefixes(&self) -> io::Result<Vec<Vec<u8>>> {
+        let sb = self.superblock();
+        let count = sb.xattr_prefix_count() as usize;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut prefixes = Vec::with_capacity(count);
+        let mut pos = sb.xattr_prefix_start() as usize;
+        for index in 0..count {
+            let header = self.mmap_slice(pos, 2)?;
+            let payload_len = usize::from(u16::from_le_bytes([header[0], header[1]]));
+            if payload_len == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("xattr prefix record {index} has an empty payload"),
+                ));
+            }
+
+            let payload = self.mmap_slice(pos + 2, payload_len)?;
+            let mut name = nydus_format::erofs::short_prefix(payload[0]).to_vec();
+            name.extend_from_slice(&payload[1..]);
+            prefixes.push(name);
+
+            pos = align_up_usize(pos + 2 + payload_len, 4).expect("alignment overflowed");
+        }
+
+        Ok(prefixes)
+    }
+
     /// Read all inline xattr entries for an inode, in on-disk order. An inode
-    /// that references shared xattrs is an error.
+    /// that references shared xattrs is an error. Long-prefix entries are
+    /// resolved through the superblock prefix table.
     pub fn read_xattrs(&self, nid: u64, inode: &ErofsInode<'_>) -> io::Result<Vec<XattrEntry>> {
         let xattr_size = inode.xattr_size();
         if xattr_size == 0 {
@@ -476,6 +511,18 @@ impl ErofsReader {
 
             // Advance to next entry (4-byte aligned)
             pos = align_up_usize(value_end, XATTR_ENTRY_ALIGN).expect("alignment overflowed");
+        }
+
+        // A long-prefix entry names its xattr through the superblock's prefix
+        // table; resolve it so callers see the real name.
+        if result
+            .iter()
+            .any(|entry| entry.name_index & EROFS_XATTR_LONG_PREFIX != 0)
+        {
+            let prefixes = self.read_xattr_prefixes()?;
+            for entry in &mut result {
+                entry.resolve_long_prefix(&prefixes);
+            }
         }
 
         Ok(result)

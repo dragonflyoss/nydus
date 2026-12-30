@@ -30,6 +30,24 @@ func TestNew(t *testing.T) {
 			},
 		},
 		{
+			name:   "fileio driver",
+			driver: config.DriverFileio,
+			expect: func(t *testing.T, driver Driver, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.IsType(&fileioDriver{}, driver)
+			},
+		},
+		{
+			name:   "fanotify driver",
+			driver: config.DriverFanotify,
+			expect: func(t *testing.T, driver Driver, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.IsType(&fanotifyDriver{}, driver)
+			},
+		},
+		{
 			name:   "unsupported driver",
 			driver: "virtiofs",
 			expect: func(t *testing.T, driver Driver, err error) {

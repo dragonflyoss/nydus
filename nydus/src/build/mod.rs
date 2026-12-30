@@ -25,7 +25,9 @@ pub use nydus_core::build::blob_chunk::{
     ChunkDedupStats, DEFAULT_CHUNK_GROUP_MIN_SIZE, MAX_CHUNK_GROUP_MIN_SIZE,
 };
 use nydus_core::build::bootstrap::BootstrapBuilder;
-use nydus_core::build::inode::{build_tree, choose_epoch, set_root_prefetch_blobs_xattr};
+use nydus_core::build::inode::{
+    build_tree_with_fingerprint, choose_epoch, set_root_prefetch_blobs_xattr,
+};
 use nydus_core::build::{bootstrap, inode, HashingWriter};
 use nydus_error::{Context, Error, Result};
 use nydus_format::blob::{
@@ -102,6 +104,11 @@ pub struct BuildImageOptions {
     /// Worker count of the compression pools; `None` keeps each pool's
     /// default.
     threads: Option<NonZeroUsize>,
+
+    /// Add the EROFS ishare fingerprint xattr (`trusted.erofs.fingerprint`,
+    /// the SHA-256 of each regular file's plaintext content) to every regular
+    /// file and the long xattr prefix table to the bootstrap.
+    fingerprint: bool,
 }
 
 /// The built image as the caller sees it: the digests, blob meta and footer
@@ -164,7 +171,15 @@ impl BuildImageOptions {
             native: None,
             z_data_alignment: 0,
             threads: None,
+            fingerprint: false,
         })
+    }
+
+    /// Enables per-file SHA-256 fingerprint xattrs for EROFS page cache
+    /// sharing (`inode_share`) and the long xattr prefix table that names them.
+    pub fn with_fingerprint(mut self, fingerprint: bool) -> Self {
+        self.fingerprint = fingerprint;
+        self
     }
 
     /// Sets the chunk group minimum size: a power of two between one block
@@ -258,21 +273,23 @@ pub fn build_image(options: &BuildImageOptions, writer: impl Write) -> Result<Im
     match options.native {
         Some(NativeLayout::Compressed(_)) => {
             let mut blob_writer = options.z_blob_writer(writer)?;
-            let inodes = build_tree(
+            let inodes = build_tree_with_fingerprint(
                 &options.source,
                 &mut blob_writer,
                 options.chunk_size,
                 &options.excludes,
+                options.fingerprint,
             )?;
             finish_z_image(inodes, blob_writer, options)
         }
         Some(NativeLayout::Plain) | None => {
             let mut blob_writer = options.chunk_blob_writer(writer)?;
-            let inodes = build_tree(
+            let inodes = build_tree_with_fingerprint(
                 &options.source,
                 &mut blob_writer,
                 options.chunk_size,
                 &options.excludes,
+                options.fingerprint,
             )?;
             finish_image(inodes, blob_writer, options)
         }
@@ -290,12 +307,22 @@ pub fn build_image_from_tar_layer(
     match options.native {
         Some(NativeLayout::Compressed(_)) => {
             let mut blob_writer = options.z_blob_writer(writer)?;
-            let inodes = tar::build_tar_layer_tree(layer, &mut blob_writer, options.chunk_size)?;
+            let inodes = tar::build_tar_layer_tree_with_fingerprint(
+                layer,
+                &mut blob_writer,
+                options.chunk_size,
+                options.fingerprint,
+            )?;
             finish_z_image(inodes, blob_writer, options)
         }
         Some(NativeLayout::Plain) | None => {
             let mut blob_writer = options.chunk_blob_writer(writer)?;
-            let inodes = tar::build_tar_layer_tree(layer, &mut blob_writer, options.chunk_size)?;
+            let inodes = tar::build_tar_layer_tree_with_fingerprint(
+                layer,
+                &mut blob_writer,
+                options.chunk_size,
+                options.fingerprint,
+            )?;
             finish_image(inodes, blob_writer, options)
         }
     }
@@ -418,11 +445,17 @@ fn finish_z_image<W: Write>(
         &data_tag,
         Z_LAYER_BASE_BLKADDR,
     )?];
-    bootstrap::fit_z_devices_past_bootstrap(&mut inodes, epoch, &mut device_slots)?;
+    bootstrap::fit_z_devices_past_bootstrap(
+        &mut inodes,
+        epoch,
+        &mut device_slots,
+        options.fingerprint,
+    )?;
     let builder = BootstrapBuilder::new(&mut inodes)
         .epoch(epoch)
         .device_slots(&device_slots)
-        .z_erofs(z_cfgs, packed_index);
+        .z_erofs(z_cfgs, packed_index)
+        .ishare_prefix(options.fingerprint);
     // Only a standalone bootstrap needs the rendered bytes, which it is
     // retagged from below; otherwise the bootstrap streams into the encoder.
     let mut bootstrap_writer = BootstrapWriter::new(&mut writer, sealed.len)?;
@@ -574,7 +607,8 @@ fn finish_image<W: Write>(
 
     let builder = BootstrapBuilder::new(&mut inodes)
         .epoch(epoch)
-        .device_slots(&device_slots);
+        .device_slots(&device_slots)
+        .ishare_prefix(options.fingerprint);
     // Only a standalone bootstrap needs the rendered bytes, which it is
     // retargeted from below; otherwise the bootstrap streams into the encoder.
     let mut bootstrap_writer = BootstrapWriter::new(&mut blob_writer_stream, compressed_data_size)?;
@@ -685,6 +719,88 @@ mod tests {
         for algorithm in [ZErofsCompressor::Lz4, ZErofsCompressor::Zstd] {
             build_erofs_layer_from_dir_with(algorithm);
         }
+    }
+
+    /// `with_fingerprint` writes the ishare fingerprint xattr on every
+    /// non-empty regular file, skips empty ones, and declares the long prefix
+    /// table in the superblock.
+    #[test]
+    fn build_with_fingerprint_writes_the_xattr_and_the_prefix_table() {
+        use nydus_core::ErofsReader;
+        use nydus_format::erofs::{
+            EROFS_FEATURE_COMPAT_ISHARE_XATTRS, EROFS_FEATURE_COMPAT_PLAIN_XATTR_PFX,
+            EROFS_FEATURE_INCOMPAT_XATTR_PREFIXES, EROFS_FT_REG_FILE,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("src");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("a.txt"), b"hello").unwrap();
+        std::fs::write(source.join("empty.txt"), b"").unwrap();
+
+        let bootstrap = dir.path().join("image.boot");
+        let options = BuildImageOptions::new(
+            source,
+            1 << 20,
+            BlobMetadataCompressor::Zstd,
+            HashSet::new(),
+            true,
+        )
+        .unwrap()
+        .with_fingerprint(true);
+        let mut data = Vec::new();
+        let layer = build_image(&options, &mut data).unwrap();
+        std::fs::write(&bootstrap, layer.standalone_bootstrap.unwrap()).unwrap();
+
+        let reader = ErofsReader::open_metadata_only(&bootstrap).unwrap();
+        let sb = reader.superblock();
+        assert_ne!(sb.feature_compat() & EROFS_FEATURE_COMPAT_ISHARE_XATTRS, 0);
+        assert_ne!(
+            sb.feature_compat() & EROFS_FEATURE_COMPAT_PLAIN_XATTR_PFX,
+            0
+        );
+        assert_ne!(
+            sb.feature_incompat() & EROFS_FEATURE_INCOMPAT_XATTR_PREFIXES,
+            0
+        );
+        assert_eq!(sb.xattr_prefix_count(), 1);
+        assert_eq!(
+            reader.read_xattr_prefixes().unwrap(),
+            vec![b"trusted.erofs.fingerprint".to_vec()]
+        );
+
+        // The root must not carry the no-xattr marker, which would hide the
+        // fingerprints from readers that skip xattr parsing.
+        let root = reader.inode(sb.root_nid()).unwrap();
+        assert!(!reader
+            .read_xattrs(sb.root_nid(), &root)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.is_nydus_no_xattr()));
+
+        let mut checked = 0;
+        for entry in reader.read_dir(sb.root_nid(), &root).unwrap() {
+            if entry.name == b"." || entry.name == b".." {
+                continue;
+            }
+            let inode = reader.inode(entry.nid).unwrap();
+            if inode.file_type() != EROFS_FT_REG_FILE {
+                continue;
+            }
+            let fingerprint = reader
+                .read_xattrs(entry.nid, &inode)
+                .unwrap()
+                .into_iter()
+                .find_map(|entry| entry.fingerprint_digest());
+            if entry.name == b"empty.txt" {
+                assert!(fingerprint.is_none(), "empty files carry no fingerprint");
+                continue;
+            }
+            let expected: [u8; 32] = Sha256::digest(b"hello").into();
+            assert_eq!(fingerprint, Some(expected));
+            checked += 1;
+        }
+        assert_eq!(checked, 1);
     }
 
     /// An erofs-none layer: the data region is the padded address space the
