@@ -530,8 +530,9 @@ mcs /tmp/Main.cs -out:/tmp/main.exe && mono /tmp/main.exe`},
 	{
 		name: "mysql",
 		args: []string{"sh", "-eu", "-c", `mkdir -p /tmp/my /tmp/myrun && chown -R mysql:mysql /tmp/my /tmp/myrun
-mysqld --initialize-insecure --user=mysql --datadir=/tmp/my >/tmp/my-init.log 2>&1 || { cat /tmp/my-init.log >&2; exit 1; }
-mysqld --user=mysql --datadir=/tmp/my --skip-networking --socket=/tmp/myrun/m.sock --pid-file=/tmp/myrun/m.pid >/tmp/my.log 2>&1 &
+cp /usr/sbin/mysqld /tmp/mysqld
+/tmp/mysqld --initialize-insecure --user=mysql --datadir=/tmp/my/data >/tmp/my-init.log 2>&1 || { cat /tmp/my-init.log >&2; exit 1; }
+/tmp/mysqld --user=mysql --datadir=/tmp/my/data --skip-networking --mysqlx=0 --socket=/tmp/myrun/m.sock --pid-file=/tmp/myrun/m.pid >/tmp/my.log 2>&1 &
 pid=$!
 trap 'mysqladmin --socket=/tmp/myrun/m.sock shutdown >/dev/null 2>&1 || kill "$pid" 2>/dev/null || true' EXIT
 i=0
