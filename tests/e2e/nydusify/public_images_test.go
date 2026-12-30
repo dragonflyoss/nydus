@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/dragonflyoss/nydus/tests/e2e/util/env"
+	"github.com/dragonflyoss/nydus/tests/e2e/util/registry"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -184,34 +185,6 @@ func isImageNotFound(output []byte) bool {
 	return false
 }
 
-func isTransientRegistryError(output []byte) bool {
-	text := strings.ToLower(string(output))
-
-	for _, marker := range []string{
-		"internal server error",
-		"501 not implemented",
-		"502 bad gateway",
-		"503 service unavailable",
-		"504 gateway timeout",
-		"too many requests",
-		"toomanyrequests",
-		"connection reset by peer",
-		"connection refused",
-		"unexpected eof",
-		"i/o timeout",
-		"tls handshake timeout",
-		"timeout awaiting response headers",
-		"server misbehaving",
-		"no such host",
-	} {
-		if strings.Contains(text, marker) {
-			return true
-		}
-	}
-
-	return false
-}
-
 func (cfg config) runWithRetry(t *testing.T, label string, build func() *exec.Cmd) ([]byte, error) {
 	t.Helper()
 	attempts := cfg.retries + 1
@@ -223,7 +196,7 @@ func (cfg config) runWithRetry(t *testing.T, label string, build func() *exec.Cm
 		out, err = cmd.CombinedOutput()
 		t.Logf("[%s] attempt %d/%d: %s\n%s", label, attempt, attempts, strings.Join(cmd.Args, " "), out)
 
-		if err == nil || isImageNotFound(out) || attempt == attempts || !isTransientRegistryError(out) {
+		if err == nil || isImageNotFound(out) || attempt == attempts || !registry.IsTransientError(out) {
 			return out, err
 		}
 

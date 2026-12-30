@@ -114,3 +114,32 @@ func suffixRanges(blobs ggcr.BlobStatHandler, next http.Handler) http.Handler {
 func (r *Registry) Ref(repo, tag string) string {
 	return r.Host + "/" + repo + ":" + tag
 }
+
+// IsTransientError reports whether command output indicates a transient
+// registry or transport failure that is worth retrying.
+func IsTransientError(output []byte) bool {
+	text := strings.ToLower(string(output))
+	for _, marker := range []string{
+		"internal server error",
+		"501 not implemented",
+		"502 bad gateway",
+		"503 service unavailable",
+		"504 gateway timeout",
+		"too many requests",
+		"toomanyrequests",
+		"connection reset by peer",
+		"connection refused",
+		"unexpected eof",
+		"i/o timeout",
+		"tls handshake timeout",
+		"timeout awaiting response headers",
+		"server misbehaving",
+		"no such host",
+	} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+
+	return false
+}

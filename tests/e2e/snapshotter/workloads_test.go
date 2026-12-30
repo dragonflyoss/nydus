@@ -267,9 +267,8 @@ exit 1`},
 		contains: "caddy-ok",
 	},
 	{
-		name:     "haproxy",
-		needPort: true,
-		args: []string{"sh", "-eu", "-c", `cat <<EOF > /tmp/haproxy.cfg
+		name: "haproxy",
+		args: []string{"sh", "-eu", "-c", `cat <<'EOF' > /tmp/haproxy.cfg
 global
   maxconn 64
 defaults
@@ -278,7 +277,7 @@ defaults
   timeout client 5s
   timeout server 5s
 frontend f
-  bind 127.0.0.1:${WORKLOAD_PORT}
+  bind 127.0.0.1:8080
   http-request return status 200 content-type text/plain string "haproxy-ok\n"
 EOF
 haproxy -vv >/dev/null
@@ -436,12 +435,7 @@ func TestWorkloads(t *testing.T) {
 	node := newTestNode(t)
 	cfg := loadWorkloadConfig(t)
 
-	forEachWorkload(t, cfg, func(t *testing.T, tc workload) {
-		reg := registry.Start(t)
-		source := fmt.Sprintf("%s/%s:latest", cfg.sourceRegistry, tc.name)
-		target := reg.Ref("workloads/"+tc.name, "nydus")
-		convertWorkload(t, source, target, cfg.retries)
-
+	forEachWorkload(t, cfg, "workloads", "nydus", nil, func(t *testing.T, tc workload, reg *registry.Registry, target string) string {
 		pulled := node.pullImage(t, target)
 		t.Cleanup(func() {
 			_ = node.client.ImageService().Delete(node.ctx, target, images.SynchronousDelete())
@@ -471,7 +465,6 @@ func TestWorkloads(t *testing.T) {
 		}
 
 		out := node.runWorkload(t, pulled, tc, cfg.timeout)
-		assert.Contains(t, out, tc.contains)
 		blobGets := reg.Faults.Count(func(r registry.Request) bool {
 			if r.Method != http.MethodGet {
 				return false
@@ -490,6 +483,7 @@ func TestWorkloads(t *testing.T) {
 		}
 
 		assert.True(t, blobGets > 0 || cached)
+		return out
 	})
 
 	if t.Failed() {
@@ -508,30 +502,20 @@ func TestEROFSWorkloads(t *testing.T) {
 	mount.MustHaveEROFS(t, fixture.Layout{Args: []string{"--compressor", "erofs-lz4"}})
 	env.MustHaveFilesystem(t, "overlay")
 
-	runcBin := os.Getenv("NYDUS_E2E_RUNC")
-	if runcBin == "" {
-		runcBin = env.LookPath(t, "runc")
-	}
-
+	runcBin := runcBinary(t)
 	cfg := loadWorkloadConfig(t)
 	convertArgs := []string{
 		"--compressor", "erofs-lz4",
 		"--erofs-data-alignment", strconv.Itoa(erofsWorkloadDataAlignment),
 	}
 
-	forEachWorkload(t, cfg, func(t *testing.T, tc workload) {
-		reg := registry.Start(t)
-		source := fmt.Sprintf("%s/%s:latest", cfg.sourceRegistry, tc.name)
-		target := reg.Ref("erofs-workloads/"+tc.name, "erofs")
-		convertWorkload(t, source, target, cfg.retries, convertArgs...)
-
+	forEachWorkload(t, cfg, "erofs-workloads", "erofs", convertArgs, func(t *testing.T, tc workload, _ *registry.Registry, target string) string {
 		bootstrap, blobDir, imgCfg := pullNativeWorkloadImage(t, target)
 		lower := filepath.Join(t.TempDir(), "lower")
 		mount.EROFS(t, lower, bootstrap, mount.DeviceFiles(t, bootstrap, blobDir, ""))
 		merged := mount.Overlay(t, lower)
 
-		out := runEROFSWorkload(t, runcBin, merged, imgCfg, tc, cfg.timeout)
-		assert.Contains(t, out, tc.contains)
+		return runEROFSWorkload(t, runcBin, merged, imgCfg, tc, cfg.timeout)
 	})
 }
 
@@ -554,7 +538,7 @@ func loadWorkloadConfig(t *testing.T) workloadConfig {
 	return cfg
 }
 
-func forEachWorkload(t *testing.T, cfg workloadConfig, run func(t *testing.T, tc workload)) {
+func forEachWorkload(t *testing.T, cfg workloadConfig, repoPrefix, tag string, convertArgs []string, run func(t *testing.T, tc workload, reg *registry.Registry, target string) string) {
 	t.Helper()
 	sem := make(chan struct{}, cfg.concurrency)
 	total := len(workloadCases)
@@ -575,7 +559,13 @@ func forEachWorkload(t *testing.T, cfg workloadConfig, run func(t *testing.T, tc
 						processed.Add(1), total, succeeded.Load())
 				}()
 
-				run(t, tc)
+				reg := registry.Start(t)
+				source := fmt.Sprintf("%s/%s:latest", cfg.sourceRegistry, tc.name)
+				target := reg.Ref(repoPrefix+"/"+tc.name, tag)
+				convertWorkload(t, source, target, cfg.retries, convertArgs...)
+
+				out := run(t, tc, reg, target)
+				assert.Contains(t, out, tc.contains)
 			})
 		}
 	})
@@ -626,46 +616,20 @@ func convertWorkload(t *testing.T, source, target string, retries int, extraArgs
 			"--target-plain-http",
 			"--target-insecure",
 		}, extraArgs...)
-		cmd := exec.Command(nydusify, args...)
-		out, err := cmd.CombinedOutput()
+		out, err := env.Command(t, nydusify, args...).CombinedOutput()
 		_ = os.RemoveAll(workDir)
 		if err == nil {
 			return
 		}
 
 		t.Logf("[convert %s] attempt %d/%d failed: %v\n%s", source, attempt, attempts, err, out)
-		if attempt == attempts || !isTransientConvertError(out) {
+		if attempt == attempts || !registry.IsTransientError(out) {
 			assert.NoError(t, err)
 			t.FailNow()
 		}
 
 		time.Sleep(time.Duration(attempt) * 10 * time.Second)
 	}
-}
-
-func isTransientConvertError(output []byte) bool {
-	text := strings.ToLower(string(output))
-	for _, marker := range []string{
-		"internal server error",
-		"502 bad gateway",
-		"503 service unavailable",
-		"504 gateway timeout",
-		"too many requests",
-		"toomanyrequests",
-		"connection reset by peer",
-		"connection refused",
-		"unexpected eof",
-		"i/o timeout",
-		"tls handshake timeout",
-		"timeout awaiting response headers",
-		"no such host",
-	} {
-		if strings.Contains(text, marker) {
-			return true
-		}
-	}
-
-	return false
 }
 
 func pullNativeWorkloadImage(t *testing.T, target string) (string, string, *v1.ConfigFile) {
