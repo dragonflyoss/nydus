@@ -136,6 +136,10 @@ func convertCommand() *cli.Command {
 				Name:  "chunk-size",
 				Usage: "chunk size in bytes (power of two, >=4KiB; default 2MiB): the largest chunk a file is cut into; ignored for erofs-lz4 and erofs-zstd",
 			},
+			&cli.UintFlag{
+				Name:  "erofs-data-alignment",
+				Usage: "with an erofs-* compressor, align files of at least this size in bytes (power of two multiple of 4KiB, e.g. 2097152 for 2MiB); 0 packs files back to back",
+			},
 			&cli.StringFlag{
 				Name:  "compressor",
 				Usage: "OCI to nydus: none, zstd or lz4 (chunk-based layouts served on demand), erofs-none, erofs-lz4 or erofs-zstd (native EROFS layers without blob meta). nydus to OCI: oci-gzip, oci-zstd or oci-tar",
@@ -298,6 +302,9 @@ func runConvert(c *cli.Context) error {
 	}
 	if uint64(c.Uint("chunk-size")) > uint64(^uint32(0)) {
 		return errors.New("chunk-size must fit uint32")
+	}
+	if uint64(c.Uint("erofs-data-alignment")) > uint64(^uint32(0)) {
+		return errors.New("erofs-data-alignment must fit uint32")
 	}
 
 	// Detect whether --source is a local directory (instead of an OCI image
@@ -467,15 +474,16 @@ func runConvert(c *cli.Context) error {
 
 		logrus.Infof("converting %d sources to nydus format", len(srcs))
 		newDesc, err = pipeline.ConvertMultiSource(ctx, provider.ContentStore(), pipeline.MultiSourceOption{
-			BuilderPath:       c.String("builder"),
-			WorkDir:           scratchDir,
-			ChunkSize:         uint32(c.Uint("chunk-size")),
-			Compressor:        compressor,
-			LogLevel:          c.String("log-level"),
-			Platform:          platform,
-			Sources:           srcs,
-			AppendInBootstrap: appendFiles,
-			Annotations:       manifestAnnotations,
+			BuilderPath:        c.String("builder"),
+			WorkDir:            scratchDir,
+			ChunkSize:          uint32(c.Uint("chunk-size")),
+			EROFSDataAlignment: uint32(c.Uint("erofs-data-alignment")),
+			Compressor:         compressor,
+			LogLevel:           c.String("log-level"),
+			Platform:           platform,
+			Sources:            srcs,
+			AppendInBootstrap:  appendFiles,
+			Annotations:        manifestAnnotations,
 		})
 		if err != nil {
 			return errors.Wrap(err, "convert multiple sources")
@@ -484,15 +492,16 @@ func runConvert(c *cli.Context) error {
 		source := sources[0]
 		logrus.Infof("converting local directory %s to nydus format", source)
 		newDesc, err = pipeline.ConvertLocalDir(ctx, provider.ContentStore(), pipeline.LocalDirOption{
-			BuilderPath:       c.String("builder"),
-			WorkDir:           scratchDir,
-			ChunkSize:         uint32(c.Uint("chunk-size")),
-			Compressor:        compressor,
-			LogLevel:          c.String("log-level"),
-			SourceDir:         source,
-			AppendInBootstrap: appendFiles,
-			Annotations:       manifestAnnotations,
-			Platform:          platform,
+			BuilderPath:        c.String("builder"),
+			WorkDir:            scratchDir,
+			ChunkSize:          uint32(c.Uint("chunk-size")),
+			EROFSDataAlignment: uint32(c.Uint("erofs-data-alignment")),
+			Compressor:         compressor,
+			LogLevel:           c.String("log-level"),
+			SourceDir:          source,
+			AppendInBootstrap:  appendFiles,
+			Annotations:        manifestAnnotations,
+			Platform:           platform,
 		})
 		if err != nil {
 			return errors.Wrap(err, "convert local directory")
@@ -514,13 +523,14 @@ func runConvert(c *cli.Context) error {
 		pushCtx, cancelPush := context.WithCancel(ctx)
 		defer cancelPush()
 		newDesc, err = pipeline.Convert(ctx, provider.ContentStore(), srcDesc, pipeline.Option{
-			BuilderPath: c.String("builder"),
-			WorkDir:     scratchDir,
-			ChunkSize:   uint32(c.Uint("chunk-size")),
-			Compressor:  c.String("compressor"),
-			LogLevel:    c.String("log-level"),
-			PlatformMC:  platformMC,
-			Annotations: manifestAnnotations,
+			BuilderPath:        c.String("builder"),
+			WorkDir:            scratchDir,
+			ChunkSize:          uint32(c.Uint("chunk-size")),
+			EROFSDataAlignment: uint32(c.Uint("erofs-data-alignment")),
+			Compressor:         c.String("compressor"),
+			LogLevel:           c.String("log-level"),
+			PlatformMC:         platformMC,
+			Annotations:        manifestAnnotations,
 			OnBlobConverted: func(desc ocispec.Descriptor) {
 				eagerPush.Go(func() error {
 					if err := provider.PushBlob(pushCtx, desc, target); err != nil && pushCtx.Err() == nil {

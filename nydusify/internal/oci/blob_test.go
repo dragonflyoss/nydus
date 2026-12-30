@@ -48,6 +48,7 @@ var (
 		Digest:      digest.FromString("old config"),
 		Size:        10,
 		Annotations: map[string]string{"kept": "annotation"},
+		Data:        []byte(`{"stale":"embedded-data"}`),
 	}
 
 	mockBootstrapData = bytes.Repeat([]byte("bootstrap"), 1024)

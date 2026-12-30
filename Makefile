@@ -165,6 +165,11 @@ e2e-snapshotter: build-ci build-nydusify build-snapshotter
 	$(MAKE) e2e-run E2E_PKG=./snapshotter/...
 .PHONY: e2e-snapshotter
 
+e2e-workloads: FEATURES = cli,fuse
+e2e-workloads: build-ci build-nydusify build-snapshotter
+	$(MAKE) e2e-run E2E_PKG=./snapshotter/... E2E_TAGS=manual E2E_RUN='^TestWorkloads$$$$' E2E_TIMEOUT=80m
+.PHONY: e2e-workloads
+
 e2e-compatibility: FEATURES = $(E2E_FEATURES)
 e2e-compatibility: build-ci build-nydusify
 	mkdir -p $(BASELINE_DIR)

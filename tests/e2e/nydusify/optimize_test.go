@@ -102,7 +102,7 @@ func TestOptimize(t *testing.T) {
 	if !assert.NoError(t, err) {
 		t.FailNow()
 	}
-	if !assert.Contains(t, manifest.Layers[1].Annotations, nydusOptimizedAnnotation) {
+	if !assert.Contains(t, manifest.Layers[1].Annotations, registry.LayerAnnotationNydusBlobOptimized) {
 		t.FailNow()
 	}
 

@@ -50,7 +50,6 @@ import (
 
 const (
 	snapshotterPlugin = "nydus"
-	labelNydusBlob    = "containerd.io/snapshot/nydus-blob"
 	labelPrefetch     = "containerd.io/snapshot/nydus-prefetch"
 	busyboxPath       = "/bin/busybox"
 	systemdUnitDir    = "/run/systemd/system"
@@ -156,10 +155,7 @@ func newTestNode(t *testing.T, opts ...func(*testNode)) *testNode {
 		env.Skipf(t, "NYDUS_E2E_CONTAINERD is not set")
 	}
 
-	runcBin := os.Getenv("NYDUS_E2E_RUNC")
-	if runcBin == "" {
-		runcBin = env.LookPath(t, "runc")
-	}
+	runcBin := runcBinary(t)
 
 	id := fmt.Sprintf("%08x", rand.Uint32())
 	cgroupParent := "system-nyduse2e" + id + ".slice"
@@ -745,4 +741,13 @@ func (i testImage) assertFiles(t *testing.T, c *testContainer) {
 	}
 
 	assert.Equal(t, i.files, got)
+}
+
+func runcBinary(t *testing.T) string {
+	t.Helper()
+	if bin := os.Getenv("NYDUS_E2E_RUNC"); bin != "" {
+		return bin
+	}
+
+	return env.LookPath(t, "runc")
 }

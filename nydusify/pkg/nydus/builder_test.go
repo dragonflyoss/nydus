@@ -79,6 +79,15 @@ func TestBuildOption_args(t *testing.T) {
 			},
 		},
 		{
+			name: "erofs-lz4 layout with data alignment",
+			opt:  BuildOption{SourceDir: "source", BlobPath: "blob", Compressor: "erofs-lz4", EROFSDataAlignment: 2 << 20, SourceType: "tar"},
+			expect: func(t *testing.T, args []string, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.Equal([]string{"build", "source", "--source-type", "tar", "--blob", "blob", "--chunk-size", strconv.Itoa(DefaultChunkSize), "--compressor", "erofs-lz4", "--log-level", DefaultLogLevel, "--erofs-data-alignment", "2097152"}, args)
+			},
+		},
+		{
 			name: "erofs-zstd layout from tar",
 			opt:  BuildOption{SourceDir: "source", BlobPath: "blob", Compressor: "erofs-zstd", SourceType: "tar"},
 			expect: func(t *testing.T, args []string, err error) {

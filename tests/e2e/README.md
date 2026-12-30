@@ -136,8 +136,10 @@ requests by itself; nothing is called from `ci.yml`.
 - Scheduled: the experimental transports and continuous ten-minute fuzz runs
   per target run on schedule. UFFD additionally repeats each real-fault
   copy/zeropage/zerocopy case 34 times. Dragonfly has its own daily schedule.
-- Nightly E2E: the one-hour local/remote shared-cache soak and the huge
-  sparse tar corpus run on schedule.
+- Nightly E2E: the one-hour local/remote shared-cache soak, the huge
+  sparse tar corpus, and the 50-image real workload runtime sweep
+  (`make e2e-workloads`, covering both FUSE via `nydus-snapshotter` and
+  kernel EROFS `erofs-lz4` with 2MiB data alignment) run on schedule.
 - Weekly: Benchmark runs the cold-start benchmark and keeps `bench.txt` as
   an artifact; E2E Test With Image Conversion runs
   the nydusify convert/check sweep over popular images and can also be
@@ -299,8 +301,8 @@ Test kinds follow Go's conventions rather than directories: fuzz targets
 `tar/fuzz_test.go`), benchmarks (`BenchmarkXxx`) run only under `-bench`, and
 opt-in heavy tests carry `//go:build manual` in the package they test:
 `tar/huge_test.go` (`make e2e-hugetar`), `nydusify/public_images_test.go`
-(`make e2e-convert`) and `nydusify/huge_image_test.go` (`make e2e-hugeimage`,
-run by hand only).
+(`make e2e-convert`), `nydusify/huge_image_test.go` (`make e2e-hugeimage`,
+run by hand only) and `snapshotter/workloads_test.go` (`make e2e-workloads`).
 
 ## Conventions
 
@@ -444,7 +446,7 @@ Prefetch and reads overlap during startup; the remote baseline is sampled
 only after prefetch completion and the warmup period, avoiding false FD/RSS
 growth from a late-initializing HTTP pool.
 
-Nightly E2E Test runs the full `make e2e-soak` on schedule:
+E2E Test Nightly runs the full `make e2e-soak` on schedule:
 default 1h and 120 cycles for local/remote and FUSE/fileio. The PR soak is
 deliberately bounded. Set the `NYDUS_E2E_SOAK_*` variables to run other
 settings locally:

@@ -199,12 +199,12 @@ func TestConvertDuplicateAndZeroDataLayersPipeline(t *testing.T) {
 			const wantLogicalLayers = 5
 			require.Len(manifest.Layers, wantLogicalLayers+1)
 			for _, desc := range manifest.Layers[:wantLogicalLayers] {
-				assert.Equal(nydusBlobMediaType, string(desc.MediaType))
-				assert.Contains(desc.Annotations, nydusBlobAnnotation)
+				assert.Equal(registry.MediaTypeNydusBlob, string(desc.MediaType))
+				assert.Contains(desc.Annotations, registry.LayerAnnotationNydusBlob)
 			}
 			assert.Equal(manifest.Layers[0].Digest, manifest.Layers[4].Digest)
 			assert.NotEqual(manifest.Layers[0].Digest, manifest.Layers[3].Digest)
-			assert.Contains(manifest.Layers[wantLogicalLayers].Annotations, nydusBootstrapAnnotation)
+			assert.Contains(manifest.Layers[wantLogicalLayers].Annotations, registry.LayerAnnotationNydusBootstrap)
 
 			layers, err := remoteImg.Layers()
 			require.NoError(err)
@@ -233,7 +233,7 @@ func TestConvertDuplicateAndZeroDataLayersPipeline(t *testing.T) {
 			entries, bootDiffID := inspectBootstrapTar(t, remoteImg)
 			assert.Equal(bootDiffID.String(), manifest.Layers[wantLogicalLayers].Annotations["containerd.io/uncompressed"])
 			assert.Equal(bootDiffID, targetCfg.RootFS.DiffIDs[wantLogicalLayers])
-			assert.Contains(entries, bootstrapInLayer)
+			assert.Contains(entries, registry.BootstrapFileNameInLayer)
 
 			sidecarCount := 0
 			for name := range entries {

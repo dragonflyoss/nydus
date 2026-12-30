@@ -15,6 +15,7 @@ linters:
     misspell:
       ignore-rules:
         - hardlinked
+        - mosquitto
     testifylint:
       disable:
         - float-compare

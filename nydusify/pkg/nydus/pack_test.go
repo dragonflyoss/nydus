@@ -180,24 +180,26 @@ func TestBuildBlob(t *testing.T) {
 			expect: func(t *testing.T, ctx context.Context, source, workDir string) {
 				assert := assert.New(t)
 				builder := builderPath(t)
-				var blob bytes.Buffer
-				if err := BuildBlob(ctx, &blob, source, PackOption{BuilderPath: builder, WorkDir: workDir, Compressor: "erofs-lz4"}); err != nil {
-					t.Fatal(err)
-				}
+				for _, alignment := range []uint32{0, 2 << 20} {
+					var blob bytes.Buffer
+					if err := BuildBlob(ctx, &blob, source, PackOption{BuilderPath: builder, WorkDir: workDir, Compressor: "erofs-lz4", EROFSDataAlignment: alignment}); err != nil {
+						t.Fatal(err)
+					}
 
-				blobPath := filepath.Join(t.TempDir(), digest.FromBytes(blob.Bytes()).Encoded())
-				if err := os.WriteFile(blobPath, blob.Bytes(), 0o600); err != nil {
-					t.Fatal(err)
-				}
+					blobPath := filepath.Join(t.TempDir(), digest.FromBytes(blob.Bytes()).Encoded())
+					if err := os.WriteFile(blobPath, blob.Bytes(), 0o600); err != nil {
+						t.Fatal(err)
+					}
 
-				var exported bytes.Buffer
-				if err := RunNydusExport(ctx, ExportOption{BuilderPath: builder, BlobPath: blobPath}, &exported); err != nil {
-					t.Fatal(err)
-				}
+					var exported bytes.Buffer
+					if err := RunNydusExport(ctx, ExportOption{BuilderPath: builder, BlobPath: blobPath}, &exported); err != nil {
+						t.Fatal(err)
+					}
 
-				footer := blob.Bytes()[blob.Len()-NydusBlobFooterSize:]
-				assert.Equal([]byte("lower payload"), mockUntar(t, exported.Bytes())["lower"])
-				assert.Positive(binary.LittleEndian.Uint64(footer[bootstrapOffsetField:]))
+					footer := blob.Bytes()[blob.Len()-NydusBlobFooterSize:]
+					assert.Equal([]byte("lower payload"), mockUntar(t, exported.Bytes())["lower"])
+					assert.Positive(binary.LittleEndian.Uint64(footer[bootstrapOffsetField:]))
+				}
 			},
 		},
 		{

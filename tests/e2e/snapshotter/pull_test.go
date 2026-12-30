@@ -48,7 +48,7 @@ func TestNydusImage(t *testing.T) {
 			return r.Method == http.MethodGet && strings.HasSuffix(r.Path, "/blobs/"+layer.Digest.String())
 		})
 		_, err := node.client.ContentStore().Info(node.ctx, layer.Digest)
-		if layer.Annotations[labelNydusBlob] == "true" {
+		if layer.Annotations[registry.LayerAnnotationNydusBlob] == "true" {
 			blobCount++
 			assert.True(t, errdefs.IsNotFound(err))
 			assert.Zero(t, gets)
