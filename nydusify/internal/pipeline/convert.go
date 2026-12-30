@@ -31,8 +31,8 @@ type Option struct {
 	OnBlobConverted func(desc ocispec.Descriptor)
 	// ChunkSize is the file chunk size in bytes.
 	ChunkSize uint32
-	// ErofsDataAlignment is the file data alignment in bytes for erofs-* compressors.
-	ErofsDataAlignment uint32
+	// EROFSDataAlignment is the file data alignment in bytes for erofs-* compressors.
+	EROFSDataAlignment uint32
 	// Compressor selects the builder's chunk-based or native-z data layout.
 	Compressor string
 	// LogLevel is the log level forwarded to the `nydus` subprocesses
@@ -63,7 +63,7 @@ func Convert(ctx context.Context, cs content.Store, srcDesc ocispec.Descriptor, 
 		BuilderPath:        opt.BuilderPath,
 		WorkDir:            opt.WorkDir,
 		ChunkSize:          opt.ChunkSize,
-		ErofsDataAlignment: opt.ErofsDataAlignment,
+		EROFSDataAlignment: opt.EROFSDataAlignment,
 		Compressor:         opt.Compressor,
 		LogLevel:           opt.LogLevel,
 	})

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -17,6 +16,7 @@ import (
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fixture"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/fstest"
 	"github.com/dragonflyoss/nydus/tests/e2e/util/mount"
+	"github.com/dragonflyoss/nydus/tests/e2e/util/registry"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -60,72 +60,8 @@ func (r ref) image(t testing.TB) v1.Image {
 
 func (r ref) pull(t testing.TB, want []fstest.Entry) fixture.Image {
 	t.Helper()
-	remoteImg := r.image(t)
-	manifest, err := remoteImg.Manifest()
-	if !assert.NoError(t, err) {
-		t.FailNow()
-	}
-	if !assert.GreaterOrEqual(t, len(manifest.Layers), 2) {
-		t.FailNow()
-	}
-
-	dir := env.WorkDir(t)
-
-	img := fixture.Image{
-		Name:      string(r),
-		Bootstrap: filepath.Join(dir, "image.boot"),
-		BlobDir:   filepath.Join(dir, "blobs"),
-		Want:      want,
-	}
-
-	if !assert.NoError(t, os.MkdirAll(img.BlobDir, 0o755)) {
-		t.FailNow()
-	}
-
-	last := len(manifest.Layers) - 1
-	layers := 0
-
-	for i, desc := range manifest.Layers {
-		if i == last {
-			assert.Contains(t, desc.Annotations, nydusBootstrapAnnotation)
-			entries := bootstrapEntries(t, remoteImg)
-			if !assert.Contains(t, entries, bootstrapInLayer) {
-				t.FailNow()
-			}
-			if !assert.NoError(t, os.WriteFile(img.Bootstrap, entries[bootstrapInLayer], 0o644)) {
-				t.FailNow()
-			}
-
-			continue
-		}
-
-		if !assert.Equal(t, nydusBlobMediaType, string(desc.MediaType)) {
-			t.FailNow()
-		}
-		if !assert.Contains(t, desc.Annotations, nydusBlobAnnotation) {
-			t.FailNow()
-		}
-
-		if _, ok := desc.Annotations[nydusOptimizedAnnotation]; !ok {
-			layers++
-		}
-
-		layer, err := remoteImg.LayerByDigest(desc.Digest)
-		if !assert.NoError(t, err) {
-			t.FailNow()
-		}
-
-		rc, err := layer.Compressed()
-		if !assert.NoError(t, err) {
-			t.FailNow()
-		}
-
-		blob := filepath.Join(img.BlobDir, desc.Digest.Hex)
-		writeFile(t, rc, blob)
-		img.Blobs = append(img.Blobs, blob)
-	}
-
-	img.Merged = layers > 1
+	img, _ := registry.PullNydus(t, string(r))
+	img.Want = want
 
 	return img
 }
@@ -190,19 +126,6 @@ func inspectBootstrapTar(t testing.TB, img v1.Image) (map[string][]byte, v1.Hash
 	}
 
 	return entries, v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(h.Sum(nil))}
-}
-
-func writeFile(t testing.TB, r io.ReadCloser, dst string) {
-	t.Helper()
-	defer func() { _ = r.Close() }()
-	f, err := os.Create(dst)
-	if !assert.NoError(t, err) {
-		t.FailNow()
-	}
-
-	_, err = io.Copy(f, r)
-	assert.NoError(t, err)
-	assert.NoError(t, f.Close())
 }
 
 func (r ref) mount(t testing.TB, prefetch bool) (*mount.Daemon, string, *mount.API) {

@@ -48,6 +48,7 @@ var (
 		Digest:      digest.FromString("old config"),
 		Size:        10,
 		Annotations: map[string]string{"kept": "annotation"},
+		Data:        []byte(`{"stale":"embedded-data"}`),
 	}
 
 	mockBootstrapData = bytes.Repeat([]byte("bootstrap"), 1024)
@@ -482,10 +483,8 @@ func TestWriteJSON(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			oldDesc := mockOldDesc
-			oldDesc.Data = []byte(`{"stale":"embedded-data"}`)
 			cs := &mockContentStore{Store: mockLabeledStore(t), phase: tc.phase, err: errors.New("content store " + tc.phase)}
-			desc, err := oci.WriteJSON(context.Background(), cs, tc.value, oldDesc, map[string]string{"gc": "label"})
+			desc, err := oci.WriteJSON(context.Background(), cs, tc.value, mockOldDesc, map[string]string{"gc": "label"})
 
 			tc.expect(t, cs, desc, err)
 		})

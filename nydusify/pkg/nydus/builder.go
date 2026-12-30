@@ -44,9 +44,9 @@ type BuildOption struct {
 	BlobPath string
 	// ChunkSize is the file chunk size in bytes; zero selects the default.
 	ChunkSize uint32
-	// ErofsDataAlignment is the alignment in bytes for files of at least this
+	// EROFSDataAlignment is the alignment in bytes for files of at least this
 	// size under an erofs-* compressor; zero disables alignment.
-	ErofsDataAlignment uint32
+	EROFSDataAlignment uint32
 	// Compressor selects a supported data layout/algorithm; zero values default to zstd.
 	Compressor string
 	// LogLevel is the log level passed to `nydus build` (trace/debug/info/warn/
@@ -124,8 +124,8 @@ func (opt BuildOption) args() ([]string, error) {
 		"--compressor", defaults.Compressor,
 		"--log-level", cmp.Or(opt.LogLevel, DefaultLogLevel),
 	}
-	if opt.ErofsDataAlignment > 0 {
-		args = append(args, "--erofs-data-alignment", strconv.FormatUint(uint64(opt.ErofsDataAlignment), 10))
+	if opt.EROFSDataAlignment > 0 {
+		args = append(args, "--erofs-data-alignment", strconv.FormatUint(uint64(opt.EROFSDataAlignment), 10))
 	}
 	for _, excl := range opt.Excludes {
 		args = append(args, "--exclude", excl)

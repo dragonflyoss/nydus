@@ -369,10 +369,6 @@ run by hand only) and `snapshotter/workloads_test.go` (`make e2e-workloads`).
 | `NYDUS_E2E_CONVERT_CONCURRENCY` | Images converted at once (default 5). |
 | `NYDUS_E2E_CONVERT_RETRIES` | Retries of a transient registry failure (default 5). |
 | `NYDUS_E2E_CONVERT_RETRY_INTERVAL` | Base delay between retries (default 30s). |
-| `NYDUS_E2E_WORKLOAD_REGISTRY` | Source registry prefix for `TestWorkloads` and `TestEROFSWorkloads` (default `ghcr.io/dragonflyoss/nydus`). |
-| `NYDUS_E2E_WORKLOAD_CONCURRENCY` | Real workload images converted and run concurrently (default 5). |
-| `NYDUS_E2E_WORKLOAD_RETRIES` | Retries of transient registry failures when converting workloads (default 3). |
-| `NYDUS_E2E_WORKLOAD_TIMEOUT` | Per-workload container execution timeout (default 3m). |
 | `NYDUS_E2E_HUGE_IMAGE_GIB` | Size of the image `TestHugeImage` generates, in GiB (default 100). |
 | `NYDUS_E2E_HUGE_IMAGE_DENSITY` | Percentage of that image holding data rather than zeros (default 100). Checking against the source and reading a chunk-based mount each need that much scratch disk. |
 | `NYDUS_E2E_HUGE_IMAGE_COMPRESSORS` | Space-separated compressors to convert to (default `zstd erofs-lz4`). |

@@ -80,7 +80,7 @@ func TestBuildOption_args(t *testing.T) {
 		},
 		{
 			name: "erofs-lz4 layout with data alignment",
-			opt:  BuildOption{SourceDir: "source", BlobPath: "blob", Compressor: "erofs-lz4", ErofsDataAlignment: 2 << 20, SourceType: "tar"},
+			opt:  BuildOption{SourceDir: "source", BlobPath: "blob", Compressor: "erofs-lz4", EROFSDataAlignment: 2 << 20, SourceType: "tar"},
 			expect: func(t *testing.T, args []string, err error) {
 				assert := assert.New(t)
 				assert.NoError(err)

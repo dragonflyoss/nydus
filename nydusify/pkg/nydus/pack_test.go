@@ -182,7 +182,7 @@ func TestBuildBlob(t *testing.T) {
 				builder := builderPath(t)
 				for _, alignment := range []uint32{0, 2 << 20} {
 					var blob bytes.Buffer
-					if err := BuildBlob(ctx, &blob, source, PackOption{BuilderPath: builder, WorkDir: workDir, Compressor: "erofs-lz4", ErofsDataAlignment: alignment}); err != nil {
+					if err := BuildBlob(ctx, &blob, source, PackOption{BuilderPath: builder, WorkDir: workDir, Compressor: "erofs-lz4", EROFSDataAlignment: alignment}); err != nil {
 						t.Fatal(err)
 					}
 
