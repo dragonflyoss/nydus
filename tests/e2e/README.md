@@ -137,7 +137,7 @@ requests by itself; nothing is called from `ci.yml`.
   per target run on schedule. UFFD additionally repeats each real-fault
   copy/zeropage/zerocopy case 34 times. Dragonfly has its own daily schedule.
 - Nightly E2E: the one-hour local/remote shared-cache soak, the huge
-  sparse tar corpus, and the 25-image real workload runtime sweep
+  sparse tar corpus, and the 50-image real workload runtime sweep
   (`make e2e-workloads`, covering both FUSE via `nydus-snapshotter` and
   kernel EROFS `erofs-lz4` with 2MiB data alignment) run on schedule.
 - Weekly: Benchmark runs the cold-start benchmark and keeps `bench.txt` as

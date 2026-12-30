@@ -428,6 +428,218 @@ g++ -O2 /tmp/main.cpp -o /tmp/main && /tmp/main`},
 		args:     []string{"/bin/sh", "-eu", "-c", `test -L /bin && rpm -q bash glibc >/dev/null && ! (rpm -V bash glibc | grep -v '^missing') && echo rockylinux-ok > /etc/nydus-workload && cat /etc/nydus-workload`},
 		contains: "rockylinux-ok",
 	},
+	{
+		name:     "elixir",
+		args:     []string{"elixir", "-e", `File.write!("/tmp/ex.txt", :crypto.hash(:sha256, "nydus") |> Base.encode16(case: :lower)); if byte_size(File.read!("/tmp/ex.txt")) != 64, do: System.halt(1); IO.puts("elixir-ok")`},
+		contains: "elixir-ok",
+	},
+	{
+		name:     "erlang",
+		args:     []string{"erl", "-noshell", "-eval", `ok = file:write_file("/tmp/erl.txt", <<"erlang-ok">>), {ok, B} = file:read_file("/tmp/erl.txt"), io:format("~s~n", [B]), init:stop().`},
+		contains: "erlang-ok",
+	},
+	{
+		name:     "julia",
+		args:     []string{"julia", "-e", `using SHA; write("/tmp/jl.txt", bytes2hex(sha256("nydus"))); @assert length(read("/tmp/jl.txt", String)) == 64; println("julia-ok")`},
+		contains: "julia-ok",
+	},
+	{
+		name: "swift",
+		args: []string{"sh", "-eu", "-c", `cat <<'EOF' > /tmp/main.swift
+import Foundation
+try "swift-ok".write(toFile: "/tmp/sw.txt", atomically: true, encoding: .utf8)
+print(try String(contentsOfFile: "/tmp/sw.txt", encoding: .utf8))
+EOF
+swiftc /tmp/main.swift -o /tmp/main && /tmp/main`},
+		contains: "swift-ok",
+	},
+	{
+		name:     "pypy",
+		args:     []string{"pypy3", "-c", `import hashlib, sqlite3; con = sqlite3.connect("/tmp/p.db"); con.execute("CREATE TABLE t(v TEXT)"); con.execute("INSERT INTO t VALUES (?)", (hashlib.sha256(b"nydus").hexdigest(),)); assert len(con.execute("SELECT v FROM t").fetchone()[0]) == 64; print("pypy-ok")`},
+		contains: "pypy-ok",
+	},
+	{
+		name:     "groovy",
+		args:     []string{"groovy", "-e", `def f = new File("/tmp/gr.txt"); f.text = "groovy-ok"; println f.text`},
+		contains: "groovy-ok",
+	},
+	{
+		name:     "clojure",
+		args:     []string{"clojure", "-M", "-e", `(spit "/tmp/clj.txt" "clojure-ok") (println (slurp "/tmp/clj.txt"))`},
+		contains: "clojure-ok",
+	},
+	{
+		name: "mono",
+		args: []string{"sh", "-eu", "-c", `cat <<'EOF' > /tmp/Main.cs
+using System;
+using System.IO;
+class M {
+  static void Main() {
+    File.WriteAllText("/tmp/cs.txt", "mono-ok");
+    Console.WriteLine(File.ReadAllText("/tmp/cs.txt"));
+  }
+}
+EOF
+mcs /tmp/Main.cs -out:/tmp/main.exe && mono /tmp/main.exe`},
+		contains: "mono-ok",
+	},
+	{
+		name:     "composer",
+		args:     []string{"sh", "-eu", "-c", `composer --version >/dev/null && php -r 'file_put_contents("/tmp/c.txt", "composer-ok"); echo file_get_contents("/tmp/c.txt") . "\n";'`},
+		contains: "composer-ok",
+	},
+	{
+		name:     "ubuntu",
+		args:     []string{"sh", "-eu", "-c", `dpkg --verify && echo ubuntu-ok > /etc/nydus-workload && cat /etc/nydus-workload`},
+		contains: "ubuntu-ok",
+	},
+	{
+		name:     "fedora",
+		env:      []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
+		args:     []string{"/bin/sh", "-eu", "-c", `test -L /bin && rpm -q bash glibc >/dev/null && ! (rpm -V bash glibc | grep -v '^missing') && echo fedora-ok > /etc/nydus-workload && cat /etc/nydus-workload`},
+		contains: "fedora-ok",
+	},
+	{
+		name:     "almalinux",
+		env:      []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
+		args:     []string{"/bin/sh", "-eu", "-c", `test -L /bin && rpm -q bash glibc >/dev/null && ! (rpm -V bash glibc | grep -v '^missing') && echo almalinux-ok > /etc/nydus-workload && cat /etc/nydus-workload`},
+		contains: "almalinux-ok",
+	},
+	{
+		name:     "amazonlinux",
+		env:      []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
+		args:     []string{"/bin/sh", "-eu", "-c", `test -L /bin && rpm -q bash glibc >/dev/null && ! (rpm -V bash glibc | grep -v '^missing') && echo amazonlinux-ok > /etc/nydus-workload && cat /etc/nydus-workload`},
+		contains: "amazonlinux-ok",
+	},
+	{
+		name:     "archlinux",
+		env:      []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
+		args:     []string{"/bin/sh", "-eu", "-c", `test -L /bin && pacman -Q bash glibc >/dev/null && echo archlinux-ok > /etc/nydus-workload && cat /etc/nydus-workload`},
+		contains: "archlinux-ok",
+	},
+	{
+		name:     "buildpack-deps",
+		args:     []string{"sh", "-eu", "-c", `mkdir -p /tmp/repo && cd /tmp/repo && git init -q && git config user.email test@example.com && git config user.name test && echo buildpack-ok > data.txt && git add data.txt && git commit -qm init && git clone -q /tmp/repo /tmp/clone && cat /tmp/clone/data.txt`},
+		contains: "buildpack-ok",
+	},
+	{
+		name:     "busybox",
+		args:     []string{"/bin/sh", "-eu", "-c", `echo busybox-ok > /tmp/bb.txt && sha256sum /tmp/bb.txt >/dev/null && cat /tmp/bb.txt`},
+		contains: "busybox-ok",
+	},
+	{
+		name: "mysql",
+		args: []string{"sh", "-eu", "-c", `mkdir -p /tmp/my /tmp/myrun && chown -R mysql:mysql /tmp/my /tmp/myrun
+mysqld --initialize-insecure --user=mysql --datadir=/tmp/my >/tmp/my-init.log 2>&1 || { cat /tmp/my-init.log >&2; exit 1; }
+mysqld --user=mysql --datadir=/tmp/my --skip-networking --socket=/tmp/myrun/m.sock --pid-file=/tmp/myrun/m.pid >/tmp/my.log 2>&1 &
+pid=$!
+trap 'mysqladmin --socket=/tmp/myrun/m.sock shutdown >/dev/null 2>&1 || kill "$pid" 2>/dev/null || true' EXIT
+i=0
+while [ "$i" -lt 100 ]; do
+  if mysqladmin --socket=/tmp/myrun/m.sock ping >/dev/null 2>&1; then
+    break
+  fi
+  i=$((i + 1))
+  sleep 0.2
+done
+mysql --socket=/tmp/myrun/m.sock -Nse "CREATE DATABASE t; USE t; CREATE TABLE kv(v VARCHAR(32)); INSERT INTO kv VALUES ('mysql-ok'); SELECT v FROM kv;" || { cat /tmp/my.log >&2; exit 1; }`},
+		contains: "mysql-ok",
+	},
+	{
+		name:     "mongo",
+		needPort: true,
+		args: []string{"sh", "-eu", "-c", `mkdir -p /tmp/mg
+mongod --dbpath /tmp/mg --bind_ip 127.0.0.1 --port "${WORKLOAD_PORT}" --logpath /tmp/mg.log --fork >/dev/null
+trap 'mongod --dbpath /tmp/mg --shutdown >/dev/null 2>&1 || true' EXIT
+mongosh --quiet --host 127.0.0.1 --port "${WORKLOAD_PORT}" --eval 'db.t.insertOne({v:"mongo-ok"}); print(db.t.findOne().v)'`},
+		contains: "mongo-ok",
+	},
+	{
+		name:     "nats",
+		args:     []string{"/nats-server", "--version"},
+		contains: "nats-server:",
+	},
+	{
+		name:     "eclipse-mosquitto",
+		needPort: true,
+		args: []string{"sh", "-eu", "-c", `cat <<EOF > /tmp/m.conf
+listener ${WORKLOAD_PORT} 127.0.0.1
+allow_anonymous true
+EOF
+mosquitto -c /tmp/m.conf >/tmp/m.log 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+i=0
+while [ "$i" -lt 50 ]; do
+  if mosquitto_pub -h 127.0.0.1 -p "${WORKLOAD_PORT}" -t nydus/probe -m ok >/dev/null 2>&1; then
+    break
+  fi
+  i=$((i + 1))
+  sleep 0.1
+done
+mosquitto_sub -h 127.0.0.1 -p "${WORKLOAD_PORT}" -t nydus/test -C 1 > /tmp/sub.out &
+sub=$!
+sleep 0.2
+mosquitto_pub -h 127.0.0.1 -p "${WORKLOAD_PORT}" -t nydus/test -m mosquitto-ok
+wait "$sub"
+cat /tmp/sub.out`},
+		contains: "mosquitto-ok",
+	},
+	{
+		name:     "registry",
+		needPort: true,
+		args: []string{"sh", "-eu", "-c", `cat <<EOF > /tmp/reg.yml
+version: 0.1
+storage:
+  inmemory: {}
+http:
+  addr: 127.0.0.1:${WORKLOAD_PORT}
+EOF
+registry serve /tmp/reg.yml >/tmp/reg.log 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+i=0
+while [ "$i" -lt 50 ]; do
+  if wget -qO- "http://127.0.0.1:${WORKLOAD_PORT}/v2/" >/dev/null 2>&1; then
+    echo registry-ok
+    exit 0
+  fi
+  i=$((i + 1))
+  sleep 0.1
+done
+cat /tmp/reg.log >&2
+exit 1`},
+		contains: "registry-ok",
+	},
+	{
+		name: "varnish",
+		args: []string{"sh", "-eu", "-c", `cat <<'EOF' > /tmp/test.vcl
+vcl 4.1;
+backend default {
+  .host = "127.0.0.1";
+  .port = "8080";
+}
+EOF
+varnishd -V >/dev/null 2>&1
+varnishd -C -f /tmp/test.vcl >/dev/null
+echo varnish-ok`},
+		contains: "varnish-ok",
+	},
+	{
+		name:     "tomcat",
+		args:     []string{"catalina.sh", "version"},
+		contains: "Apache Tomcat",
+	},
+	{
+		name:     "flink",
+		args:     []string{"flink", "--version"},
+		contains: "Version:",
+	},
+	{
+		name:     "fluentd",
+		args:     []string{"sh", "-eu", "-c", `fluentd --version >/dev/null && ruby -e 'require "fluent/version"; puts "fluentd-ok-" + Fluent::VERSION'`},
+		contains: "fluentd-ok-",
+	},
 }
 
 func TestWorkloads(t *testing.T) {
