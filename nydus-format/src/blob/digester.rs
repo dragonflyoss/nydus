@@ -3,6 +3,7 @@
 
 use crate::error::{Error, Result};
 use std::fmt;
+use std::str::FromStr;
 
 /// The chunk digest algorithm a blob meta declares. `None` means the blob
 /// has no ChunkGroupDigestTable, so its chunks carry no integrity
@@ -36,6 +37,21 @@ impl BlobMetadataDigester {
     }
 }
 
+/// Parses a chunk group digester from its lowercase algorithm name.
+impl FromStr for BlobMetadataDigester {
+    type Err = Error;
+
+    /// Parses a chunk group digest algorithm name.
+    fn from_str(name: &str) -> Result<Self> {
+        match name {
+            "blake3" => Ok(Self::Blake3),
+            _ => Err(Error::InvalidParameter(format!(
+                "unsupported chunk group digester {name:?}; expected blake3"
+            ))),
+        }
+    }
+}
+
 /// Names the digester in the `build` and `check` summaries.
 impl fmt::Display for BlobMetadataDigester {
     /// The lowercase algorithm name.
@@ -51,8 +67,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn digester_formats_as_its_name() {
+    fn digester_names_round_trip() {
         assert_eq!(BlobMetadataDigester::Blake3.to_string(), "blake3");
+        assert_eq!(
+            "blake3".parse::<BlobMetadataDigester>().unwrap(),
+            BlobMetadataDigester::Blake3
+        );
+        for name in ["", "none", "sha256", "unknown"] {
+            assert!(name.parse::<BlobMetadataDigester>().is_err(), "{name}");
+        }
     }
 
     #[test]

@@ -266,7 +266,7 @@ func TestConvertAttestation(t *testing.T) {
 	}
 }
 
-func TestConvertArtifact(t *testing.T) {
+func TestPackArtifact(t *testing.T) {
 	t.Parallel()
 	mount.FUSE{}.Require(t)
 	writer := env.Writer(t)
@@ -279,7 +279,7 @@ func TestConvertArtifact(t *testing.T) {
 	parentBlob, _ := fixture.BuildInto(t, parentBlobs, parentBoot, src, layout)
 	parentRef, childRef := reg.Ref("artifact", "parent"), reg.Ref("artifact", "child")
 
-	nydusify(t, "convert", "--bootstrap", parentBoot, "--blob-dir", parentBlobs, "--target", parentRef,
+	nydusify(t, "pack", "--bootstrap", parentBoot, "--blob-dir", parentBlobs, "--target", parentRef,
 		"--manifest-annotation", "org.example.parent=inherited")
 
 	parent, err := ref(parentRef).image(t).Manifest()
@@ -300,7 +300,7 @@ func TestConvertArtifact(t *testing.T) {
 
 	before := reg.Faults.Count(parentBlobGet)
 
-	nydusify(t, "convert", "--bootstrap", childBoot, "--blob-dir", childDir, "--parent-image", parentRef,
+	nydusify(t, "pack", "--bootstrap", childBoot, "--blob-dir", childDir, "--parent-image", parentRef,
 		"--target", childRef, "--manifest-annotation", "org.example.child=new")
 
 	assert.Equal(t, before, reg.Faults.Count(parentBlobGet))
@@ -356,7 +356,7 @@ func TestConvertArtifact(t *testing.T) {
 	t.Run("CrossRepositoryParent", func(t *testing.T) {
 		crossRef := reg.Ref("other-artifact", "child")
 
-		nydusify(t, "convert", "--bootstrap", childBoot, "--blob-dir", childDir,
+		nydusify(t, "pack", "--bootstrap", childBoot, "--blob-dir", childDir,
 			"--parent-image", parentRef, "--target", crossRef)
 
 		cross, err := ref(crossRef).image(t).Manifest()
@@ -386,7 +386,7 @@ func TestConvertArtifact(t *testing.T) {
 
 		prunedRef := reg.Ref("artifact", "pruned")
 
-		nydusify(t, "convert", "--bootstrap", boot, "--blob", parentBlob, "--prune-blobs",
+		nydusify(t, "pack", "--bootstrap", boot, "--blob", parentBlob, "--prune-blobs",
 			"--output-bootstrap", boot, "--target", prunedRef)
 
 		published := ref(prunedRef).image(t)
@@ -453,7 +453,7 @@ func TestConvertArtifact(t *testing.T) {
 			target := reg.Ref(tc.repo, strings.ToLower(tc.name))
 			start := len(reg.Faults.Requests())
 
-			nydusify(t, "convert", "--bootstrap", boot, "--blob-dir", childDir, "--parent-image", parentRef,
+			nydusify(t, "pack", "--bootstrap", boot, "--blob-dir", childDir, "--parent-image", parentRef,
 				"--compact-max-blobs", tc.limit, "--output-bootstrap", export, "--target", target)
 
 			var parentReads []registry.Request
@@ -494,7 +494,7 @@ func TestConvertArtifact(t *testing.T) {
 		blocked := env.WorkDir(t)
 		target := reg.Ref("artifact", "export-failure")
 
-		out, err := tryNydusify(t, "convert", "--bootstrap", childBoot, "--blob-dir", childDir,
+		out, err := tryNydusify(t, "pack", "--bootstrap", childBoot, "--blob-dir", childDir,
 			"--parent-image", parentRef, "--output-bootstrap", blocked, "--target", target)
 
 		if !assert.Error(t, err) {
@@ -559,7 +559,7 @@ func TestConvertArtifact(t *testing.T) {
 			reg.Faults.Set(tc.faults...)
 			t.Cleanup(reg.Faults.Clear)
 
-			out, err := tryNydusify(t, "convert", "--bootstrap", childBoot, "--blob-dir", childDir,
+			out, err := tryNydusify(t, "pack", "--bootstrap", childBoot, "--blob-dir", childDir,
 				"--parent-image", parentRef, "--output-bootstrap", export, "--target", target)
 
 			if !assert.Error(t, err) {
@@ -578,7 +578,7 @@ func TestConvertArtifact(t *testing.T) {
 	}
 
 	t.Run("MissingParentBlob", func(t *testing.T) {
-		out, err := tryNydusify(t, "convert", "--bootstrap", childBoot, "--blob-dir", childDir,
+		out, err := tryNydusify(t, "pack", "--bootstrap", childBoot, "--blob-dir", childDir,
 			"--target", reg.Ref("artifact", "missing"))
 
 		if !assert.Error(t, err) {

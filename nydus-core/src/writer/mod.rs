@@ -1,9 +1,9 @@
 mod compact;
 mod staging_layout;
-pub use staging_layout::{EncodeOptions, StagingLayout};
 
 pub(crate) use compact::RepackBackend;
 pub use compact::RepackResult;
+pub use staging_layout::{PackOptions, StagingLayout};
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -53,6 +53,8 @@ struct FinishedUpperBlob {
     blob_metadata: BlobMetadata,
     blob_blocks: u64,
 }
+
+/// Configuration for an [`IncrementalWriter`].
 pub struct IncrementalWriterOptions {
     /// Directory where commit writes `image.boot` and, when needed, a
     /// digest-named upper blob with its `<digest>.blob.meta` sidecar. A
@@ -262,8 +264,8 @@ pub struct IncrementalWriter {
     output_dir: PathBuf,
     upper_blob_temp_path: Option<PathBuf>,
     compact_artifacts: Option<compact::CompactArtifacts>,
-    chunk_size: u32,
     staging_layout: Option<Arc<Mutex<staging_layout::StagingLayoutState>>>,
+    chunk_size: u32,
     chunk_group_min_size: u32,
     compressor: BlobMetadataCompressor,
     digester: Option<BlobMetadataDigester>,
@@ -370,8 +372,8 @@ impl IncrementalWriter {
             output_dir: options.output_dir,
             upper_blob_temp_path: None,
             compact_artifacts: None,
-            chunk_size: options.chunk_size,
             staging_layout: None,
+            chunk_size: options.chunk_size,
             chunk_group_min_size: options.chunk_group_min_size,
             compressor: options.compressor,
             digester: options.digester,
@@ -455,8 +457,8 @@ impl IncrementalWriter {
             upper_blob_temp_path: None,
             compact_artifacts: matches!(mode, ParentMode::Compact)
                 .then(compact::CompactArtifacts::default),
-            chunk_size: options.chunk_size,
             staging_layout: None,
+            chunk_size: options.chunk_size,
             chunk_group_min_size: options.chunk_group_min_size,
             compressor: options.compressor,
             digester: options.digester,
@@ -992,11 +994,13 @@ impl IncrementalWriter {
     // Publish only after all output bytes are ready. Renaming a new inode keeps
     // any open source reader's mmap valid during an in-place compact.
     fn save_bootstrap(&mut self, data: &[u8]) -> Result<()> {
-        self.save_bootstrap_file("image.boot", data, false)
+        self.save_bootstrap_file(StagingLayout::IMAGE_BOOTSTRAP, data)
     }
 
-    fn save_bootstrap_file(&mut self, name: &str, data: &[u8], sync: bool) -> Result<()> {
-        save_output_file(&self.output_dir, name, data, sync)?;
+    /// Atomically writes `data` to `name` inside `output_dir` without syncing
+    /// and retains any published compaction artifacts.
+    fn save_bootstrap_file(&mut self, name: &str, data: &[u8]) -> Result<()> {
+        save_output_file(&self.output_dir, name, data, OutputSync::None)?;
         if let Some(artifacts) = &mut self.compact_artifacts {
             artifacts.keep();
         }
@@ -1323,7 +1327,7 @@ impl IncrementalWriter {
             },
         )?;
         if let Some(staging_layout) = self.staging_layout.as_ref().cloned() {
-            blob_writer.set_cache_output(move |first_block, lengths, payload| {
+            blob_writer.set_staging_output(move |first_block, lengths, payload| {
                 let mut state = staging_layout.lock().map_err(|_| {
                     Error::Runtime("staging layout state lock poisoned".to_string())
                 })?;
@@ -1845,17 +1849,30 @@ fn finalize_digest_named_blob(
     Ok(full_blob_path)
 }
 
-fn save_output_file(output_dir: &Path, name: &str, data: &[u8], sync: bool) -> Result<()> {
+/// Controls whether an atomically published output file is synced before rename.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OutputSync {
+    /// Publish without calling `sync_all`.
+    None,
+
+    /// Call `sync_all` on the temporary file before renaming it into place.
+    Data,
+}
+
+/// Atomically writes `data` to `name` in `output_dir` via a sibling temp file.
+fn save_output_file(output_dir: &Path, name: &str, data: &[u8], sync: OutputSync) -> Result<()> {
     save_output_file_with(output_dir, name, sync, |file| {
         file.write_all(data).context("write temporary output")?;
         Ok(())
     })
 }
 
+/// Atomically publishes `name` in `output_dir` using `write` to populate a
+/// fresh temporary file, preserving permissions when replacing an existing file.
 fn save_output_file_with(
     output_dir: &Path,
     name: &str,
-    sync: bool,
+    sync: OutputSync,
     write: impl FnOnce(&mut File) -> Result<()>,
 ) -> Result<()> {
     let path = output_dir.join(name);
@@ -1872,7 +1889,7 @@ fn save_output_file_with(
             Err(err) => return Err(err.into()),
         }
         write(&mut file)?;
-        if sync {
+        if sync == OutputSync::Data {
             file.sync_all()?;
         }
         fs::rename(&temp_path, &path)
@@ -1885,6 +1902,7 @@ fn save_output_file_with(
     result
 }
 
+/// Creates a unique private temporary file inside `output_dir` labeled by `kind`.
 fn create_temp_file(output_dir: &Path, kind: &str) -> Result<(PathBuf, File)> {
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2133,6 +2151,53 @@ fn normalize_relative_path(path: &Path) -> Result<PathBuf> {
 mod publication_tests {
     use super::*;
 
+    fn block_fsync_in_current_process() {
+        const SECCOMP_DATA_NR_OFFSET: u32 = 0;
+
+        let statement = |code, k| libc::sock_filter {
+            code,
+            jt: 0,
+            jf: 0,
+            k,
+        };
+        let jump = |k, jt, jf| libc::sock_filter {
+            code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+            jt,
+            jf,
+            k,
+        };
+        let mut filter = [
+            statement(
+                (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+                SECCOMP_DATA_NR_OFFSET,
+            ),
+            jump(libc::SYS_fsync as u32, 1, 0),
+            jump(libc::SYS_fdatasync as u32, 0, 1),
+            statement(
+                (libc::BPF_RET | libc::BPF_K) as u16,
+                libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+            ),
+            statement(
+                (libc::BPF_RET | libc::BPF_K) as u16,
+                libc::SECCOMP_RET_ALLOW,
+            ),
+        ];
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+
+        // SAFETY: these prctl operations use integer flags and a valid filter
+        // that the kernel copies before returning; they affect only this child.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            assert_eq!(
+                libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program),
+                0,
+            );
+        }
+    }
+
     #[test]
     fn ordinary_commit_does_not_sync_but_durable_outputs_do() {
         const CHILD: &str = "NYDUS_TEST_BOOTSTRAP_SYNC_CHILD";
@@ -2153,6 +2218,7 @@ mod publication_tests {
             );
             return;
         }
+
         let root = tempfile::tempdir().unwrap();
         let mut writer =
             IncrementalWriter::create(IncrementalWriterOptions::new(root.path().to_path_buf()))
@@ -2160,51 +2226,17 @@ mod publication_tests {
         writer
             .replace_file(Path::new("data"), b"payload".to_vec())
             .unwrap();
-        // Reject syncs only in this subprocess, leaving the test runner and
-        // its other tests unaffected. No privileges are needed for this filter.
-        let statement = |code, k| libc::sock_filter {
-            code,
-            jt: 0,
-            jf: 0,
-            k,
-        };
-        let jump = |k, jt, jf| libc::sock_filter {
-            code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
-            jt,
-            jf,
-            k,
-        };
-        let mut filter = [
-            statement((libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16, 0),
-            jump(libc::SYS_fsync as u32, 1, 0),
-            jump(libc::SYS_fdatasync as u32, 0, 1),
-            statement(
-                (libc::BPF_RET | libc::BPF_K) as u16,
-                libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
-            ),
-            statement(
-                (libc::BPF_RET | libc::BPF_K) as u16,
-                libc::SECCOMP_RET_ALLOW,
-            ),
-        ];
-        let program = libc::sock_fprog {
-            len: filter.len() as u16,
-            filter: filter.as_mut_ptr(),
-        };
-        // SAFETY: these prctl operations use integer flags and a valid filter
-        // that the kernel copies before returning; they affect only this child.
-        unsafe {
-            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
-            assert_eq!(
-                libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program),
-                0,
-            );
-        }
+
+        block_fsync_in_current_process();
+
         let error = File::open(root.path()).unwrap().sync_all().unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+
         writer.commit().unwrap();
         let bootstrap = fs::read(root.path().join("image.boot")).unwrap();
-        assert!(save_output_file(root.path(), "image.boot", b"replacement", true).is_err());
+        assert!(
+            save_output_file(root.path(), "image.boot", b"replacement", OutputSync::Data).is_err()
+        );
         assert_eq!(fs::read(root.path().join("image.boot")).unwrap(), bootstrap);
     }
 }

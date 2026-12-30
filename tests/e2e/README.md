@@ -51,7 +51,7 @@ Only adapters with a daemon check its signal and exit behavior.
 | `build/`                    | `nydus build/merge/check/optimize` across every GA layout: output contract, fsck.erofs, reproducibility.                                |
 | `tar/`                      | OCI layer tarballs (Go and containerd corpora, generated and mutated layers, large files) convert to the tree `archive.Apply` produces. |
 | `export/`                   | `nydus export` reproduces the layer; build -> export -> build is a fixed point.                                                         |
-| `nydusify/`                 | `nydusify convert/check/optimize/mount/tooci` against an in-process registry.                                                           |
+| `nydusify/`                 | `nydusify convert/pack/check/optimize/mount/tooci` against an in-process registry.                                                      |
 | `compatibility/`            | Images built by a released version still read back exactly with the nydus under test.                                                  |
 | `kernel/`                   | The kernel EROFS driver reads native images the same way the FUSE reader does, under memory reclaim too, and fails a damaged one.     |
 | `cache/`                    | Several FUSE daemons sharing one cache directory, including crashes and corruption.                                                     |

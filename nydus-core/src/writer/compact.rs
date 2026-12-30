@@ -91,6 +91,8 @@ struct Source {
 }
 
 impl IncrementalWriter {
+    /// Expands `self.chunk_size` to cover the largest regular-file chunk size
+    /// present in the imported inode tree and validates the result.
     pub(super) fn prepare_compact_chunk_size(&mut self) -> Result<()> {
         for inode in &self.inodes {
             if let InodeData::RegularFile {
@@ -138,8 +140,9 @@ impl IncrementalWriter {
         self.commit_output()
     }
 
-    /// Shared live-chunk traversal for ordinary and streamed cache compaction.
-    /// Source addresses stay original until every read has completed.
+    /// Traverses live regular-file chunks for ordinary and streamed staging
+    /// compaction, invoking `read(nid, inode, chunk_addr, file_offset, dst)` to
+    /// materialize each unique live chunk before rewriting inode addresses.
     pub(super) fn compact_decoded<W: Write>(
         &mut self,
         reader: &ErofsReader,
@@ -155,20 +158,21 @@ impl IncrementalWriter {
                 } => (chunk_index_entries.len(), 1u64 << chunk_size_bits),
                 _ => continue,
             };
+
             let nid = self.parent_nids[inode_index];
             let source_inode = reader.inode(nid).context("read compact source inode")?;
             for chunk_index in 0..count {
-                let InodeData::RegularFile {
-                    chunk_index_entries,
-                    ..
-                } = &self.inodes[inode_index].data
-                else {
-                    unreachable!()
+                let source = match &self.inodes[inode_index].data {
+                    InodeData::RegularFile {
+                        chunk_index_entries,
+                        ..
+                    } => chunk_index_entries[chunk_index],
+                    _ => continue,
                 };
-                let source = chunk_index_entries[chunk_index];
                 if source.is_hole() {
                     continue;
                 }
+
                 let offset = chunk_index as u64 * chunk_size;
                 let len = (source_inode.size() - offset).min(chunk_size) as u32;
                 let key = ChunkKey {
@@ -177,8 +181,8 @@ impl IncrementalWriter {
                     device: source.device_id,
                 };
                 let addr = if let Some(&blkaddr) = copied.get(&key) {
-                    // Compaction has a single output device; retain only
-                    // its block/token, not a padded address per map entry.
+                    // Compaction writes a single output device; retain only its
+                    // block/token, not a padded address per map entry.
                     ErofsChunkAddr {
                         blkaddr,
                         device_id: if blkaddr == EROFS_NULL_ADDR { 0 } else { 1 },
@@ -195,16 +199,17 @@ impl IncrementalWriter {
                     copied.insert(key, addr.blkaddr);
                     addr
                 };
-                let InodeData::RegularFile {
+
+                if let InodeData::RegularFile {
                     chunk_index_entries,
                     ..
                 } = &mut self.inodes[inode_index].data
-                else {
-                    unreachable!()
-                };
-                chunk_index_entries[chunk_index] = addr;
+                {
+                    chunk_index_entries[chunk_index] = addr;
+                }
             }
         }
+
         output.finish()?;
         for inode in &mut self.inodes {
             if let InodeData::RegularFile {
@@ -217,6 +222,7 @@ impl IncrementalWriter {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -261,6 +267,8 @@ impl IncrementalWriter {
         Ok(result)
     }
 
+    /// Returns the deduplicated list of device-slot blob IDs currently
+    /// referenced by the writer in slot order.
     pub(super) fn repack_blob_ids(&self) -> Result<Vec<crate::BlobId>> {
         let mut seen = std::collections::HashSet::new();
         let mut blobs = Vec::new();
@@ -273,6 +281,8 @@ impl IncrementalWriter {
         Ok(blobs)
     }
 
+    /// Resets the device table and rewrites prefetch xattrs to target the
+    /// single compacted output blob.
     pub(super) fn prepare_compact_output(&mut self) {
         let old_device_count = self.device_slots.len();
         self.device_slots.clear();

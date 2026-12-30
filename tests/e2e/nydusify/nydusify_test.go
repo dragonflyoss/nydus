@@ -32,7 +32,7 @@ func nydusify(t testing.TB, args ...string) string {
 func tryNydusify(t testing.TB, args ...string) (string, error) {
 	t.Helper()
 	args = append(slices.Clone(args), "--builder", env.Nydus(t), "--target-plain-http")
-	if args[0] != "mount" {
+	if args[0] != "mount" && args[0] != "pack" {
 		args = append(args, "--source-plain-http")
 	}
 

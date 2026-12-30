@@ -12,7 +12,6 @@ pub use nydus::api_server;
 mod allocator;
 pub mod build;
 pub mod check;
-pub mod encode;
 pub mod export;
 #[cfg(feature = "fanotify")]
 pub mod fanotify;
@@ -23,6 +22,7 @@ pub mod merge;
 #[cfg(feature = "nbd")]
 pub mod nbd;
 pub mod optimize;
+pub mod pack;
 pub mod preheat;
 pub mod repack;
 #[cfg(feature = "ublk")]
@@ -70,19 +70,22 @@ pub enum Command {
     Build(build::BuildCommand),
 
     #[command(
-        name = "repack",
-        about = "Prune metadata and compact live blobs in one pass"
-    )]
-    Repack(repack::RepackCommand),
-
-    #[command(
-        name = "encode",
+        name = "pack",
         author,
         version,
-        about = "Encode a staging layout into a blob stream",
-        long_about = "Encode a staging layout (staging.boot, staging.data, staging.meta.json) into a nydus blob stream written to stdout or --output, publishing image.boot and ready decoded cache files."
+        about = "Pack a staging layout into a blob stream",
+        long_about = "Pack a staging layout (staging.boot, staging.data, staging.meta.json) into a nydus blob stream written to stdout or --output, publishing image.boot and ready decoded cache files."
     )]
-    Encode(encode::EncodeCommand),
+    Pack(pack::PackCommand),
+
+    #[command(
+        name = "repack",
+        author,
+        version,
+        about = "Prune metadata and compact live blobs in one pass",
+        long_about = "Prune unreferenced blob slots from an existing nydus bootstrap and optionally compact live data blobs into one."
+    )]
+    Repack(repack::RepackCommand),
 
     #[command(
         name = "export",
@@ -197,8 +200,8 @@ impl Command {
         !matches!(
             self,
             Self::Build(_)
+                | Self::Pack(_)
                 | Self::Repack(_)
-                | Self::Encode(_)
                 | Self::Export(_)
                 | Self::Check(_)
                 | Self::Merge(_)
@@ -209,8 +212,8 @@ impl Command {
     pub fn execute(self) -> Result<()> {
         match self {
             Self::Build(command) => command.execute(),
+            Self::Pack(command) => command.execute(),
             Self::Repack(command) => command.execute(),
-            Self::Encode(command) => command.execute(),
             Self::Export(command) => command.execute(),
             Self::Check(command) => command.execute(),
             Self::Merge(command) => command.execute(),

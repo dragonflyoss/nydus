@@ -608,22 +608,26 @@ pub fn patch_device_slots(bootstrap: &mut [u8], device_slots: &[ErofsDeviceSlot]
     write_erofs_superblock_checksum(bootstrap)
 }
 
-/// Replace provisional devices and derive the UUID from the final bootstrap.
+/// Replaces provisional device slots and derives the superblock UUID from the
+/// resulting bootstrap bytes, matching a fresh [`BootstrapBuilder::build`].
 pub(crate) fn patch_device_slots_and_uuid(
     bootstrap: &mut [u8],
     device_slots: &[ErofsDeviceSlot],
 ) -> Result<()> {
     write_device_slots(bootstrap, device_slots)?;
+
     // Restore the zero-UUID input (including its checksum) used by BootstrapBuilder.
     write_erofs_superblock_uuid(bootstrap, &[0; EROFS_UUID_SIZE])?;
     stamp_bootstrap_uuid(bootstrap)
 }
 
+/// Derives and writes the deterministic image UUID and superblock checksum.
 fn stamp_bootstrap_uuid(bootstrap: &mut [u8]) -> Result<()> {
     let uuid = derive_image_uuid(Sha256::digest(&*bootstrap).into());
     write_erofs_superblock_uuid(bootstrap, &uuid)
 }
 
+/// Overwrites the EROFS device table entries in `bootstrap` with `device_slots`.
 fn write_device_slots(bootstrap: &mut [u8], device_slots: &[ErofsDeviceSlot]) -> Result<()> {
     let sb_offset = EROFS_SUPER_OFFSET as usize;
     if bootstrap.len() < sb_offset + EROFS_SB_BASE_SIZE {
@@ -1362,5 +1366,42 @@ mod tests {
             );
         }
         assert_eq!(root.data_layout(), EROFS_INODE_FLAT_INLINE);
+    }
+
+    #[test]
+    fn patch_device_slots_and_uuid_matches_fresh_bootstrap_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("hello.txt"), b"hello world").unwrap();
+
+        let make_inodes = || {
+            let mut blob_writer = BlobWriter::plain(Vec::new(), EROFS_BLOCK_SIZE);
+            let mut inodes =
+                build_tree(&source, &mut blob_writer, EROFS_BLOCK_SIZE, &HashSet::new()).unwrap();
+            blob_writer.finish().unwrap();
+            resolve_chunk_addrs(&mut inodes, &blob_writer).unwrap();
+            inodes
+        };
+
+        let provisional_slots = [ErofsDeviceSlot::with_blob_id(1, &[0u8; 32]).unwrap()];
+        let final_slots = [ErofsDeviceSlot::with_blob_id(1, &[0xabu8; 32]).unwrap()];
+
+        let mut provisional_inodes = make_inodes();
+        let mut patched = BootstrapBuilder::new(&mut provisional_inodes)
+            .epoch(42)
+            .device_slots(&provisional_slots)
+            .build()
+            .unwrap();
+        let mut final_inodes = make_inodes();
+        let expected = BootstrapBuilder::new(&mut final_inodes)
+            .epoch(42)
+            .device_slots(&final_slots)
+            .build()
+            .unwrap();
+
+        assert_ne!(patched, expected);
+        patch_device_slots_and_uuid(&mut patched, &final_slots).unwrap();
+        assert_eq!(patched, expected);
     }
 }

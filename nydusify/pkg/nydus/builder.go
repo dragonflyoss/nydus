@@ -175,20 +175,46 @@ func RunNydusExport(ctx context.Context, opt ExportOption, dest io.Writer) error
 	return nil
 }
 
-// EncodeOption describes a nydus encode invocation.
-type EncodeOption struct {
-	BuilderPath     string
-	StagingDir      string
-	PruneBlobs      bool
+const (
+	// maxPackStderrBytes caps stderr bytes captured from `nydus pack` for error
+	// reporting so an unbounded stderr burst cannot exhaust memory.
+	maxPackStderrBytes = 8192
+
+	// packCopyBufferSize matches Pack's streaming copy buffer size.
+	packCopyBufferSize = 1 << 20
+)
+
+// StagingPackOption describes a `nydus pack` invocation over a staging layout.
+type StagingPackOption struct {
+	// BuilderPath is the path (or PATH-resolvable name) of the nydus binary.
+	BuilderPath string
+
+	// StagingDir is the directory containing staging.boot, staging.data, and
+	// staging.meta.json.
+	StagingDir string
+
+	// PruneBlobs removes unreferenced blob references from bootstrap metadata.
+	PruneBlobs bool
+
+	// CompactMaxBlobs compacts all live data blobs into one when their count
+	// exceeds this nonzero limit.
 	CompactMaxBlobs uint
-	ConfigPath      string
+
+	// ConfigPath is the parent reader configuration used during compaction.
+	ConfigPath string
+
+	// LogLevel is the log level passed to `nydus pack` (trace/debug/info/warn/
+	// error). Defaults to DefaultLogLevel when empty.
+	LogLevel string
 }
 
-type encodeStderr struct{ data []byte }
+type packStderr struct {
+	data []byte
+}
 
-func (b *encodeStderr) Write(p []byte) (int, error) {
+func (b *packStderr) Write(p []byte) (int, error) {
 	n := len(p)
-	if remaining := 8192 - len(b.data); remaining > 0 {
+	if remaining := maxPackStderrBytes - len(b.data); remaining > 0 {
 		if len(p) > remaining {
 			p = p[:remaining]
 		}
@@ -197,11 +223,17 @@ func (b *encodeStderr) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// Reap a failed encoder even when the registry is blocking its output.
-func RunNydusEncode(ctx context.Context, opt EncodeOption, output io.Writer, cancelIO context.CancelFunc) error {
+// RunNydusPack executes `nydus pack` and reaps a failed process even when the
+// registry is blocking its output stream.
+func RunNydusPack(ctx context.Context, opt StagingPackOption, output io.Writer, cancelIO context.CancelFunc) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	args := []string{"encode", "--staging-dir", opt.StagingDir}
+
+	args := []string{
+		"pack",
+		"--staging-dir", opt.StagingDir,
+		"--log-level", cmp.Or(opt.LogLevel, DefaultLogLevel),
+	}
 	if opt.PruneBlobs {
 		args = append(args, "--prune-blobs")
 	}
@@ -211,52 +243,66 @@ func RunNydusEncode(ctx context.Context, opt EncodeOption, output io.Writer, can
 	if opt.ConfigPath != "" {
 		args = append(args, "--config", opt.ConfigPath)
 	}
+
 	cmd := exec.CommandContext(ctx, cmp.Or(opt.BuilderPath, DefaultBuilder), args...)
-	// The caller owns encode settings; standalone NYDUS_ENCODE_* defaults
+	// The caller owns pack settings; standalone NYDUS_PACK_* defaults
 	// must not change the layout algorithm or override the parent config.
 	env := cmd.Environ()
 	cmd.Env = env[:0]
 	for _, entry := range env {
-		if !strings.HasPrefix(entry, "NYDUS_ENCODE_") {
+		if !strings.HasPrefix(entry, "NYDUS_PACK_") {
 			cmd.Env = append(cmd.Env, entry)
 		}
 	}
 	cmd.WaitDelay = 2 * time.Second
-	stderr := &encodeStderr{}
+	stderr := &packStderr{}
 	cmd.Stderr = stderr
+
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = reader.Close() }()
+	growPipe(writer)
+
 	cmd.Stdout = writer
 	if err := cmd.Start(); err != nil {
 		_ = writer.Close()
 		return err
 	}
 	_ = writer.Close()
+
+	cancelStream := func() {
+		if cancelIO != nil {
+			cancelIO()
+		}
+		cancel()
+	}
+
 	done := make(chan error, 1)
 	go func() {
 		err := cmd.Wait()
 		if err != nil {
-			cancelIO()
-			cancel()
+			cancelStream()
 			_ = reader.Close()
 		}
 		done <- err
 	}()
+
 	stop := context.AfterFunc(ctx, func() { _ = reader.Close() })
 	defer stop()
-	_, copyErr := io.Copy(output, reader)
+
+	buf := make([]byte, packCopyBufferSize)
+	_, copyErr := io.CopyBuffer(output, reader, buf)
 	if copyErr != nil {
-		cancelIO()
-		cancel()
+		cancelStream()
 	}
 	if waitErr := <-done; waitErr != nil {
 		if copyErr != nil && !errors.Is(copyErr, os.ErrClosed) {
-			return fmt.Errorf("encode output: %w; builder: %w: %s", copyErr, waitErr, stderr.data)
+			return fmt.Errorf("nydus pack output: %w; builder: %w: %s", copyErr, waitErr, stderr.data)
 		}
-		return fmt.Errorf("encode: %w: %s", waitErr, stderr.data)
+		return errors.Wrapf(waitErr, "nydus pack: %s", stderr.data)
 	}
+
 	return copyErr
 }

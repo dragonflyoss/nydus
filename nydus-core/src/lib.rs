@@ -46,7 +46,7 @@ pub use nydus_storage::ondemand::OndemandRecorder;
 pub use nydus_telemetry::metrics::Metrics;
 pub use reader::ErofsReader;
 pub use writer::{
-    CreateFileOptions, EncodeOptions, IncrementalWriter, IncrementalWriterOptions, RepackResult,
+    CreateFileOptions, IncrementalWriter, IncrementalWriterOptions, PackOptions, RepackResult,
     StagingLayout,
 };
 

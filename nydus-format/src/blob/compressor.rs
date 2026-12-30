@@ -45,6 +45,7 @@ impl BlobMetadataCompressor {
     }
 }
 
+/// Parses a chunk group compressor from its lowercase algorithm name.
 impl FromStr for BlobMetadataCompressor {
     type Err = Error;
 

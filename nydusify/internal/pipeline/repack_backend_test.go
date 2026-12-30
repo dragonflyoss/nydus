@@ -83,104 +83,121 @@ func fetchRepackBlob(t *testing.T, url, byteRange string) (int, string) {
 	return resp.StatusCode, string(body)
 }
 
-func TestPrepareStagingRepack(t *testing.T) {
-	for _, mode := range []string{"disabled", "scratch", "shared"} {
-		t.Run(mode, func(t *testing.T) {
+func TestPrepareStagingBackend(t *testing.T) {
+	tests := []struct {
+		name            string
+		compactMaxBlobs uint
+		sharedCache     bool
+		emptyWorkDir    bool
+		expectErr       string
+	}{
+		{name: "disabled when compact limit is zero", compactMaxBlobs: 0},
+		{name: "scratch cache stages parent sidecar", compactMaxBlobs: 1},
+		{name: "shared cache keeps existing files and skips staging sidecar", compactMaxBlobs: 1, sharedCache: true},
+		{name: "reject empty work dir when compaction can trigger", compactMaxBlobs: 1, emptyWorkDir: true, expectErr: "requires a work directory"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := assert.New(t)
 			work := t.TempDir()
-			var parentCache, retained string
-			if mode == "shared" {
-				parentCache = filepath.Join(t.TempDir(), "shared cache")
-				if err := os.Mkdir(parentCache, 0700); err != nil {
-					t.Fatal(err)
-				}
-				retained = mockFile(t, filepath.Join(parentCache, "existing.blob.data"), []byte("keep"))
+			if tc.emptyWorkDir {
+				work = ""
 			}
-			data := []byte("parent payload")
-			desc := ocispec.Descriptor{Digest: digest.FromBytes(data), Size: int64(len(data))}
+
+			var sharedCache, retained string
+			if tc.sharedCache {
+				sharedCache = filepath.Join(t.TempDir(), "shared cache")
+				assert.NoError(os.Mkdir(sharedCache, 0o700))
+				retained = mockFile(t, filepath.Join(sharedCache, "existing.blob.data"), []byte("keep"))
+			}
+
+			payload := []byte("parent payload")
+			desc := ocispec.Descriptor{Digest: digest.FromBytes(payload), Size: int64(len(payload))}
 			var reads atomic.Int64
 			opt := ArtifactOption{
-				WorkDir:      work,
-				ParentImages: []ParentImageMetadata{{Blobs: []ocispec.Descriptor{desc}, BlobMetas: []nydus.BlobMetaFile{{Name: desc.Digest.Encoded() + ".blob.meta", Data: []byte("metadata")}}}},
+				WorkDir:         work,
+				CompactMaxBlobs: tc.compactMaxBlobs,
+				ParentImages: []ParentImageMetadata{{
+					Blobs:     []ocispec.Descriptor{desc},
+					BlobMetas: []nydus.BlobMetaFile{{Name: desc.Digest.Encoded() + ".blob.meta", Data: []byte("metadata")}},
+				}},
 				OpenCompactBlob: func(_ context.Context, actual ocispec.Descriptor, _ string) (io.ReadSeekCloser, error) {
 					if actual.Digest != desc.Digest {
-						t.Fatal("unexpected parent digest")
+						return nil, fmt.Errorf("unexpected parent digest %s", actual.Digest)
 					}
 					reads.Add(1)
-					return mockBlobReader{bytes.NewReader(data)}, nil
+					return mockBlobReader{bytes.NewReader(payload)}, nil
 				},
 			}
-			if mode != "disabled" {
-				opt.CompactMaxBlobs = 1
+
+			config, closeBackend, err := PrepareStagingBackend(context.Background(), opt, sharedCache)
+			if tc.expectErr != "" {
+				assert.ErrorContains(err, tc.expectErr)
+				return
 			}
-			config, closeBackend, err := PrepareStagingRepack(context.Background(), opt, parentCache)
-			if err != nil {
-				t.Fatal(err)
-			}
+			assert.NoError(err)
 			defer closeBackend()
-			if reads.Load() != 0 {
-				t.Fatal("preparation downloaded parent data")
-			}
-			if mode != "disabled" {
-				data, err := os.ReadFile(config)
-				if err != nil {
-					t.Fatal(err)
-				}
+			assert.Zero(reads.Load())
+
+			if tc.compactMaxBlobs == 0 {
+				assert.Empty(config)
+			} else {
+				rawConfig, err := os.ReadFile(config)
+				assert.NoError(err)
 				var cfg struct{ Storage struct{ Dir string } }
-				if err := json.Unmarshal(data, &cfg); err != nil {
-					t.Fatal(err)
-				}
-				wantCache := parentCache
+				assert.NoError(json.Unmarshal(rawConfig, &cfg))
+
+				wantCache := sharedCache
 				if wantCache == "" {
 					wantCache = filepath.Join(filepath.Dir(config), "output", "cache")
 				}
-				assert.Equal(t, wantCache, cfg.Storage.Dir)
+				assert.Equal(wantCache, cfg.Storage.Dir)
+
 				stagedMeta := filepath.Join(filepath.Dir(config), "output", "cache", desc.Digest.Encoded()+".blob.meta")
-				if mode == "shared" {
+				if tc.sharedCache {
 					_, err := os.Stat(stagedMeta)
-					assert.ErrorIs(t, err, os.ErrNotExist)
+					assert.ErrorIs(err, os.ErrNotExist)
 				} else {
-					data, err := os.ReadFile(stagedMeta)
-					assert.NoError(t, err)
-					assert.Equal(t, "metadata", string(data))
+					metaBytes, err := os.ReadFile(stagedMeta)
+					assert.NoError(err)
+					assert.Equal("metadata", string(metaBytes))
 				}
+
 				addr, repository := readRepackBackend(t, config)
 				status, body := fetchRepackBlob(t, addr+"/v2/"+repository+"/blobs/"+desc.Digest.String(), "bytes=0-5")
-				if status != http.StatusPartialContent || body != "parent" {
-					t.Fatalf("parent range: %d %q", status, body)
-				}
-			} else if config != "" {
-				t.Fatal("disabled compact created backend")
+				assert.Equal(http.StatusPartialContent, status)
+				assert.Equal("parent", body)
 			}
+
 			closeBackend()
 			if retained != "" {
 				data, err := os.ReadFile(retained)
-				assert.NoError(t, err)
-				assert.Equal(t, "keep", string(data))
+				assert.NoError(err)
+				assert.Equal("keep", string(data))
 			}
 			entries, err := os.ReadDir(work)
-			if err != nil || len(entries) != 0 {
-				t.Fatalf("backend files were not removed: %v, %v", entries, err)
-			}
+			assert.NoError(err)
+			assert.Empty(entries)
 		})
 	}
 }
 
-func TestPrepareStagingRepackSkipsImpossibleCompact(t *testing.T) {
+func TestPrepareStagingBackend_SkipsImpossibleCompact(t *testing.T) {
 	for _, limit := range []uint{0, 2, 32} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			assert := assert.New(t)
 			work := filepath.Join(t.TempDir(), "must-not-be-created")
-			config, cleanup, err := PrepareStagingRepack(context.Background(), ArtifactOption{
+			config, cleanup, err := PrepareStagingBackend(context.Background(), ArtifactOption{
 				WorkDir:         work,
 				CompactMaxBlobs: limit,
 				ParentImages:    []ParentImageMetadata{{Blobs: []ocispec.Descriptor{{Digest: digest.FromString("parent"), Size: 1}}}},
 			}, "")
-			if err != nil || config != "" {
-				t.Fatalf("impossible compact prepared backend: %q %v", config, err)
-			}
+			assert.NoError(err)
+			assert.Empty(config)
 			cleanup()
-			if _, err := os.Stat(work); !os.IsNotExist(err) {
-				t.Fatalf("impossible compact touched work directory: %v", err)
-			}
+			_, statErr := os.Stat(work)
+			assert.True(os.IsNotExist(statErr))
 		})
 	}
 }

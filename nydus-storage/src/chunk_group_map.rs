@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
@@ -179,22 +179,51 @@ pub struct ChunkGroupMap {
 }
 
 impl ChunkGroupMap {
-    /// Initialize an unpublished map whose decoded groups are all complete.
-    /// Publish it only after its matching data and metadata are retained.
+    /// Initializes and atomically publishes a map whose decoded groups are all
+    /// complete, using a fresh inode so existing hard-linked readers stay
+    /// untouched. Callers must publish it only after its matching data and
+    /// metadata are durable.
     pub fn create_ready(path: &Path, count: usize) -> io::Result<()> {
-        let map = Self::open(path, count)?;
-        // This map is not published yet; no per-group transition or counter
-        // increment is needed. Keep the unused bits in the last byte clear.
-        for index in (0..count).step_by(8) {
-            let mask = (1u16 << (count - index).min(8)) - 1;
-            map.bit_byte(index).store(mask as u8, Ordering::Relaxed);
-        }
-        map.mark_all_ready();
+        let count_u32 = u32::try_from(count).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("chunk group count {count} exceeds u32::MAX"),
+            )
+        })?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        // Build the complete ready header and bitmap before publishing.
+        let mut header = header_bytes(count);
+        header[GROUP_MAP_READY_COUNT_OFFSET..GROUP_MAP_READY_COUNT_OFFSET + 4]
+            .copy_from_slice(&count_u32.to_le_bytes());
+        header[GROUP_MAP_STATE_OFFSET..GROUP_MAP_STATE_OFFSET + 4]
+            .copy_from_slice(&GROUP_MAP_STATE_ALL_READY.to_le_bytes());
         if let Some(tag) = current_boot_tag() {
-            map.set_boot_tag(tag);
+            header[GROUP_MAP_BOOT_TAG_OFFSET..GROUP_MAP_BOOT_TAG_OFFSET + 4]
+                .copy_from_slice(&tag.to_le_bytes());
         }
-        map.map.flush()?;
-        map._file.sync_all()
+
+        let bitmap_len = count.div_ceil(8);
+        let mut bitmap = vec![0xffu8; bitmap_len];
+        let tail_bits = count % 8;
+        if tail_bits != 0 {
+            bitmap[bitmap_len - 1] = (1u8 << tail_bits) - 1;
+        }
+
+        let mut temp_file = tempfile::Builder::new()
+            .prefix(CHUNK_GROUP_MAP_TEMP_PREFIX)
+            .suffix(".tmp")
+            .tempfile_in(parent)?;
+        let expected_len = (CHUNK_GROUP_MAP_HEADER_SIZE + bitmap_len) as u64;
+        Self::reserve_blocks(temp_file.as_file(), expected_len)?;
+        temp_file.as_file_mut().write_all(&header)?;
+        temp_file.as_file_mut().write_all(&bitmap)?;
+        temp_file.as_file().sync_all()?;
+        temp_file.persist(path).map_err(|err| err.error)?;
+        Ok(())
     }
 
     /// Reserves the blocks of the first `len` bytes of `file` without changing
@@ -1221,5 +1250,32 @@ mod tests {
         map.set_ready(0).unwrap();
         assert!(map.is_ready(0).unwrap());
         assert!(!map.is_all_ready());
+    }
+
+    #[test]
+    fn create_ready_publishes_fresh_ready_inode_for_zero_aligned_and_partial_counts() {
+        let dir = tempdir().unwrap();
+
+        for count in [0usize, 5, 8, 13] {
+            let path = dir.path().join(format!("ready-{count}.group.map"));
+            ChunkGroupMap::create_ready(&path, count).unwrap();
+            let first_ino = std::fs::metadata(&path).unwrap().ino();
+
+            let map = ChunkGroupMap::open(&path, count).unwrap();
+            assert!(map.is_all_ready());
+            assert_eq!(map.ready_count(), count);
+            for index in 0..count {
+                assert!(map.is_ready(index).unwrap());
+            }
+            if count % 8 != 0 {
+                let last_byte = map.bit_byte(count - 1).load(Ordering::Acquire);
+                assert_eq!(last_byte, (1u8 << (count % 8)) - 1);
+            }
+            drop(map);
+
+            ChunkGroupMap::create_ready(&path, count).unwrap();
+            let second_ino = std::fs::metadata(&path).unwrap().ino();
+            assert_ne!(first_ino, second_ino);
+        }
     }
 }

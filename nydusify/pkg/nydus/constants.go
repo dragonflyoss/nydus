@@ -62,7 +62,7 @@ const (
 	LayerAnnotationUncompressed = "containerd.io/uncompressed"
 )
 
-// Staging layout file names written before and after deferred encoding.
+// Staging layout file names written before and after deferred packing.
 const (
 	// StagingBootstrapFile is the provisional bootstrap in a staging directory.
 	StagingBootstrapFile = "staging.boot"
@@ -73,7 +73,7 @@ const (
 	// StagingMetaFile is the chunk group metadata table in a staging directory.
 	StagingMetaFile = "staging.meta.json"
 
-	// ImageBootstrapFile is the finalized mountable bootstrap written by nydus encode.
+	// ImageBootstrapFile is the finalized mountable bootstrap written by nydus pack.
 	ImageBootstrapFile = "image.boot"
 
 	// ImageManifestFile is the published OCI image manifest written by nydusify.

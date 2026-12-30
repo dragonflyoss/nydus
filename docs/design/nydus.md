@@ -307,7 +307,7 @@ Nydus uses three on-disk layouts:
 
 - **Staging layout (`--staging-dir`)** — a provisional bootstrap, decoded
   blob data, and a chunk group table (`staging.boot`, `staging.data`,
-  `staging.meta.json`). Use `nydus encode` to produce the encoded blob and final
+  `staging.meta.json`). Use `nydus pack` to produce the encoded blob and final
   bootstrap. The provisional bootstrap is not mountable.
 
 ### Build
@@ -3126,12 +3126,12 @@ commit. Pruning changes only the final device table, chunk device IDs and
 prefetch references; it does not read parent blob data.
 
 For checkpoints produced by writers without pruning support, use
-`nydusify convert --bootstrap image.boot --parent-image <parent> --target <child> --prune-blobs`
+`nydusify pack --bootstrap image.boot --parent-image <parent> --target <child> --prune-blobs`
 (with local upper blobs supplied as usual). Packaging prunes the final
 filesystem view itself, without requiring an updated writer library in the
 snapshot producer. Pure pruning does not download source blob data.
 
-`nydusify convert --bootstrap image.boot --blob <upper-digest> --parent-image <parent> --target <child> --compact-max-blobs 8`
+`nydusify pack --bootstrap image.boot --blob <upper-digest> --parent-image <parent> --target <child> --compact-max-blobs 8`
 merges all live data blobs into one when the post-prune data-blob count exceeds
 8. The bootstrap layer is excluded from the limit; 0 (the default) disables
 compaction. At or below the limit, parent blobs remain metadata-only references.
@@ -3299,7 +3299,7 @@ view.
 
 Writer output can be packaged without rebuilding file data:
 
-    nydusify convert --bootstrap ./snapshot/image.boot --blob ./snapshot/<upper-blob-sha256> --parent-image registry.example.com/vm/base:v1 --target registry.example.com/vm/snapshot:v2
+    nydusify pack --bootstrap ./snapshot/image.boot --blob ./snapshot/<upper-blob-sha256> --parent-image registry.example.com/vm/base:v1 --target registry.example.com/vm/snapshot:v2
 
 The parent and target must use the same registry. nydusify downloads the
 parent manifest/config/bootstrap metadata and reuses its data blob descriptors.
@@ -3307,9 +3307,9 @@ For a different target repository, it first tries a registry-side blob mount;
 if that is unavailable, it downloads and uploads the parent blob. It then
 uploads local upper blobs and writes a new bootstrap layer, config and manifest.
 
-### Deferred Staging Encoding
+### Deferred Staging Packing
 
-A caller can write decoded data first and encode it later. The staging layout
+A caller can write decoded data first and pack it later. The staging layout
 holds three immutable inputs:
 
 | File | Contents |
@@ -3318,7 +3318,7 @@ holds three immutable inputs:
 | `staging.data` | Decoded bytes arranged at their logical block offsets |
 | `staging.meta.json` | Versioned staging metadata and chunk group table |
 
-`IncrementalWriter::commit_staging_to_dir()` writes all three files without
+`IncrementalWriter::commit_staging()` writes all three files without
 compressing or hashing payloads or syncing files. The caller is responsible
 for crash durability.
 
@@ -3327,15 +3327,15 @@ for crash durability.
 `chunk_lengths` array. Logical block offsets and the new device slot
 are derived, not stored.
 
-`StagingLayout::open(dir)?.encode(writer, options)` validates and encodes a
+`StagingLayout::open(dir)?.pack(writer, options)` validates and packs a
 layout. The CLI writes the encoded blob to stdout by default, or to a file
 with `-o` / `--output`:
 
-    nydus encode --staging-dir ./staging [-o blob] [--prune-blobs] \
-                 [--compact-max-blobs 2] [--config reader.yaml] \
-                 [--compressor none|zstd|lz4]
+    nydus pack --staging-dir ./staging [-o blob] [--prune-blobs] \
+               [--compact-max-blobs 2] [--config reader.yaml] \
+               [--compressor none|zstd|lz4]
 
-Without an override, the encoder uses the compressor recorded in
+Without an override, `nydus pack` uses the compressor recorded in
 `staging.meta.json`. It writes `image.boot`, and for a newly encoded blob writes
 `<digest>.blob.data`, `<digest>.blob.meta`, and `<digest>.group.map`.
 Without compaction the decoded output is a hard link to `staging.data`; with
@@ -3344,12 +3344,12 @@ blobs can emit no new bytes.
 
 To stream the blob to a registry without retaining a compressed copy:
 
-    nydusify convert --staging-dir ./staging --work-dir ./publish \
+    nydusify pack --staging-dir ./staging --work-dir ./publish \
         --parent-image registry.example.com/ns/image:v1 \
         --cache-dir /var/lib/nydus/cache --prune-blobs \
         --compact-max-blobs 2 --target registry.example.com/ns/image:v2
 
-`--staging-dir` cannot be combined with `--source`, `--bootstrap`, `--blob`,
+`--staging-dir` cannot be combined with `--bootstrap`, `--blob`,
 `--blob-dir`, or an explicit `--compressor`. The parent flags are optional.
 Prune removes unreferenced blob references without reading payloads. When the
 live blob count exceeds the compact limit, the normal reader reads parent data.
@@ -3362,7 +3362,7 @@ the exact standard OCI image manifest bytes pushed to the registry (its SHA256
 is the manifest digest). The caller can then import the decoded files matching
 its layers. Use an explicit `--work-dir` to retain `<work-dir>/content` for OCI
 metadata import; otherwise the temporary work directory is removed as for other
-convert modes. Its `oci-layout`, `index.json`, and manifest/config/bootstrap
+pack modes. Its `oci-layout`, `index.json`, and manifest/config/bootstrap
 blobs do not include the streamed data blobs, which are available from the
 registry.
 
@@ -3372,9 +3372,9 @@ the accepted offset and resends only the unaccepted part still in its buffer.
 On an uncertain final PUT, it checks whether the registry already has the blob
 before retrying.
 
-Run one conversion per layout directory. Retry unpublished failures using
+Run one pack per layout directory. Retry unpublished failures using
 the unchanged input files. A layout with `image.manifest.json` is already
-published and will not be encoded again. Retries replace output inodes without
+published and will not be packed again. Retries replace output inodes without
 truncating files that an existing cache may have hard-linked.
 
 ## Merge Design
@@ -3525,6 +3525,7 @@ pull/push:
 | --- | --- | --- |
 | `convert` | `nydus build` (per OCI layer / per directory source) + `nydus merge` (all blobs) | pull sources, push target |
 | `convert --compressor oci-*` | `nydus export` (per blob layer) | pull source, push target |
+| `pack` | `nydus pack` (`--staging-dir`) or `nydus repack` (`--bootstrap` + `--blob-dir`) | optional parent metadata, push target |
 | `check` | `nydus check` (bootstrap rule) + `nydus fuse` (filesystem rule) | pull source and/or target |
 
 The `--builder` flag selects which `nydus` binary is invoked for all of the
@@ -3723,11 +3724,11 @@ nydusify convert \
 
 # Package writer output while reusing parent blobs. Cross-repository blobs are
 # mounted into the target repository when the registry supports it.
-nydusify convert --bootstrap ./snapshot/image.boot --blob ./snapshot/<upper-blob-sha256> \
+nydusify pack --bootstrap ./snapshot/image.boot --blob ./snapshot/<upper-blob-sha256> \
   --parent-image registry.example.com/vm/base:v1 --target registry.example.com/vm/snapshot:v2
 
 # Package writer output and attach VM rootfs metadata to the OCI manifest.
-nydusify convert \
+nydusify pack \
   --bootstrap ./snapshot/image.boot \
   --blob ./snapshot/<blob-sha256> \
   --target registry.example.com/vm/snapshot:v1 \

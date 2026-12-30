@@ -10,3 +10,4 @@ mod erofs_reader;
 mod incremental_writer;
 mod merge;
 mod nydus_core;
+mod staging_layout;

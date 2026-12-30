@@ -1557,7 +1557,12 @@ impl<'a> ChunkWriter<'a> {
     }
 }
 
-/// Write packed decoded chunks into the shared 4 KiB-aligned cache layout.
+/// Writes packed decoded chunks into `file` at 4 KiB-aligned offsets starting
+/// at `first_block`, returning the next logical block index after the group.
+///
+/// An empty `lengths` slice is a no-op returning `first_block`. Trailing
+/// padding after an unaligned final chunk is not written; callers extending a
+/// sparse or freshly created file must size it to `next_block * EROFS_BLOCK_SIZE`.
 pub fn write_decoded_group(
     file: &File,
     first_block: u64,
@@ -1571,6 +1576,7 @@ pub fn write_decoded_group(
         let mut batch = ChunkWriter::new(file);
         batch.iov = std::mem::take(&mut *iov.borrow_mut());
         let result = write_group(&mut batch, first_block, lengths, payload);
+
         // Never retain pointers into the caller's payload across groups.
         batch.iov.clear();
         *iov.borrow_mut() = batch.iov;
@@ -1578,6 +1584,7 @@ pub fn write_decoded_group(
     })
 }
 
+/// Validates and queues every chunk in a decoded group before flushing once.
 fn write_group<'a>(
     batch: &mut ChunkWriter<'a>,
     first_block: u64,
@@ -1666,26 +1673,50 @@ mod tests {
     #[test]
     fn decoded_group_preserves_padding_and_validates_lengths() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("cache");
+        let path = dir.path().join("staging");
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(&path)
             .unwrap();
-        let payload = vec![42; 4096 + 3 + 8192];
-        assert_eq!(
-            write_decoded_group(&file, 1, &[4096, 3, 8192], &payload).unwrap(),
-            5
-        );
+        let block = EROFS_BLOCK_SIZE as usize;
+
+        assert_eq!(write_decoded_group(&file, 1, &[], &[]).unwrap(), 1);
+
+        let payload = vec![42; block + 3 + 2 * block + 5];
+        let next_block = write_decoded_group(
+            &file,
+            1,
+            &[EROFS_BLOCK_SIZE, 3, EROFS_BLOCK_SIZE * 2, 5],
+            &payload,
+        )
+        .unwrap();
+        assert_eq!(next_block, 6);
+        file.set_len(next_block * u64::from(EROFS_BLOCK_SIZE))
+            .unwrap();
+
         let actual = fs::read(&path).unwrap();
-        assert_eq!(actual.len(), 5 * 4096);
-        assert!(actual[..4096].iter().all(|b| *b == 0));
-        assert!(actual[4096..8195].iter().all(|b| *b == 42));
-        assert!(actual[8195..12288].iter().all(|b| *b == 0));
-        assert!(actual[12288..].iter().all(|b| *b == 42));
-        for lengths in [vec![0], vec![4], vec![1]] {
-            assert!(write_decoded_group(&file, 0, &lengths, &[1, 2, 3]).is_err());
+        assert_eq!(actual.len(), 6 * block);
+        assert!(actual[..block].iter().all(|b| *b == 0));
+        assert!(actual[block..2 * block + 3].iter().all(|b| *b == 42));
+        assert!(actual[2 * block + 3..3 * block].iter().all(|b| *b == 0));
+        assert!(actual[3 * block..5 * block + 5].iter().all(|b| *b == 42));
+        assert!(actual[5 * block + 5..].iter().all(|b| *b == 0));
+
+        let invalid_cases: Vec<(u64, Vec<u32>, &[u8])> = vec![
+            (0, vec![0], &[1, 2, 3]),
+            (0, vec![4], &[1, 2, 3]),
+            (0, vec![1], &[1, 2, 3]),
+            (
+                u64::MAX / u64::from(EROFS_BLOCK_SIZE) + 1,
+                vec![3],
+                &[1, 2, 3],
+            ),
+        ];
+        for (first_block, lengths, data) in invalid_cases {
+            let err = write_decoded_group(&file, first_block, &lengths, data).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
     }
 

@@ -73,7 +73,9 @@ type ArtifactOption struct {
 
 // UploadedBlob describes a streamed Nydus data layer in the target repository.
 type UploadedBlob struct {
-	Descriptor   ocispec.Descriptor
+	// Descriptor is the OCI layer descriptor of the already-uploaded blob.
+	Descriptor ocispec.Descriptor
+	// MetadataPath points to the local .blob.meta sidecar packed into the bootstrap layer.
 	MetadataPath string
 }
 
@@ -111,11 +113,11 @@ type ArtifactResult struct {
 	LocalBlobs    []LocalBlob
 }
 
-// ConvertNydusArtifacts packages an existing nydus bootstrap and full blob
+// PackNydusArtifacts packages an existing nydus bootstrap and full blob
 // files into an OCI nydus image rooted at a single manifest descriptor. It
 // leaves local data blobs at their source paths so callers can upload them
 // directly instead of copying them through the content store.
-func ConvertNydusArtifacts(ctx context.Context, cs content.Store, opt ArtifactOption) (_ *ArtifactResult, retErr error) {
+func PackNydusArtifacts(ctx context.Context, cs content.Store, opt ArtifactOption) (_ *ArtifactResult, retErr error) {
 	var repackWork string
 	defer func() {
 		if retErr != nil && repackWork != "" {
@@ -182,12 +184,12 @@ func ConvertNydusArtifacts(ctx context.Context, cs content.Store, opt ArtifactOp
 		}
 		for _, uploaded := range opt.UploadedBlobs {
 			desc := uploaded.Descriptor
-			if _, ok := referenced[desc.Digest]; !ok {
-				return errors.Errorf("bootstrap does not reference uploaded nydus blob %s", desc.Digest)
-			}
 			if err := desc.Digest.Validate(); err != nil || desc.Digest.Algorithm() != digest.SHA256 ||
 				desc.Size <= 0 || desc.MediaType != nydus.MediaTypeNydusBlob {
 				return errors.Errorf("invalid uploaded nydus blob %s (size %d, media type %q)", desc.Digest, desc.Size, desc.MediaType)
+			}
+			if _, ok := referenced[desc.Digest]; !ok {
+				return errors.Errorf("bootstrap does not reference uploaded nydus blob %s", desc.Digest)
 			}
 			meta, err := os.ReadFile(uploaded.MetadataPath)
 			if err != nil {

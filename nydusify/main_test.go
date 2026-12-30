@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,29 +52,7 @@ func mockApp() *cli.App {
 	return &cli.App{
 		Writer:    io.Discard,
 		ErrWriter: io.Discard,
-		Commands:  []*cli.Command{convertCommand(), checkCommand(), mountCommand(), optimizeCommand()},
-	}
-}
-
-func TestCacheDirRequiresStagingDir(t *testing.T) {
-	err := mockApp().Run([]string{"nydusify", "convert", "--source", mockSourceRef,
-		"--target", mockTargetRef, "--cache-dir", t.TempDir()})
-	assert.EqualError(t, err, "--cache-dir requires --staging-dir")
-}
-
-func TestRemovedParentCacheDirRejected(t *testing.T) {
-	err := mockApp().Run([]string{"nydusify", "convert", "--staging-dir", t.TempDir(),
-		"--target", mockTargetRef, "--parent-cache-dir", t.TempDir()})
-	assert.ErrorContains(t, err, "flag provided but not defined: -parent-cache-dir")
-}
-
-func TestStagingLayoutUsesRecordedCompressor(t *testing.T) {
-	for _, compressor := range []string{"none", "zstd", "lz4", "erofs-lz4", "oci-tar"} {
-		t.Run(compressor, func(t *testing.T) {
-			err := mockApp().Run([]string{"nydusify", "convert", "--target", mockTargetRef,
-				"--staging-dir", t.TempDir(), "--compressor", compressor})
-			assert.EqualError(t, err, "--staging-dir uses the recorded compressor; --compressor cannot be overridden")
-		})
+		Commands:  []*cli.Command{convertCommand(), packCommand(), checkCommand(), mountCommand(), optimizeCommand()},
 	}
 }
 
@@ -342,7 +321,7 @@ func Test_main(t *testing.T) {
 			args: []string{"nydusify", "--help"},
 			expect: func(t *testing.T, output string) {
 				assert := assert.New(t)
-				for _, command := range []string{"convert", "check", "mount", "optimize"} {
+				for _, command := range []string{"convert", "pack", "check", "mount", "optimize"} {
 					assert.Contains(output, command)
 				}
 			},
@@ -707,6 +686,272 @@ func TestRunConvert(t *testing.T) {
 			},
 		},
 		{
+			name: "target registry rejects nydus image",
+			args: func(t *testing.T, reg *registrytest.Registry, _ string) []string {
+				return []string{"--builder", builderPath(t), "--source", reg.Ref("oci", "v1"), "--target", registrytest.Forbidding(t) + "/nydus:v1"}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "403 Forbidden")
+			},
+		},
+		{
+			name: "target registry rejects oci image",
+			args: func(t *testing.T, reg *registrytest.Registry, _ string) []string {
+				mockNydusImage(t, reg, "base", "v1")
+				return []string{"--builder", builderPath(t), "--source", reg.Ref("base", "v1"), "--target", registrytest.Forbidding(t) + "/oci:v2", "--compressor", "oci-tar"}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "403 Forbidden")
+			},
+		},
+		{
+			name: "failed conversion ends the blob uploads",
+			args: func(t *testing.T, reg *registrytest.Registry, dir string) []string {
+				reached := filepath.Join(dir, "reached")
+
+				var host string
+				host, abandoned = mockSilentRegistry(t, reached)
+
+				return []string{"--builder", mockBuilder(t, "while [ ! -e '"+reached+"' ]; do sleep 0.05; done; exit 1"), "--source", reg.Ref("oci", "v1"), "--target", host + "/nydus:v1"}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "convert: ")
+				assert.ErrorContains(err, "nydus merge")
+
+				select {
+				case gaveUp := <-abandoned:
+					assert.True(gaveUp)
+				case <-time.After(10 * time.Second):
+					assert.Fail("no blob upload reached the registry")
+				}
+			},
+		},
+		{
+			name: "convert nydus image back to oci without builder",
+			args: func(t *testing.T, reg *registrytest.Registry, dir string) []string {
+				mockNydusImage(t, reg, "base", "v1")
+				return []string{"--builder", filepath.Join(dir, "missing"), "--source", reg.Ref("base", "v1"), "--target", reg.Ref("oci", "v2"), "--compressor", "oci-tar"}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "convert to oci")
+			},
+		},
+		{
+			name: "convert oci image without builder",
+			args: func(t *testing.T, reg *registrytest.Registry, dir string) []string {
+				return []string{"--builder", filepath.Join(dir, "missing"), "--source", reg.Ref("oci", "v1"), "--target", reg.Ref("nydus", "v1")}
+			},
+			expect: func(t *testing.T, reg *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "convert: ")
+
+				_, ok := reg.Load("nydus", "v1")
+				assert.False(ok)
+			},
+		},
+		{
+			name: "merge sources without builder",
+			args: func(t *testing.T, reg *registrytest.Registry, dir string) []string {
+				return []string{"--builder", filepath.Join(dir, "missing"), "--source", dir, "--source", reg.Ref("oci", "v1"), "--target", reg.Ref("merged", "v1")}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "convert multiple sources")
+			},
+		},
+		{
+			name: "merge missing image source",
+			args: func(t *testing.T, reg *registrytest.Registry, dir string) []string {
+				return []string{"--source", dir, "--source", reg.Ref("missing", "v1"), "--target", reg.Ref("merged", "v1")}
+			},
+			expect: func(t *testing.T, reg *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "pull \""+reg.Ref("missing", "v1"))
+			},
+		},
+		{
+			name: "work dir holds a file named content",
+			args: func(t *testing.T, reg *registrytest.Registry, dir string) []string {
+				if err := os.WriteFile(filepath.Join(dir, "content"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				return []string{"--source", reg.Ref("oci", "v1"), "--target", reg.Ref("nydus", "v1"), "--work-dir", dir}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "create dir")
+			},
+		},
+		{
+			name: "invalid manifest annotation",
+			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
+				return []string{"--target", mockTargetRef, "--source", dir, "--manifest-annotation", "bad"}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "expected key=value")
+			},
+		},
+		{
+			name: "missing source",
+			args: func(t *testing.T, _ *registrytest.Registry, _ string) []string {
+				return []string{"--target", mockTargetRef}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "source")
+			},
+		},
+		{
+			name: "reject artifact flags moved to pack",
+			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
+				return []string{"--target", mockTargetRef, "--source", dir, "--bootstrap", blocked}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "flag provided but not defined: -bootstrap")
+			},
+		},
+		{
+			name: "reject staging-dir flag moved to pack",
+			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
+				return []string{"--target", mockTargetRef, "--source", dir, "--staging-dir", dir}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "flag provided but not defined: -staging-dir")
+			},
+		},
+		{
+			name: "reject prune-blobs flag moved to pack",
+			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
+				return []string{"--target", mockTargetRef, "--source", dir, "--prune-blobs"}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "flag provided but not defined: -prune-blobs")
+			},
+		},
+		{
+			name: "unsupported compressor",
+			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
+				return []string{"--target", mockTargetRef, "--source", dir, "--compressor", "invalid"}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "unsupported --compressor")
+			},
+		},
+		{
+			name: "manifest annotation with oci compressor",
+			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
+				return []string{"--target", mockTargetRef, "--source", dir, "--compressor", "oci-tar", "--manifest-annotation", "key=value"}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "only supported")
+			},
+		},
+		{
+			name: "chunk size overflows uint32",
+			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
+				return []string{"--target", mockTargetRef, "--source", dir, "--chunk-size", "4294967296"}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "fit uint32")
+			},
+		},
+		{
+			name: "invalid platform",
+			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
+				return []string{"--target", mockTargetRef, "--source", dir, "--platform", "a/b/c/d"}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "invalid platform")
+			},
+		},
+		{
+			name: "work dir is a file",
+			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
+				return []string{"--target", mockTargetRef, "--source", dir, "--work-dir", blocked}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "create work dir")
+			},
+		},
+		{
+			name: "convert directory back to oci",
+			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
+				return []string{"--target", mockTargetRef, "--source", dir, "--compressor", "oci-tar"}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "exactly one nydus image")
+			},
+		},
+		{
+			name: "invalid nydus source reference",
+			args: func(t *testing.T, _ *registrytest.Registry, _ string) []string {
+				return []string{"--target", mockTargetRef, "--source", "://bad", "--compressor", "oci-tar"}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "pull")
+			},
+		},
+		{
+			name: "convert directory without builder",
+			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
+				return []string{"--target", mockTargetRef, "--source", dir, "--builder", filepath.Join(dir, "missing")}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "convert")
+			},
+		},
+		{
+			name: "invalid source reference",
+			args: func(t *testing.T, _ *registrytest.Registry, _ string) []string {
+				return []string{"--target", mockTargetRef, "--source", "://bad"}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "pull")
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := registrytest.New(t)
+			mockOCIImage(t, reg, "oci", "v1")
+			dir := t.TempDir()
+			err := mockApp().Run(append([]string{"nydusify", "convert", "--source-plain-http", "--target-plain-http"}, tc.args(t, reg, dir)...))
+
+			tc.expect(t, reg, dir, err)
+		})
+	}
+}
+
+func TestRunPack(t *testing.T) {
+	blocked := mockBlockedFile(t)
+
+	var abandoned <-chan bool
+
+	tests := []struct {
+		name   string
+		args   func(t *testing.T, reg *registrytest.Registry, dir string) []string
+		expect func(t *testing.T, reg *registrytest.Registry, dir string, err error)
+	}{
+		{
 			name: "mount parent blobs into another repository",
 			args: func(t *testing.T, reg *registrytest.Registry, _ string) []string {
 				mockNydusImage(t, reg, "base", "v1")
@@ -776,27 +1021,6 @@ func TestRunConvert(t *testing.T) {
 			},
 		},
 		{
-			name: "target registry rejects nydus image",
-			args: func(t *testing.T, reg *registrytest.Registry, _ string) []string {
-				return []string{"--builder", builderPath(t), "--source", reg.Ref("oci", "v1"), "--target", registrytest.Forbidding(t) + "/nydus:v1"}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "403 Forbidden")
-			},
-		},
-		{
-			name: "target registry rejects oci image",
-			args: func(t *testing.T, reg *registrytest.Registry, _ string) []string {
-				mockNydusImage(t, reg, "base", "v1")
-				return []string{"--builder", builderPath(t), "--source", reg.Ref("base", "v1"), "--target", registrytest.Forbidding(t) + "/oci:v2", "--compressor", "oci-tar"}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "403 Forbidden")
-			},
-		},
-		{
 			name: "target registry rejects local blobs",
 			args: func(t *testing.T, reg *registrytest.Registry, _ string) []string {
 				mockNydusImage(t, reg, "base", "v1")
@@ -833,29 +1057,6 @@ func TestRunConvert(t *testing.T) {
 			},
 		},
 		{
-			name: "failed conversion ends the blob uploads",
-			args: func(t *testing.T, reg *registrytest.Registry, dir string) []string {
-				reached := filepath.Join(dir, "reached")
-
-				var host string
-				host, abandoned = mockSilentRegistry(t, reached)
-
-				return []string{"--builder", mockBuilder(t, "while [ ! -e '"+reached+"' ]; do sleep 0.05; done; exit 1"), "--source", reg.Ref("oci", "v1"), "--target", host + "/nydus:v1"}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "convert: ")
-				assert.ErrorContains(err, "nydus merge")
-
-				select {
-				case gaveUp := <-abandoned:
-					assert.True(gaveUp)
-				case <-time.After(10 * time.Second):
-					assert.Fail("no blob upload reached the registry")
-				}
-			},
-		},
-		{
 			name: "parent image on another registry",
 			args: func(t *testing.T, reg *registrytest.Registry, _ string) []string {
 				mockNydusImage(t, reg, "base", "v1")
@@ -881,50 +1082,6 @@ func TestRunConvert(t *testing.T) {
 			},
 		},
 		{
-			name: "convert nydus image back to oci without builder",
-			args: func(t *testing.T, reg *registrytest.Registry, dir string) []string {
-				mockNydusImage(t, reg, "base", "v1")
-				return []string{"--builder", filepath.Join(dir, "missing"), "--source", reg.Ref("base", "v1"), "--target", reg.Ref("oci", "v2"), "--compressor", "oci-tar"}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "convert to oci")
-			},
-		},
-		{
-			name: "convert oci image without builder",
-			args: func(t *testing.T, reg *registrytest.Registry, dir string) []string {
-				return []string{"--builder", filepath.Join(dir, "missing"), "--source", reg.Ref("oci", "v1"), "--target", reg.Ref("nydus", "v1")}
-			},
-			expect: func(t *testing.T, reg *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "convert: ")
-
-				_, ok := reg.Load("nydus", "v1")
-				assert.False(ok)
-			},
-		},
-		{
-			name: "merge sources without builder",
-			args: func(t *testing.T, reg *registrytest.Registry, dir string) []string {
-				return []string{"--builder", filepath.Join(dir, "missing"), "--source", dir, "--source", reg.Ref("oci", "v1"), "--target", reg.Ref("merged", "v1")}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "convert multiple sources")
-			},
-		},
-		{
-			name: "merge missing image source",
-			args: func(t *testing.T, reg *registrytest.Registry, dir string) []string {
-				return []string{"--source", dir, "--source", reg.Ref("missing", "v1"), "--target", reg.Ref("merged", "v1")}
-			},
-			expect: func(t *testing.T, reg *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "pull \""+reg.Ref("missing", "v1"))
-			},
-		},
-		{
 			name: "parent image missing",
 			args: func(t *testing.T, reg *registrytest.Registry, dir string) []string {
 				return []string{"--bootstrap", filepath.Join(dir, "image.boot"), "--parent-image", reg.Ref("missing", "v1"), "--target", reg.Ref("child", "v1")}
@@ -945,53 +1102,19 @@ func TestRunConvert(t *testing.T) {
 			},
 		},
 		{
-			name: "work dir holds a file named content",
-			args: func(t *testing.T, reg *registrytest.Registry, dir string) []string {
-				if err := os.WriteFile(filepath.Join(dir, "content"), nil, 0o600); err != nil {
-					t.Fatal(err)
-				}
-
-				return []string{"--source", reg.Ref("oci", "v1"), "--target", reg.Ref("nydus", "v1"), "--work-dir", dir}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "create dir")
-			},
-		},
-		{
-			name: "invalid manifest annotation",
-			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
-				return []string{"--target", mockTargetRef, "--source", dir, "--manifest-annotation", "bad"}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "expected key=value")
-			},
-		},
-		{
-			name: "missing source",
+			name: "missing input",
 			args: func(t *testing.T, _ *registrytest.Registry, _ string) []string {
 				return []string{"--target", mockTargetRef}
 			},
 			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "source")
-			},
-		},
-		{
-			name: "prune blobs without bootstrap",
-			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
-				return []string{"--target", mockTargetRef, "--source", dir, "--prune-blobs"}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "--prune-blobs requires --bootstrap or --staging-dir")
+				assert.EqualError(err, "one of --staging-dir or --bootstrap is required")
 			},
 		},
 		{
 			name: "reject removed prune flag",
 			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
-				return []string{"--target", mockTargetRef, "--source", dir, "--prune"}
+				return []string{"--target", mockTargetRef, "--staging-dir", dir, "--prune"}
 			},
 			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
 				assert := assert.New(t)
@@ -999,19 +1122,9 @@ func TestRunConvert(t *testing.T) {
 			},
 		},
 		{
-			name: "compaction without bootstrap",
-			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
-				return []string{"--target", mockTargetRef, "--source", dir, "--compact-max-blobs", "1"}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "--compact-max-blobs requires --bootstrap or --staging-dir")
-			},
-		},
-		{
 			name: "reject removed compact-max-layers flag",
 			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
-				return []string{"--target", mockTargetRef, "--source", dir, "--compact-max-layers", "1"}
+				return []string{"--target", mockTargetRef, "--staging-dir", dir, "--compact-max-layers", "1"}
 			},
 			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
 				assert := assert.New(t)
@@ -1019,19 +1132,9 @@ func TestRunConvert(t *testing.T) {
 			},
 		},
 		{
-			name: "output bootstrap without bootstrap",
-			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
-				return []string{"--target", mockTargetRef, "--source", dir, "--output-bootstrap", filepath.Join(dir, "missing")}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "--output-bootstrap requires --bootstrap or --staging-dir")
-			},
-		},
-		{
-			name: "unsupported compressor",
-			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
-				return []string{"--target", mockTargetRef, "--source", dir, "--compressor", "invalid"}
+			name: "reject oci compressor",
+			args: func(t *testing.T, _ *registrytest.Registry, _ string) []string {
+				return []string{"--target", mockTargetRef, "--bootstrap", blocked, "--blob", blocked, "--compressor", "oci-tar"}
 			},
 			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
 				assert := assert.New(t)
@@ -1039,73 +1142,13 @@ func TestRunConvert(t *testing.T) {
 			},
 		},
 		{
-			name: "manifest annotation with oci compressor",
-			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
-				return []string{"--target", mockTargetRef, "--source", dir, "--compressor", "oci-tar", "--manifest-annotation", "key=value"}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "only supported")
-			},
-		},
-		{
-			name: "chunk size overflows uint32",
-			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
-				return []string{"--target", mockTargetRef, "--source", dir, "--chunk-size", "4294967296"}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "fit uint32")
-			},
-		},
-		{
-			name: "invalid platform",
-			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
-				return []string{"--target", mockTargetRef, "--source", dir, "--platform", "a/b/c/d"}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "invalid platform")
-			},
-		},
-		{
-			name: "work dir is a file",
-			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
-				return []string{"--target", mockTargetRef, "--source", dir, "--work-dir", blocked}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "create work dir")
-			},
-		},
-		{
-			name: "convert artifacts back to oci",
+			name: "reject erofs compressor",
 			args: func(t *testing.T, _ *registrytest.Registry, _ string) []string {
-				return []string{"--target", mockTargetRef, "--bootstrap", blocked, "--blob", blocked, "--compressor", "oci-tar"}
+				return []string{"--target", mockTargetRef, "--bootstrap", blocked, "--blob", blocked, "--compressor", "erofs-zstd"}
 			},
 			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
 				assert := assert.New(t)
-				assert.ErrorContains(err, "artifacts back to OCI")
-			},
-		},
-		{
-			name: "convert directory back to oci",
-			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
-				return []string{"--target", mockTargetRef, "--source", dir, "--compressor", "oci-tar"}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "exactly one nydus image")
-			},
-		},
-		{
-			name: "invalid nydus source reference",
-			args: func(t *testing.T, _ *registrytest.Registry, _ string) []string {
-				return []string{"--target", mockTargetRef, "--source", "://bad", "--compressor", "oci-tar"}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "pull")
+				assert.ErrorContains(err, "unsupported --compressor")
 			},
 		},
 		{
@@ -1119,6 +1162,102 @@ func TestRunConvert(t *testing.T) {
 			},
 		},
 		{
+			name: "cache-dir requires staging-dir",
+			args: func(_ *testing.T, _ *registrytest.Registry, dir string) []string {
+				return []string{"--target", mockTargetRef, "--bootstrap", blocked, "--cache-dir", dir}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert.EqualError(t, err, "--cache-dir requires --staging-dir")
+			},
+		},
+		{
+			name: "reject removed parent-cache-dir flag",
+			args: func(_ *testing.T, _ *registrytest.Registry, dir string) []string {
+				return []string{"--target", mockTargetRef, "--staging-dir", dir, "--parent-cache-dir", dir}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert.ErrorContains(t, err, "flag provided but not defined: -parent-cache-dir")
+			},
+		},
+		{
+			name: "reject compressor override for staging-dir",
+			args: func(_ *testing.T, _ *registrytest.Registry, dir string) []string {
+				return []string{"--target", mockTargetRef, "--staging-dir", dir, "--compressor", "lz4"}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert.EqualError(t, err, "--staging-dir uses the recorded compressor; --compressor cannot be overridden")
+			},
+		},
+		{
+			name: "reject staging-dir bootstrap overwrite before preparation",
+			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
+				data := mockFile(t, filepath.Join(dir, nydus.StagingDataFile), "decoded staging")
+				work := filepath.Join(dir, "work")
+				return []string{"--target", mockTargetRef, "--staging-dir", dir, "--output-bootstrap", data, "--work-dir", work}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, dir string, err error) {
+				assert := assert.New(t)
+				assert.ErrorContains(err, "would overwrite staging layout file")
+				_, statErr := os.Stat(filepath.Join(dir, "work"))
+				assert.True(os.IsNotExist(statErr))
+			},
+		},
+		{
+			name: "reject oci layout overwrite before registry requests",
+			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
+				var requests atomic.Int32
+				registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					http.NotFound(w, r)
+				}))
+				t.Cleanup(registry.Close)
+				ref := strings.TrimPrefix(registry.URL, "http://") + "/test/staging:"
+
+				staging := filepath.Join(dir, "staging")
+				work := filepath.Join(dir, "work")
+				contentDir := filepath.Join(work, "content")
+				blobs := filepath.Join(contentDir, ocispec.ImageBlobsDir, "sha256")
+				if err := os.MkdirAll(staging, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(blobs, 0o700); err != nil {
+					t.Fatal(err)
+				}
+
+				alias := filepath.Join(t.TempDir(), "content-alias")
+				if err := os.Symlink(contentDir, alias); err != nil {
+					t.Fatal(err)
+				}
+				blobAlias := filepath.Join(t.TempDir(), "blob-alias")
+				if err := os.Symlink(blobs, blobAlias); err != nil {
+					t.Fatal(err)
+				}
+
+				for _, output := range []string{
+					filepath.Join(contentDir, ocispec.ImageIndexFile),
+					filepath.Join(alias, ocispec.ImageLayoutFile),
+					filepath.Join(blobAlias, digest.FromString("metadata").Encoded()),
+				} {
+					mockFile(t, output, "original")
+					err := mockApp().Run([]string{
+						"nydusify", "pack", "--target", ref + "child",
+						"--parent-image", ref + "parent", "--target-plain-http",
+						"--staging-dir", staging, "--output-bootstrap", output, "--work-dir", work,
+					})
+					assert.ErrorContains(t, err, "would overwrite OCI layout file")
+					assert.Zero(t, requests.Load())
+					data, readErr := os.ReadFile(output)
+					assert.NoError(t, readErr)
+					assert.Equal(t, "original", string(data))
+				}
+
+				return []string{"--target", ref + "child", "--parent-image", ref + "parent", "--staging-dir", staging, "--output-bootstrap", filepath.Join(contentDir, ocispec.ImageIndexFile), "--work-dir", work}
+			},
+			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
+				assert.ErrorContains(t, err, "would overwrite OCI layout file")
+			},
+		},
+		{
 			name: "inspect bootstrap without builder",
 			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
 				return []string{"--target", mockTargetRef, "--bootstrap", blocked, "--blob", blocked, "--builder", filepath.Join(dir, "missing")}
@@ -1128,26 +1267,6 @@ func TestRunConvert(t *testing.T) {
 				assert.ErrorContains(err, "inspect bootstrap")
 			},
 		},
-		{
-			name: "convert directory without builder",
-			args: func(t *testing.T, _ *registrytest.Registry, dir string) []string {
-				return []string{"--target", mockTargetRef, "--source", dir, "--builder", filepath.Join(dir, "missing")}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "convert")
-			},
-		},
-		{
-			name: "invalid source reference",
-			args: func(t *testing.T, _ *registrytest.Registry, _ string) []string {
-				return []string{"--target", mockTargetRef, "--source", "://bad"}
-			},
-			expect: func(t *testing.T, _ *registrytest.Registry, _ string, err error) {
-				assert := assert.New(t)
-				assert.ErrorContains(err, "pull")
-			},
-		},
 	}
 
 	for _, tc := range tests {
@@ -1155,7 +1274,7 @@ func TestRunConvert(t *testing.T) {
 			reg := registrytest.New(t)
 			mockOCIImage(t, reg, "oci", "v1")
 			dir := t.TempDir()
-			err := mockApp().Run(append([]string{"nydusify", "convert", "--source-plain-http", "--target-plain-http"}, tc.args(t, reg, dir)...))
+			err := mockApp().Run(append([]string{"nydusify", "pack", "--target-plain-http"}, tc.args(t, reg, dir)...))
 
 			tc.expect(t, reg, dir, err)
 		})

@@ -6,53 +6,67 @@ use nydus_config::{
 };
 use nydus_core::{IncrementalWriterOptions, NydusCore, RepackResult};
 use nydus_format::blob::BlobMetadataCompressor;
-use std::io::{BufRead, Write};
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use tokio::runtime::Runtime;
 
+/// The subcommand of repack.
 #[derive(Debug, Clone, Parser)]
 pub struct RepackCommand {
-    #[arg(long)]
+    #[arg(long, help = "Specify the file path to the source nydus bootstrap")]
     bootstrap: PathBuf,
-    #[arg(long)]
+
+    #[arg(long, help = "Specify the directory containing source nydus blobs")]
     blob_dir: PathBuf,
-    #[arg(long)]
-    output_dir: PathBuf,
-    #[arg(long, hide = true)]
-    config: Option<PathBuf>,
+
     #[arg(
         long,
-        help = "Remove unreferenced blob references from bootstrap metadata without deleting files"
+        help = "Specify the directory to write the repacked bootstrap and blob artifacts"
+    )]
+    output_dir: PathBuf,
+
+    #[arg(long, hide = true)]
+    config: Option<PathBuf>,
+
+    #[arg(
+        long,
+        help = "Specify whether to remove unreferenced blob references from bootstrap metadata without deleting files"
     )]
     prune_blobs: bool,
+
     #[arg(
         long,
         default_value_t = 0,
-        help = "Compact all live data blobs into one when their count exceeds this limit; zero disables compaction"
+        help = "Specify the maximum number of live data blobs before compacting them into one; zero disables compaction"
     )]
     compact_max_blobs: usize,
+
     #[arg(
         long,
         default_value_t = BlobMetadataCompressor::Zstd,
-        help = "Chunk group compressor (none, lz4, zstd)"
+        help = "Specify the chunk group compressor (none, lz4, zstd)"
     )]
     compressor: BlobMetadataCompressor,
+
     // nydusify supplies blobs between the plan and result records. Holding
     // the process open avoids serializing/reloading an intermediate image.
     #[arg(long, hide = true)]
     prepare_stdio: bool,
 }
 
+/// Implements the repack subcommand.
 impl RepackCommand {
+    /// Executes the repack subcommand, pruning unreferenced blobs and
+    /// compacting live blobs when their count exceeds `--compact-max-blobs`.
     pub fn execute(&self) -> Result<()> {
         let runtime;
         let core = if let Some(path) = &self.config {
-            let config = nydus_config::Config::load(path)?;
+            let config = Config::load(path)?;
             runtime = match &config.backend {
                 BackendConfig::Registry(_) => Some(Runtime::new()?),
                 BackendConfig::Local(_) => None,
             };
-            nydus_core::NydusCore::new(
+            NydusCore::new(
                 &self.bootstrap,
                 config,
                 runtime.as_ref().map(Runtime::handle).cloned(),
@@ -60,6 +74,7 @@ impl RepackCommand {
         } else {
             local_core(&self.bootstrap, &self.blob_dir, &self.output_dir)?
         };
+
         let mut options = IncrementalWriterOptions::new(self.output_dir.clone());
         options.compressor = self.compressor;
         options.prune_blobs = self.prune_blobs;
@@ -67,7 +82,7 @@ impl RepackCommand {
             if self.prepare_stdio {
                 report("plan", plan)?;
                 let mut response = String::new();
-                std::io::stdin().lock().read_line(&mut response)?;
+                io::stdin().lock().read_line(&mut response)?;
                 if response.trim() != "ready" {
                     return Err(Error::InvalidParameter(
                         "repack input closed or invalid preparation acknowledgement".to_string(),
@@ -80,8 +95,9 @@ impl RepackCommand {
     }
 }
 
+/// Writes one newline-delimited JSON status record for `phase` to stdout.
 fn report(phase: &str, result: &RepackResult) -> Result<()> {
-    let mut out = std::io::stdout().lock();
+    let mut out = io::stdout().lock();
     serde_json::to_writer(
         &mut out,
         &serde_json::json!({
@@ -97,6 +113,8 @@ fn report(phase: &str, result: &RepackResult) -> Result<()> {
     Ok(())
 }
 
+/// Opens a local-backend [`NydusCore`] backed by `blobs` and a cache under
+/// `output`.
 fn local_core(bootstrap: &Path, blobs: &Path, output: &Path) -> Result<NydusCore> {
     let config = Config {
         runtime_dir: default_runtime_dir(),

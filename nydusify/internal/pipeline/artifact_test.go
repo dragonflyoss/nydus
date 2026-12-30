@@ -237,7 +237,7 @@ func mockCompactRepack(ctx context.Context, opt ArtifactOption, blobs, output st
 	return report, nil
 }
 
-func TestConvertNydusArtifacts(t *testing.T) {
+func TestPackNydusArtifacts(t *testing.T) {
 	builder := os.Getenv("NYDUS_TEST_BUILDER")
 	inspect, run := inspectBootstrapBlobDigests, runArtifactRepack
 	defer func() { inspectBootstrapBlobDigests, runArtifactRepack = inspect, run }()
@@ -350,7 +350,7 @@ func TestConvertNydusArtifacts(t *testing.T) {
 		assert.Positive(downloaded.Load())
 		assert.Less(downloaded.Load(), total)
 
-		local, err := ConvertNydusArtifacts(context.Background(), cs, ArtifactOption{
+		local, err := PackNydusArtifacts(context.Background(), cs, ArtifactOption{
 			BootstrapPath:     opt.BootstrapPath,
 			BlobDir:           filepath.Dir(opt.BootstrapPath),
 			BuilderPath:       opt.BuilderPath,
@@ -986,7 +986,7 @@ func TestConvertNydusArtifacts(t *testing.T) {
 
 			cs := mockStore(t)
 			opt := tc.opt(t, cs)
-			result, err := ConvertNydusArtifacts(context.Background(), &mockContentStore{Store: cs, failAt: tc.failAt}, opt)
+			result, err := PackNydusArtifacts(context.Background(), &mockContentStore{Store: cs, failAt: tc.failAt}, opt)
 
 			tc.expect(t, cs, opt, result, err)
 		})
@@ -1674,103 +1674,150 @@ func TestDescribeArtifactBlob(t *testing.T) {
 	}
 }
 
-func TestDescribeArtifactBlobHashesLegacyName(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "legacy-name")
-	blobData := []byte("legacy blob")
-	metaData := []byte("legacy sidecar")
-	if err := os.WriteFile(path, blobData, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path+".blob.meta", metaData, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	desc, _, err := describeArtifactBlob(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := digest.FromBytes(blobData); desc.Digest != want {
-		t.Fatalf("digest = %s, want %s", desc.Digest, want)
-	}
-}
-
-func TestConvertNydusArtifactsReferencesUploadedBlobWithoutLocalData(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	store, err := local.NewStore(filepath.Join(dir, "content"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	bootstrapPath := filepath.Join(dir, "image.boot")
-	if err := os.WriteFile(bootstrapPath, []byte("streamed bootstrap"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+func TestPackNydusArtifactsUploadedBlobs(t *testing.T) {
 	blobDigest := digest.FromString("streamed full blob")
-	metaPath := filepath.Join(dir, "upper.blob.meta")
-	if err := os.WriteFile(metaPath, []byte("streamed blob metadata"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	previousInspect := inspectBootstrapBlobDigests
-	inspectBootstrapBlobDigests = func(context.Context, string, string) (map[digest.Digest]struct{}, error) {
-		return map[digest.Digest]struct{}{blobDigest: {}}, nil
-	}
-	defer func() { inspectBootstrapBlobDigests = previousInspect }()
-
 	streamed := ocispec.Descriptor{
-		Digest: blobDigest, Size: 12345, MediaType: nydus.MediaTypeNydusBlob,
+		Digest:    blobDigest,
+		Size:      12345,
+		MediaType: nydus.MediaTypeNydusBlob,
 		Annotations: map[string]string{
 			nydus.LayerAnnotationUncompressed: blobDigest.String(),
 			nydus.LayerAnnotationNydusBlob:    "true",
 			"org.example.stream":              "preserved",
 		},
 	}
-	opt := ArtifactOption{
-		BootstrapPath: bootstrapPath,
-		UploadedBlobs: []UploadedBlob{{
-			Descriptor: streamed, MetadataPath: metaPath,
-		}},
-		Platform: ocispec.Platform{OS: "linux", Architecture: "amd64"},
+
+	previousInspect := inspectBootstrapBlobDigests
+	inspectBootstrapBlobDigests = func(context.Context, string, string) (map[digest.Digest]struct{}, error) {
+		return map[digest.Digest]struct{}{blobDigest: {}}, nil
 	}
-	result, err := ConvertNydusArtifacts(ctx, store, opt)
-	mismatch := opt
-	wrong := streamed
-	wrong.Digest = digest.FromString("wrong stream")
-	mismatch.UploadedBlobs = []UploadedBlob{{Descriptor: wrong, MetadataPath: metaPath}}
-	if _, err := ConvertNydusArtifacts(ctx, store, mismatch); err == nil || !strings.Contains(err.Error(), "bootstrap does not reference uploaded nydus blob") {
-		t.Fatalf("unexpected error for unreferenced upload: %v", err)
+	t.Cleanup(func() { inspectBootstrapBlobDigests = previousInspect })
+
+	tests := []struct {
+		name     string
+		uploaded func(metaPath string) UploadedBlob
+		expect   func(t *testing.T, store content.Store, result *ArtifactResult, err error)
+	}{
+		{
+			name: "reference uploaded blob without local data",
+			uploaded: func(metaPath string) UploadedBlob {
+				return UploadedBlob{Descriptor: streamed, MetadataPath: metaPath}
+			},
+			expect: func(t *testing.T, store content.Store, result *ArtifactResult, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				if !assert.NotNil(result) {
+					return
+				}
+
+				assert.Empty(result.LocalBlobs)
+				assert.Equal([]ocispec.Descriptor{streamed}, result.ExternalBlobs)
+
+				_, infoErr := store.Info(context.Background(), blobDigest)
+				assert.Error(infoErr)
+
+				var manifest ocispec.Manifest
+				assert.NoError(oci.ReadJSON(context.Background(), store, *result.Descriptor, &manifest))
+				assert.Len(manifest.Layers, 2)
+				assert.Equal(streamed, manifest.Layers[0])
+
+				var gotMeta []byte
+				err = oci.WalkBootstrapLayer(context.Background(), store, manifest.Layers[1], func(hdr *tar.Header, tr *tar.Reader) error {
+					if hdr.Name == "image/"+blobDigest.Encoded()+".blob.meta" {
+						var readErr error
+						gotMeta, readErr = io.ReadAll(tr)
+						return readErr
+					}
+					return nil
+				})
+				assert.NoError(err)
+				assert.Equal("streamed blob metadata", string(gotMeta))
+			},
+		},
+		{
+			name: "reject malformed digest before reference check",
+			uploaded: func(metaPath string) UploadedBlob {
+				bad := streamed
+				bad.Digest = "not-a-digest"
+				return UploadedBlob{Descriptor: bad, MetadataPath: metaPath}
+			},
+			expect: func(t *testing.T, _ content.Store, _ *ArtifactResult, err error) {
+				assert.ErrorContains(t, err, "invalid uploaded nydus blob")
+			},
+		},
+		{
+			name: "reject non-sha256 digest",
+			uploaded: func(metaPath string) UploadedBlob {
+				bad := streamed
+				bad.Digest = digest.SHA512.FromString("streamed full blob")
+				return UploadedBlob{Descriptor: bad, MetadataPath: metaPath}
+			},
+			expect: func(t *testing.T, _ content.Store, _ *ArtifactResult, err error) {
+				assert.ErrorContains(t, err, "invalid uploaded nydus blob")
+			},
+		},
+		{
+			name: "reject non-positive size",
+			uploaded: func(metaPath string) UploadedBlob {
+				bad := streamed
+				bad.Size = 0
+				return UploadedBlob{Descriptor: bad, MetadataPath: metaPath}
+			},
+			expect: func(t *testing.T, _ content.Store, _ *ArtifactResult, err error) {
+				assert.ErrorContains(t, err, "invalid uploaded nydus blob")
+			},
+		},
+		{
+			name: "reject unexpected media type",
+			uploaded: func(metaPath string) UploadedBlob {
+				bad := streamed
+				bad.MediaType = ocispec.MediaTypeImageLayer
+				return UploadedBlob{Descriptor: bad, MetadataPath: metaPath}
+			},
+			expect: func(t *testing.T, _ content.Store, _ *ArtifactResult, err error) {
+				assert.ErrorContains(t, err, "invalid uploaded nydus blob")
+			},
+		},
+		{
+			name: "reject unreferenced uploaded blob",
+			uploaded: func(metaPath string) UploadedBlob {
+				wrong := streamed
+				wrong.Digest = digest.FromString("wrong stream")
+				return UploadedBlob{Descriptor: wrong, MetadataPath: metaPath}
+			},
+			expect: func(t *testing.T, _ content.Store, _ *ArtifactResult, err error) {
+				assert.ErrorContains(t, err, "bootstrap does not reference uploaded nydus blob")
+			},
+		},
+		{
+			name: "reject missing metadata sidecar",
+			uploaded: func(metaPath string) UploadedBlob {
+				return UploadedBlob{Descriptor: streamed, MetadataPath: metaPath + ".missing"}
+			},
+			expect: func(t *testing.T, _ content.Store, _ *ArtifactResult, err error) {
+				assert.ErrorContains(t, err, "read uploaded blob metadata")
+			},
+		},
 	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result.LocalBlobs) != 0 || len(result.ExternalBlobs) != 1 {
-		t.Fatalf("local = %v, uploaded = %v", result.LocalBlobs, result.ExternalBlobs)
-	}
-	assert.Equal(t, streamed, result.ExternalBlobs[0])
-	if _, err := store.Info(ctx, blobDigest); err == nil {
-		t.Fatal("streamed blob was unexpectedly copied into the local content store")
-	}
-	var manifest ocispec.Manifest
-	if err := oci.ReadJSON(ctx, store, *result.Descriptor, &manifest); err != nil {
-		t.Fatal(err)
-	}
-	if len(manifest.Layers) != 2 {
-		t.Fatalf("layers = %+v", manifest.Layers)
-	}
-	assert.Equal(t, streamed, manifest.Layers[0])
-	var gotMeta []byte
-	if err := oci.WalkBootstrapLayer(ctx, store, manifest.Layers[1], func(hdr *tar.Header, tr *tar.Reader) error {
-		if hdr.Name == "image/"+blobDigest.Encoded()+".blob.meta" {
-			var err error
-			gotMeta, err = io.ReadAll(tr)
-			return err
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if string(gotMeta) != "streamed blob metadata" {
-		t.Fatalf("blob metadata = %q", gotMeta)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store, err := local.NewStore(filepath.Join(dir, "content"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			bootstrapPath := mockFile(t, filepath.Join(dir, "image.boot"), []byte("streamed bootstrap"))
+			metaPath := mockFile(t, filepath.Join(dir, "upper.blob.meta"), []byte("streamed blob metadata"))
+
+			result, err := PackNydusArtifacts(context.Background(), store, ArtifactOption{
+				BootstrapPath: bootstrapPath,
+				UploadedBlobs: []UploadedBlob{tc.uploaded(metaPath)},
+				Platform:      ocispec.Platform{OS: "linux", Architecture: "amd64"},
+			})
+
+			tc.expect(t, store, result, err)
+		})
 	}
 }

@@ -86,8 +86,8 @@ pub struct ChunkDedupStats {
 /// device mode places chunks immediately and needs no resolution.
 pub struct BlobWriter<W> {
     writer: W,
-    // Called after a group's logical placement is fixed, before encoding.
-    cache_output: Option<CacheOutput>,
+    // Called after a group's logical placement is fixed, bypassing encoding.
+    staging_output: Option<StagingOutput>,
     decoded_group: Option<ChunkGroupCallback>,
     file_chunk_size: u32,
     compressor: BlobMetadataCompressor,
@@ -183,19 +183,32 @@ struct Bin {
     digest: Option<BlobMetadataChunkGroupDigest>,
 }
 
+/// Callback invoked with a sealed chunk group's starting block, member byte
+/// lengths, and concatenated unpadded payload bytes.
 type ChunkGroupCallback = Box<dyn FnMut(u64, &[u32], &[u8]) -> Result<()> + Send>;
 
-struct CacheOutput {
+/// Placement-only output sink used when staging decoded chunk groups without
+/// compressing or hashing them.
+struct StagingOutput {
+    /// Writes each placed chunk group to the backing staging file.
     write_group: ChunkGroupCallback,
+
+    /// Recycled group assembly buffer kept between sealed groups.
     buffer: Vec<u8>,
 }
 
+/// Borrowed or owned chunk payload handed into the chunk group packer.
 enum ChunkInput<'a> {
+    /// Caller-borrowed bytes, copied only if packed into an open bin.
     Borrowed(&'a [u8]),
+
+    /// Owned buffer moved directly into an open bin or recycled after sealing.
     Owned(Vec<u8>),
 }
 
+/// Implements [`ChunkInput`].
 impl ChunkInput<'_> {
+    /// Returns the underlying payload bytes.
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::Borrowed(data) => data,
@@ -1085,7 +1098,7 @@ impl<W: Write> BlobWriter<W> {
         };
         let mut writer = Self {
             writer,
-            cache_output: None,
+            staging_output: None,
             decoded_group: None,
             file_chunk_size: chunk_size,
             compressor,
@@ -1497,20 +1510,22 @@ impl<W: Write> BlobWriter<W> {
         (self.writer, self.data_hasher)
     }
 
-    /// Cache output fixes logical placements without encoding or hashing payloads.
-    pub(crate) fn set_cache_output<F>(&mut self, cache_output: F)
+    /// Switches the writer to placement-only staging output without encoding or
+    /// hashing chunk group payloads.
+    pub(crate) fn set_staging_output<F>(&mut self, staging_output: F)
     where
         F: FnMut(u64, &[u32], &[u8]) -> Result<()> + Send + 'static,
     {
-        self.cache_output = Some(CacheOutput {
-            write_group: Box::new(cache_output),
+        self.staging_output = Some(StagingOutput {
+            write_group: Box::new(staging_output),
             buffer: Vec::new(),
         });
         self.digester = None;
         self.data_hasher = None;
     }
 
-    /// Observe the exact decoded group buffer before it is handed to the encoder.
+    /// Registers a callback that observes each decoded chunk group buffer
+    /// before it is handed to the encoder.
     pub(crate) fn set_decoded_group_callback<F>(&mut self, callback: F)
     where
         F: FnMut(u64, &[u32], &[u8]) -> Result<()> + Send + 'static,
@@ -1518,7 +1533,7 @@ impl<W: Write> BlobWriter<W> {
         self.decoded_group = Some(Box::new(callback));
     }
 
-    /// Encode an already placed decoded group without regrouping its chunks.
+    /// Encodes an already placed decoded group without regrouping its chunks.
     pub(crate) fn write_placed_group(
         &mut self,
         first_block: u64,
@@ -1536,9 +1551,10 @@ impl<W: Write> BlobWriter<W> {
                 "invalid placed chunk group".to_string(),
             ));
         }
+
         let blocks = lengths
             .iter()
-            .map(|len| u64::from(*len).div_ceil(4096))
+            .map(|len| u64::from(*len).div_ceil(u64::from(EROFS_BLOCK_SIZE)))
             .sum();
         self.submit_group(ChunkInput::Owned(data), lengths, blocks, None)
     }
@@ -2015,27 +2031,22 @@ impl<W: Write> BlobWriter<W> {
         } else {
             let data = match input {
                 ChunkInput::Borrowed(data) => {
-                    let buffer = self
+                    let mut buffer = self
                         .take_group_buffer()
                         .unwrap_or_else(|| Vec::with_capacity(self.file_chunk_size as usize));
-                    let mut buffer = buffer;
                     buffer.extend_from_slice(data);
                     buffer
                 }
-                ChunkInput::Owned(data) => {
-                    if self.cache_output.as_ref().is_some_and(|cache_output| {
-                        cache_output.buffer.capacity() > data.capacity()
-                    }) {
-                        let mut buffer = self
-                            .take_group_buffer()
-                            .expect("cache output buffer available");
+                ChunkInput::Owned(data) => match self.staging_output.as_mut() {
+                    Some(staging_output) if staging_output.buffer.capacity() > data.capacity() => {
+                        let mut buffer = mem::take(&mut staging_output.buffer);
+                        buffer.clear();
                         buffer.extend_from_slice(&data);
                         self.recycle_source_buffer(data);
                         buffer
-                    } else {
-                        data
                     }
-                }
+                    _ => data,
+                },
             };
             self.open_bin = Some(Bin {
                 data,
@@ -2067,12 +2078,16 @@ impl<W: Write> BlobWriter<W> {
         Ok(placement as u64)
     }
 
+    /// Takes a recycled buffer for reading source chunk bytes.
+    ///
+    /// The returned buffer may retain prior length and contents from an earlier
+    /// group; callers must resize and overwrite it before reading.
     pub(crate) fn take_source_buffer(&mut self) -> Vec<u8> {
         let mut buffer = mem::take(&mut self.chunk_buf);
         if buffer.capacity() == 0 {
-            buffer = match self.cache_output.as_mut() {
-                Some(cache_output) if cache_output.buffer.capacity() != 0 => {
-                    mem::take(&mut cache_output.buffer)
+            buffer = match self.staging_output.as_mut() {
+                Some(staging_output) if staging_output.buffer.capacity() != 0 => {
+                    mem::take(&mut staging_output.buffer)
                 }
                 _ => self
                     .encoder
@@ -2084,10 +2099,11 @@ impl<W: Write> BlobWriter<W> {
         buffer
     }
 
+    /// Takes a cleared recycled buffer for assembling a new chunk group.
     fn take_group_buffer(&mut self) -> Option<Vec<u8>> {
-        let mut buffer = match self.cache_output.as_mut() {
-            Some(cache_output) if cache_output.buffer.capacity() != 0 => {
-                mem::take(&mut cache_output.buffer)
+        let mut buffer = match self.staging_output.as_mut() {
+            Some(staging_output) if staging_output.buffer.capacity() != 0 => {
+                mem::take(&mut staging_output.buffer)
             }
             _ => self.encoder.as_mut()?.take_buffer()?,
         };
@@ -2095,12 +2111,13 @@ impl<W: Write> BlobWriter<W> {
         Some(buffer)
     }
 
+    /// Returns a consumed source buffer to the writer's reuse slots.
     fn recycle_source_buffer(&mut self, buffer: Vec<u8>) {
         if self.chunk_buf.capacity() == 0 {
             self.chunk_buf = buffer;
-        } else if let Some(cache_output) = self.cache_output.as_mut() {
-            if buffer.capacity() > cache_output.buffer.capacity() {
-                cache_output.buffer = buffer;
+        } else if let Some(staging_output) = self.staging_output.as_mut() {
+            if buffer.capacity() > staging_output.buffer.capacity() {
+                staging_output.buffer = buffer;
             }
         } else if let Some(encoder) = self.encoder.as_mut() {
             encoder.recycle_buffer(buffer);
@@ -2142,8 +2159,9 @@ impl<W: Write> BlobWriter<W> {
         )
     }
 
-    // Shared by newly placed chunks and cache layout encoding; replay has no inode
-    // addresses to resolve and does not need a placements table.
+    /// Submits a sealed chunk group to either staging output or the encoder
+    /// pipeline. Shared by newly placed chunks and staging layout packing;
+    /// replay has no inode addresses to resolve and needs no placements table.
     fn submit_group(
         &mut self,
         input: ChunkInput<'_>,
@@ -2157,13 +2175,13 @@ impl<W: Write> BlobWriter<W> {
             .checked_add(blocks)
             .filter(|end| *end <= u32::MAX as u64)
             .ok_or_else(|| Error::Overflow("blob exceeds 32-bit block count".to_string()))?;
-        if let Some(cache_output) = self.cache_output.as_mut() {
-            (cache_output.write_group)(first_block, lengths, input.as_slice())?;
+        if let Some(staging_output) = self.staging_output.as_mut() {
+            (staging_output.write_group)(first_block, lengths, input.as_slice())?;
             self.next_group = group + 1;
             self.next_blkaddr = end_block;
             if let ChunkInput::Owned(data) = input {
-                if data.capacity() > cache_output.buffer.capacity() {
-                    cache_output.buffer = data;
+                if data.capacity() > staging_output.buffer.capacity() {
+                    staging_output.buffer = data;
                 }
             }
             return Ok(());
@@ -2304,30 +2322,32 @@ mod tests {
 
     #[test]
     fn group_callback_failure_does_not_advance_or_encode() {
-        for cache_output in [false, true] {
+        for use_staging_output in [false, true] {
             let mut encoded = Vec::new();
             let mut writer = BlobWriter::new(
                 &mut encoded,
-                4096,
+                EROFS_BLOCK_SIZE,
                 BlobMetadataCompressor::None,
                 None,
                 true,
                 BlobLayout::ChunkGroups {
-                    chunk_group_min_size: 4096,
+                    chunk_group_min_size: EROFS_BLOCK_SIZE,
                 },
             )
             .unwrap();
-            let callback =
-                |_: u64, _: &[u32], _: &[u8]| Err(Error::Runtime("cache write failed".to_string()));
-            if cache_output {
-                writer.set_cache_output(callback);
+            let callback = |_: u64, _: &[u32], _: &[u8]| {
+                Err(Error::Runtime("staging write failed".to_string()))
+            };
+            if use_staging_output {
+                writer.set_staging_output(callback);
             } else {
                 writer.set_decoded_group_callback(callback);
             }
+
             let error = writer
-                .write_placed_group(0, &[4096], vec![42; 4096])
+                .write_placed_group(0, &[EROFS_BLOCK_SIZE], vec![42; EROFS_BLOCK_SIZE as usize])
                 .unwrap_err();
-            assert!(error.to_string().contains("cache write failed"));
+            assert!(error.to_string().contains("staging write failed"));
             assert_eq!(writer.next_blkaddr, 0);
             assert_eq!(writer.next_group, 0);
             assert!(writer.members.is_empty());
@@ -2339,71 +2359,92 @@ mod tests {
     }
 
     #[test]
-    fn cache_output_borrows_lone_chunks_and_reuses_packed_groups() {
-        let mut writer = BlobWriter::new(
-            std::io::sink(),
-            4096,
-            BlobMetadataCompressor::None,
-            None,
-            false,
-            BlobLayout::ChunkGroups {
-                chunk_group_min_size: 8192,
-            },
-        )
-        .unwrap();
-        writer.set_cache_output(|_, _, _| Ok(()));
-        let chunk = vec![42; 4096];
+    fn write_placed_group_rejects_invalid_inputs() {
+        let test_cases: Vec<(u64, Vec<u32>, Vec<u8>)> = vec![
+            (
+                1,
+                vec![EROFS_BLOCK_SIZE],
+                vec![1; EROFS_BLOCK_SIZE as usize],
+            ),
+            (0, vec![], vec![]),
+            (0, vec![0], vec![]),
+            (
+                0,
+                vec![EROFS_BLOCK_SIZE * 2],
+                vec![1; (EROFS_BLOCK_SIZE * 2) as usize],
+            ),
+            (0, vec![EROFS_BLOCK_SIZE], vec![1; 10]),
+        ];
+
+        for (first_block, lengths, data) in test_cases {
+            let mut writer = BlobWriter::new(
+                Vec::new(),
+                EROFS_BLOCK_SIZE,
+                BlobMetadataCompressor::None,
+                None,
+                true,
+                BlobLayout::ChunkGroups {
+                    chunk_group_min_size: EROFS_BLOCK_SIZE,
+                },
+            )
+            .unwrap();
+            let err = writer
+                .write_placed_group(first_block, &lengths, data)
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidParameter(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn staging_output_borrows_lone_chunks_and_reuses_packed_groups() {
+        let new_staging_writer = |chunk_size, group_min| {
+            BlobWriter::new(
+                std::io::sink(),
+                chunk_size,
+                BlobMetadataCompressor::None,
+                None,
+                false,
+                BlobLayout::ChunkGroups {
+                    chunk_group_min_size: group_min,
+                },
+            )
+            .unwrap()
+        };
+
+        let mut writer = new_staging_writer(EROFS_BLOCK_SIZE, EROFS_BLOCK_SIZE * 2);
+        writer.set_staging_output(|_, _, _| Ok(()));
+        let chunk = vec![42; EROFS_BLOCK_SIZE as usize];
         for _ in 0..8 {
             writer.write_data_chunk(&chunk).unwrap();
         }
-        let buffer = &writer.cache_output.as_ref().unwrap().buffer;
+        let buffer = &writer.staging_output.as_ref().unwrap().buffer;
         assert!(buffer.capacity() >= 32768);
         let address = buffer.as_ptr();
         writer.write_data_chunk(&chunk).unwrap();
         assert_eq!(writer.open_bin.as_ref().unwrap().data.as_ptr(), address);
-        assert_eq!(writer.cache_output.as_ref().unwrap().buffer.capacity(), 0);
+        assert_eq!(writer.staging_output.as_ref().unwrap().buffer.capacity(), 0);
 
-        let chunk = vec![42; 8192];
+        let chunk = vec![42; (EROFS_BLOCK_SIZE * 2) as usize];
         let address = chunk.as_ptr() as usize;
-        let mut writer = BlobWriter::new(
-            std::io::sink(),
-            8192,
-            BlobMetadataCompressor::None,
-            None,
-            false,
-            BlobLayout::ChunkGroups {
-                chunk_group_min_size: 8192,
-            },
-        )
-        .unwrap();
-        writer.set_cache_output(move |_, _, payload| {
+        let mut writer = new_staging_writer(EROFS_BLOCK_SIZE * 2, EROFS_BLOCK_SIZE * 2);
+        writer.set_staging_output(move |_, _, payload| {
             assert_eq!(payload.as_ptr() as usize, address);
             Ok(())
         });
         writer.write_data_chunk(&chunk).unwrap();
         assert_eq!(writer.chunk_buf.capacity(), 0);
 
-        let mut writer = BlobWriter::new(
-            std::io::sink(),
-            8192,
-            BlobMetadataCompressor::None,
-            None,
-            false,
-            BlobLayout::ChunkGroups {
-                chunk_group_min_size: 8192,
-            },
-        )
-        .unwrap();
-        writer.set_cache_output(|_, _, _| Ok(()));
+        let mut writer = new_staging_writer(EROFS_BLOCK_SIZE * 2, EROFS_BLOCK_SIZE * 2);
+        writer.set_staging_output(|_, _, _| Ok(()));
         writer
-            .write_data_chunk_from_source(8192, |data| {
+            .write_data_chunk_from_source((EROFS_BLOCK_SIZE * 2) as usize, |data| {
                 data.fill(42);
                 Ok(())
             })
             .unwrap();
-        let address = writer.cache_output.as_ref().unwrap().buffer.as_ptr() as usize;
+        let address = writer.staging_output.as_ref().unwrap().buffer.as_ptr() as usize;
         writer
-            .write_data_chunk_from_source(8192, |data| {
+            .write_data_chunk_from_source((EROFS_BLOCK_SIZE * 2) as usize, |data| {
                 assert_eq!(data.as_ptr() as usize, address);
                 assert!(data.iter().all(|&byte| byte == 42));
                 data.fill(43);

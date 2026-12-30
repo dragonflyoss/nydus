@@ -226,3 +226,79 @@ func TestRunNydusExport(t *testing.T) {
 		})
 	}
 }
+
+func TestRunNydusPack(t *testing.T) {
+	tests := []struct {
+		name   string
+		script string
+		opt    func(dir string) StagingPackOption
+		env    map[string]string
+		expect func(t *testing.T, output string, err error)
+	}{
+		{
+			name: "forward flags and strip standalone pack env vars",
+			script: `#!/bin/sh
+if [ -n "${NYDUS_PACK_COMPRESSOR:-}" ]; then
+	echo "leaked env" >&2
+	exit 2
+fi
+printf '%s' "$*"
+`,
+			env: map[string]string{"NYDUS_PACK_COMPRESSOR": "lz4"},
+			opt: func(dir string) StagingPackOption {
+				return StagingPackOption{
+					StagingDir:      dir,
+					PruneBlobs:      true,
+					CompactMaxBlobs: 3,
+					ConfigPath:      filepath.Join(dir, "reader.json"),
+					LogLevel:        "debug",
+				}
+			},
+			expect: func(t *testing.T, output string, err error) {
+				assert := assert.New(t)
+				assert.NoError(err)
+				assert.Contains(output, "pack --staging-dir ")
+				assert.Contains(output, "--log-level debug")
+				assert.Contains(output, "--prune-blobs")
+				assert.Contains(output, "--compact-max-blobs 3")
+				assert.Contains(output, "--config ")
+			},
+		},
+		{
+			name: "handle nil cancelIO and cap stderr output",
+			script: `#!/bin/sh
+head -c 20000 /dev/zero | tr '\0' 'x' >&2
+exit 4
+`,
+			opt: func(dir string) StagingPackOption {
+				return StagingPackOption{StagingDir: dir}
+			},
+			expect: func(t *testing.T, output string, err error) {
+				assert := assert.New(t)
+				assert.Error(err)
+				assert.Empty(output)
+				assert.LessOrEqual(len(err.Error()), maxPackStderrBytes+128)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			dir := t.TempDir()
+			builder := filepath.Join(dir, "nydus")
+			if err := os.WriteFile(builder, []byte(tc.script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			opt := tc.opt(dir)
+			opt.BuilderPath = builder
+
+			var output bytes.Buffer
+			err := RunNydusPack(context.Background(), opt, &output, nil)
+
+			tc.expect(t, output.String(), err)
+		})
+	}
+}
