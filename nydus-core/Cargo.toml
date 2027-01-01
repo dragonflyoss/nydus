@@ -13,7 +13,7 @@ crc32c = "0.6"
 hex = { workspace = true }
 lz4-sys = "1"
 zstd = "0.13"
-lz4_flex = "0.11"
+lz4_flex = "1.0"
 libc = { workspace = true }
 memmap2 = { workspace = true }
 nydus-backend = { version = "3.0.2", path = "../nydus-backend" }
